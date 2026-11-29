@@ -1,0 +1,636 @@
+import 'dart:async';
+import 'dart:math';
+
+import 'library.dart';
+
+enum PlaybackStatus { stopped, paused, playing }
+
+enum RepeatMode { off, all, one }
+
+final class PlaybackException implements Exception {
+  const PlaybackException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
+final class PlayableTrack {
+  const PlayableTrack(this.track, this.localPath);
+
+  final Track track;
+  final Future<String> Function() localPath;
+}
+
+final class PlaybackSnapshot {
+  const PlaybackSnapshot._({
+    this.track,
+    this.status = PlaybackStatus.stopped,
+    this.position = Duration.zero,
+    this.duration = Duration.zero,
+    this.volume = 1,
+    this.upcoming = const [],
+    this.shuffle = false,
+    this.repeat = RepeatMode.off,
+    this.isLoading = false,
+    this.canNext = false,
+    this.canPrevious = false,
+    this.canSeek = false,
+    this.error,
+  });
+
+  final Track? track;
+  final PlaybackStatus status;
+  final Duration position;
+  final Duration duration;
+  final double volume;
+  final List<Track> upcoming;
+  final bool shuffle;
+  final RepeatMode repeat;
+  final bool isLoading;
+  final bool canNext;
+  final bool canPrevious;
+  final bool canSeek;
+  final PlaybackException? error;
+
+  bool get canPlay => track != null;
+  bool get canPause => track != null;
+}
+
+sealed class AudioEvent {
+  const AudioEvent(this.session);
+
+  final int session;
+}
+
+final class AudioProgress extends AudioEvent {
+  const AudioProgress(
+    super.session,
+    this.position,
+    this.duration,
+    this.canSeek,
+  );
+
+  final Duration position;
+  final Duration duration;
+  final bool canSeek;
+}
+
+final class AudioEnded extends AudioEvent {
+  const AudioEnded(super.session);
+}
+
+final class AudioFailed extends AudioEvent {
+  const AudioFailed(super.session);
+}
+
+abstract interface class AudioEngine {
+  Stream<AudioEvent> get events;
+
+  /// Opens one local file and confirms it is ready without starting audio.
+  Future<AudioProgress?> open(String localPath, int session);
+  Future<void> play();
+  Future<void> pause();
+  Future<void> stop();
+
+  /// Returns the committed position. Open and seek return null on cancellation.
+  Future<Duration?> seek(Duration position);
+  Future<void> setVolume(double volume);
+  Future<void> dispose();
+
+  /// Invalidates old media events and confirmation waits without issuing an
+  /// engine command. In-flight commands are still drained before the next one.
+  void cancelPending();
+}
+
+final class PlaybackController {
+  /// By default completion stops unless an explicit repeat mode is selected.
+  PlaybackController(this._engine, {bool advanceOnEnd = false})
+    : _advanceOnEnd = advanceOnEnd {
+    _events = _engine.events.listen(_onAudioEvent);
+  }
+
+  final AudioEngine _engine;
+  final bool _advanceOnEnd;
+  Random? _random;
+  late final StreamSubscription<AudioEvent> _events;
+  final _changes = StreamController<PlaybackSnapshot>.broadcast();
+  final _seeked = StreamController<Duration>.broadcast(sync: true);
+
+  PlaybackSnapshot _state = const PlaybackSnapshot._();
+  PlaybackSnapshot get state => _state;
+  Stream<PlaybackSnapshot> get changes => _changes.stream;
+  Stream<Duration> get seeked => _seeked.stream;
+
+  List<PlayableTrack> _queue = [];
+  int _index = -1;
+  int _session = 0;
+  bool _opened = false;
+  bool _disposed = false;
+  PlaybackStatus _intent = PlaybackStatus.stopped;
+  Future<void> _tail = Future<void>.value();
+  Future<void>? _loading;
+  Future<void>? _disposal;
+
+  Future<void> setQueue(
+    Iterable<PlayableTrack> tracks, {
+    int index = 0,
+    bool play = true,
+  }) async {
+    if (_disposed) return;
+    final queue = List<PlayableTrack>.of(tracks);
+    if (queue.isNotEmpty) RangeError.checkValidIndex(index, queue);
+    _queue = queue;
+    if (state.shuffle && queue.isNotEmpty) _shuffleAfter(index);
+    await _select(
+      queue.isEmpty ? -1 : index,
+      play ? PlaybackStatus.playing : PlaybackStatus.paused,
+      queueChanged: true,
+    );
+  }
+
+  /// Adds to the actual playback order. An empty queue selects the entry
+  /// without fetching media until playback is requested.
+  Future<void> addToQueue(PlayableTrack entry, {bool playNext = false}) async {
+    if (_disposed) return;
+    final track = entry.track;
+    if (_sameTrack(state.track, track)) return;
+    final start = _index + 1;
+    final queued = _queue.indexWhere(
+      (existing) => _sameTrack(existing.track, track),
+      start,
+    );
+    if (queued >= 0) {
+      if (playNext) moveUpcoming(queued - start, 0);
+      return;
+    }
+    _queue.insert(playNext ? start : _queue.length, entry);
+    if (_index < 0) {
+      await _select(0, PlaybackStatus.stopped);
+    } else {
+      _publish(upcoming: _upcoming());
+    }
+  }
+
+  void moveUpcoming(int from, int to) {
+    if (_disposed || from == to || !_isUpcoming(from) || !_isUpcoming(to)) {
+      return;
+    }
+    final start = _index + 1;
+    _queue.insert(start + to, _queue.removeAt(start + from));
+    _publish(upcoming: _upcoming());
+  }
+
+  void removeUpcoming(int index) {
+    if (_disposed || !_isUpcoming(index)) return;
+    _queue.removeAt(_index + 1 + index);
+    _publish(upcoming: _upcoming());
+  }
+
+  Future<void> playUpcoming(int index) async {
+    if (_isUpcoming(index)) {
+      await _select(_index + 1 + index, PlaybackStatus.playing);
+    }
+  }
+
+  /// Replaces metadata on matching queued/current tracks without interrupting playback.
+  void refreshTrackMetadata(Track updated) {
+    if (_disposed) return;
+    var changed = false;
+    for (var i = 0; i < _queue.length; i++) {
+      final entry = _queue[i];
+      if (entry.track.identity == updated.identity) {
+        _queue[i] = PlayableTrack(updated, entry.localPath);
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    final current = state.track;
+    _publish(
+      replaceTrack: current != null && current.identity == updated.identity,
+      track: current != null && current.identity == updated.identity
+          ? updated
+          : current,
+      upcoming: _upcoming(),
+    );
+  }
+
+  /// Shuffles the unplayed suffix while preserving the track and history.
+  /// Turning it off continues linearly through the displayed order.
+  void setShuffle(bool shuffle) {
+    if (_disposed || shuffle == state.shuffle) return;
+    if (shuffle) _shuffleAfter(_index);
+    _publish(shuffle: shuffle, upcoming: shuffle ? _upcoming() : null);
+  }
+
+  void setRepeat(RepeatMode repeat) {
+    if (_disposed) return;
+    _publish(repeat: repeat);
+  }
+
+  bool _isUpcoming(int index) => index >= 0 && index < state.upcoming.length;
+
+  List<Track> _upcoming() => _index + 1 == _queue.length
+      ? const []
+      : List.unmodifiable(_queue.skip(_index + 1).map((entry) => entry.track));
+
+  static bool _sameTrack(Track? first, Track second) =>
+      first?.chatId == second.chatId && first?.messageId == second.messageId;
+
+  void _shuffleAfter(int index) {
+    if (_queue.length - index < 3) return;
+    final random = _random ??= Random();
+    for (var i = _queue.length - 1; i > index + 1; i--) {
+      final j = index + 1 + random.nextInt(i - index);
+      final swap = _queue[i];
+      _queue[i] = _queue[j];
+      _queue[j] = swap;
+    }
+  }
+
+  Future<void> play() async {
+    if (_disposed || _index == -1) return;
+    if (!_opened) {
+      _intent = PlaybackStatus.playing;
+      await (_loading ?? _select(_index, _intent));
+      return;
+    }
+    await _transport(PlaybackStatus.playing);
+  }
+
+  Future<void> pause() async {
+    if (_disposed || _intent == PlaybackStatus.stopped) return;
+    _intent = PlaybackStatus.paused;
+    if (_opened) await _transport(PlaybackStatus.paused);
+  }
+
+  Future<void> toggle() => _intent == PlaybackStatus.playing ? pause() : play();
+
+  Future<void> stop() => _select(_index, PlaybackStatus.stopped);
+
+  Future<void> next() async {
+    if (state.canNext) await _select(_nextIndex, _intent);
+  }
+
+  Future<void> previous({bool restartCurrent = false}) async {
+    if (restartCurrent &&
+        state.canSeek &&
+        (!state.canPrevious || state.position > const Duration(seconds: 3))) {
+      await seek(Duration.zero);
+      return;
+    }
+    if (state.canPrevious) await _select(_index - 1, _intent);
+  }
+
+  int get _nextIndex => _index + 1 < _queue.length ? _index + 1 : 0;
+
+  Future<void> seek(Duration position) => _seek(position, relative: false);
+
+  Future<void> seekBy(Duration offset) => _seek(offset, relative: true);
+
+  Future<void> setVolume(double volume) async {
+    if (_disposed) return;
+    if (volume.isNaN) throw const PlaybackException('Invalid playback volume.');
+    final value = volume.clamp(0.0, 1.0).toDouble();
+    await _serialize(() async {
+      if (_disposed || value == state.volume) return;
+      try {
+        await _engine.setVolume(value);
+      } catch (_) {
+        if (!_disposed) {
+          throw const PlaybackException('Could not change playback volume.');
+        }
+      }
+      if (!_disposed) _publish(volume: value);
+    });
+  }
+
+  Future<void> dispose() {
+    if (_disposal case final existing?) return existing;
+    _disposed = true;
+    _invalidate();
+    return _disposal = _dispose();
+  }
+
+  Future<void> _dispose() async {
+    try {
+      await _events.cancel();
+      await _serialize(_engine.dispose);
+    } catch (_) {
+      throw const PlaybackException('Could not close the audio player.');
+    } finally {
+      // Closing a stream may wait for a paused listener; disposal must not.
+      unawaited(_changes.close());
+      unawaited(_seeked.close());
+    }
+  }
+
+  bool _isCurrent(int session) => !_disposed && session == _session;
+
+  int _invalidate() {
+    final next = ++_session;
+    _opened = false;
+    _loading = null;
+    _engine.cancelPending();
+    return next;
+  }
+
+  Future<void> _select(
+    int index,
+    PlaybackStatus intent, {
+    bool queueChanged = false,
+  }) {
+    if (_disposed) return Future<void>.value();
+    final session = _invalidate();
+    queueChanged = queueChanged || index != _index;
+    _index = index;
+    final selected = index == -1 ? null : _queue[index];
+    final track = selected?.track;
+    _intent = selected == null ? PlaybackStatus.stopped : intent;
+    final loading = _intent != PlaybackStatus.stopped;
+    _publish(
+      replaceTrack: true,
+      track: track,
+      status: PlaybackStatus.stopped,
+      position: Duration.zero,
+      duration: identical(track, state.track) ? state.duration : Duration.zero,
+      upcoming: queueChanged ? _upcoming() : null,
+      isLoading: loading,
+      canSeek: false,
+    );
+
+    final stopped = _serialize(() async {
+      if (!_isCurrent(session)) return;
+      try {
+        await _engine.stop();
+      } catch (_) {
+        if (!_isCurrent(session)) return;
+        const error = PlaybackException('Could not stop audio playback.');
+        _finish(error: error, unload: false);
+        throw error;
+      }
+    });
+    if (!loading || selected == null) return stopped;
+    return _loading = _load(stopped, selected, session);
+  }
+
+  Future<void> _load(
+    Future<void> stopped,
+    PlayableTrack selected,
+    int session,
+  ) async {
+    try {
+      await stopped;
+      if (!_isCurrent(session)) return;
+      final String path;
+      try {
+        path = await selected.localPath();
+      } catch (failure) {
+        if (!_isCurrent(session)) return;
+        final error = failure is PlaybackException
+            ? failure
+            : const PlaybackException('Could not get the selected audio file.');
+        _finish(error: error, unload: false);
+        throw error;
+      }
+      if (!_isCurrent(session)) return;
+      await _serialize(() async {
+        if (!_isCurrent(session)) return;
+        try {
+          final progress = await _engine.open(path, session);
+          if (!_isCurrent(session) || progress == null) return;
+          _opened = true;
+          final shouldPlay = _intent == PlaybackStatus.playing;
+          _publish(
+            status: PlaybackStatus.paused,
+            position: progress.position,
+            duration: progress.duration > Duration.zero
+                ? progress.duration
+                : state.duration,
+            canSeek: progress.canSeek,
+            isLoading: shouldPlay,
+          );
+          if (shouldPlay) {
+            await _engine.play();
+            if (_isCurrent(session)) {
+              _publish(status: PlaybackStatus.playing, isLoading: false);
+            }
+          }
+        } catch (failure) {
+          if (!_isCurrent(session)) return;
+          final error = failure is PlaybackException
+              ? failure
+              : const PlaybackException(
+                  'Could not open the selected audio file.',
+                );
+          _finish(error: error);
+          throw error;
+        }
+      });
+    } finally {
+      if (_isCurrent(session)) {
+        _loading = null;
+        _publish(isLoading: false);
+      }
+    }
+  }
+
+  Future<void> _transport(PlaybackStatus target) {
+    final session = _session;
+    _intent = target;
+    return _serialize(() async {
+      if (!_isCurrent(session) || _intent != target || state.status == target) {
+        return;
+      }
+      try {
+        if (target == PlaybackStatus.playing) {
+          await _engine.play();
+        } else {
+          await _engine.pause();
+        }
+      } catch (_) {
+        if (!_isCurrent(session)) return;
+        const error = PlaybackException('Could not control audio playback.');
+        _finish(error: error);
+        throw error;
+      }
+      if (_isCurrent(session)) _publish(status: target);
+    });
+  }
+
+  Future<void> _seek(Duration offset, {required bool relative}) async {
+    if (_disposed || !state.canSeek) return;
+    final session = _session;
+    await _serialize(() async {
+      if (!_isCurrent(session) || !state.canSeek) return;
+      final target = relative
+          ? _relativeTarget(offset, state.position, state.duration)
+          : _bound(offset, state.duration);
+      if (target == state.position) return;
+      final Duration? actual;
+      try {
+        actual = await _engine.seek(target);
+      } catch (_) {
+        if (!_isCurrent(session)) return;
+        throw const PlaybackException(
+          'Could not seek in the selected audio file.',
+        );
+      }
+      if (!_isCurrent(session) || actual == null) return;
+      _publish(position: actual);
+      _seeked.add(state.position);
+    });
+  }
+
+  Future<void> _serialize(Future<void> Function() command) {
+    final result = _tail.then((_) => command());
+    _tail = result.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+    return result;
+  }
+
+  void _onAudioEvent(AudioEvent event) {
+    if (!_isCurrent(event.session) || !_opened) return;
+    switch (event) {
+      case AudioProgress(:final position, :final duration, :final canSeek):
+        _publish(
+          position: position,
+          duration: duration > Duration.zero ? duration : state.duration,
+          canSeek: canSeek,
+        );
+      case AudioEnded():
+        if (_intent == PlaybackStatus.playing) {
+          final repeat = state.repeat;
+          if (repeat == RepeatMode.one) {
+            _select(_index, PlaybackStatus.playing).ignore();
+            return;
+          }
+          if ((_advanceOnEnd || repeat == RepeatMode.all) && state.canNext) {
+            _select(_nextIndex, PlaybackStatus.playing).ignore();
+            return;
+          }
+        }
+        _finish(
+          position: state.duration > Duration.zero
+              ? state.duration
+              : state.position,
+        );
+      case AudioFailed():
+        _finish(error: const PlaybackException('Audio playback failed.'));
+    }
+  }
+
+  void _finish({
+    PlaybackException? error,
+    Duration? position,
+    bool unload = true,
+  }) {
+    final session = _invalidate();
+    _intent = PlaybackStatus.stopped;
+    _publish(
+      status: PlaybackStatus.stopped,
+      position: position ?? Duration.zero,
+      isLoading: false,
+      canSeek: false,
+      error: error,
+    );
+    if (!unload) return;
+    unawaited(
+      _serialize(() async {
+        if (!_isCurrent(session)) return;
+        try {
+          await _engine.stop();
+        } catch (_) {
+          if (_isCurrent(session)) {
+            _publish(
+              error: const PlaybackException('Could not stop audio playback.'),
+            );
+          }
+        }
+      }),
+    );
+  }
+
+  static Duration _bound(Duration position, Duration duration) {
+    if (position < Duration.zero) return Duration.zero;
+    return duration > Duration.zero && position > duration
+        ? duration
+        : position;
+  }
+
+  static Duration _relativeTarget(
+    Duration offset,
+    Duration position,
+    Duration duration,
+  ) {
+    if (offset < -position) return Duration.zero;
+    final limit = duration > Duration.zero
+        ? duration
+        : const Duration(microseconds: 0x7fffffffffffffff);
+    if (offset > limit - position) return limit;
+    return position + offset;
+  }
+
+  void _publish({
+    bool replaceTrack = false,
+    Track? track,
+    PlaybackStatus? status,
+    Duration? position,
+    Duration? duration,
+    double? volume,
+    List<Track>? upcoming,
+    bool? shuffle,
+    RepeatMode? repeat,
+    bool? isLoading,
+    bool? canSeek,
+    PlaybackException? error,
+  }) {
+    final previous = _state;
+    track = replaceTrack ? track : previous.track;
+    final problem = replaceTrack ? error : error ?? previous.error;
+    status ??= previous.status;
+    duration ??= previous.duration;
+    position = _bound(position ?? previous.position, duration);
+    volume ??= previous.volume;
+    canSeek ??= previous.canSeek;
+    upcoming ??= previous.upcoming;
+    shuffle ??= previous.shuffle;
+    repeat ??= previous.repeat;
+    isLoading ??= previous.isLoading;
+    final canNext =
+        _index >= 0 && (_index + 1 < _queue.length || repeat == RepeatMode.all);
+    final canPrevious = _index > 0;
+    if (identical(track, previous.track) &&
+        status == previous.status &&
+        position == previous.position &&
+        duration == previous.duration &&
+        volume == previous.volume &&
+        identical(upcoming, previous.upcoming) &&
+        shuffle == previous.shuffle &&
+        repeat == previous.repeat &&
+        isLoading == previous.isLoading &&
+        canSeek == previous.canSeek &&
+        canNext == previous.canNext &&
+        canPrevious == previous.canPrevious &&
+        identical(problem, previous.error)) {
+      return;
+    }
+    _changes.add(
+      _state = PlaybackSnapshot._(
+        track: track,
+        status: status,
+        position: position,
+        duration: duration,
+        volume: volume,
+        upcoming: upcoming,
+        shuffle: shuffle,
+        repeat: repeat,
+        isLoading: isLoading,
+        canNext: canNext,
+        canPrevious: canPrevious,
+        canSeek: canSeek,
+        error: problem,
+      ),
+    );
+  }
+}

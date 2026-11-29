@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Monochrome notification icon for Android system media controls. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="256"
+    android:viewportHeight="256">
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M204 34H90A56 56 0 0 0 90 146H166A20 20 0 0 1 166 186H52A18 18 0 0 0 52 222H166A56 56 0 0 0 166 110H90A20 20 0 0 1 90 70H204A18 18 0 0 0 204 34Z" />
+</vector>

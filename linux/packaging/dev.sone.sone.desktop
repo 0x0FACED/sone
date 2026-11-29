@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Sone
+Comment=Local-first music player with Telegram as a source
+Exec=sone
+Icon=dev.sone.sone
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=music;player;telegram;
+StartupNotify=true
+StartupWMClass=dev.sone.sone

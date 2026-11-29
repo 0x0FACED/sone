@@ -1,0 +1,118 @@
+# Architecture
+
+## Product stack proposal
+Flutter/Dart; Riverpod for state; SQLite/Drift for local metadata and FTS where available; TDLib via a maintained binding or a small FFI adapter; media_kit/libmpv as initial audio engine candidate; Linux MPRIS integration via a compatible adapter. Verify native dependencies, packaging, licensing and API compatibility before locking choices.
+
+## Boundaries
+- `app`: bootstrap, routing, theme, lifecycle.
+- `features/auth`, `features/sources`, `features/library`, `features/playback`, `features/playlists`, `features/settings`: UI and application logic.
+- `integrations/telegram`: TDLib request correlation, update dispatch, authorization, history pagination and file downloads.
+- `integrations/audio`: playback engine and state mapping.
+- `integrations/platform`: system media session and platform capabilities.
+- `data`: SQLite schema, migrations, queries and file cache.
+- `shared`: genuinely shared domain types and UI primitives.
+
+Avoid creating empty layers just to satisfy this outline. Dependency direction: UI -> application contracts -> adapters. No reverse dependency on widgets.
+
+## Data and concurrency
+Use account + chat ID + message ID as source identity; do not assume Telegram file IDs are durable global identifiers. Track metadata and local file cache are separate. Upsert idempotently; reconcile deletions and edits where supported. Persist sync cursors per source; paginate and back off on API throttling. Do not block UI on history sync. Keep one TDLib update receiver and correlate requests using unique request IDs. Design account switching and sign-out to cancel work and isolate data.
+
+Playback owns queue, current track, repeat/shuffle, position and transport state. Guard against stale downloads on rapid track changes. A cache entry in use must not be evicted. Initial playback strategy: complete download, then play locally; prefetch next tracks under bounded concurrency. Offline playback only for available cached files. True range streaming is deferred.
+
+## First spike acceptance
+On Linux: authorize a real account using locally supplied Telegram API credentials, select one chat, index audio, download and play a track, seek/pause/resume, switch tracks, verify MPRIS via `playerctl`. Restart and verify local catalog/session persistence. Document packaging constraints, credentials handling and any unresolved risks. Use local fixtures for automated tests; never require real credentials in CI.
+
+## Linux spike decisions
+
+The explicit `lib/linux_spike.dart` entrypoint composes Telegram, a small
+SQLite catalog, one playback controller, and MPRIS. It can run via `dart run`
+or as a Flutter GTK target. Riverpod and Drift remain options for the
+product; this slice does not need application-wide state wiring, schema
+generation, or FTS.
+
+| Component | Selected dependency and constraint | Packaging and license |
+| --- | --- | --- |
+| Telegram | [`tdlib` 1.8.70](https://pub.dev/packages/tdlib/versions/1.8.70), pinned to [native schema `c8828d50`](https://github.com/tdlib/td/tree/c8828d50f5eac2fc7089ce1089d7ce9095c61b5e). Flutter ≥3.38.0; app Dart constraint `^3.10.4`. | BSD-3-Clause binding; TDLib Boost-1.0. The [package hook](https://github.com/i-Naji/tdlib/blob/master/hook/tdjson_sources.json) verifies a pinned SHA-512 digest of [Linux x64/glibc prebuilt `0.1008070.0`](https://registry.npmjs.org/@prebuilt-tdlib/linux-x64-glibc/0.1008070.0). No custom FFI or native compile step in this checkout. |
+| Audio | [`media_kit` 1.2.6](https://pub.dev/packages/media_kit/versions/1.2.6) (Dart ≥3.1 <4), system `libmpv.so.2`. Validated with Arch mpv `1:0.42.0-2`. | MIT binding. The [Linux helper plugin](https://github.com/media-kit/media-kit/blob/main/libs/linux/media_kit_libs_linux/linux/CMakeLists.txt) does not bundle libmpv; the audio-only slice uses the binding directly. No libmpv/FFmpeg binaries in the Sone bundle. Upstream [mpv](https://github.com/mpv-player/mpv/blob/master/Copyright) is GPL-2.0-or-later by default; `-Dgpl=false` excludes its GPL-only code, but the linked [FFmpeg](https://ffmpeg.org/legal.html) and other dependencies can still change the effective terms. |
+| Catalog | [`sqlite3` 2.9.4](https://pub.dev/packages/sqlite3/versions/2.9.4), system `libsqlite3.so`; UPSERT needs SQLite ≥3.24.0. | MIT binding, [SQLite public domain](https://sqlite.org/copyright.html). No bundled SQLite binary. |
+| Platform | Sone exports [MPRIS 2.2](https://specifications.freedesktop.org/mpris/latest/) root and player interfaces through [`dbus` 0.8.1](https://pub.dev/packages/dbus/versions/0.8.1) (Dart ≥3.0 <4). `secret-tool` from libsecret accesses the local keyring. | `dbus` MPL-2.0: make the covered source available and retain notices when distributing executables. System libsecret is LGPL-2.1-or-later and is not bundled. A generic audio-service plugin would add a second playback abstraction that the spike does not need. |
+
+`flutter build linux --release --target lib/linux_spike.dart` produces
+the terminal slice in `build/linux/x64/release/bundle/`.
+Keep its binary, `lib/` and `data/` together per the
+[Flutter Linux packaging guide](https://docs.flutter.dev/platform-integration/linux/building).
+The TDLib code asset is bundled (about 60 MiB on x64); the prebuilt links
+[OpenSSL, zlib and libstdc++ statically](https://github.com/eilvelia/tdl/tree/main/packages/prebuilt-tdlib).
+The Arch-built launcher references `GLIBC_2.34`; this is not a portable
+distribution baseline. Inspect both launcher and bundled libraries with
+`ldd` and check dynamically loaded libraries with the actual launch paths.
+For a curated build, the wrapper supports `hooks.user_defines.tdlib.library_path`
+with a locally built, matching TDLib. Use a clean target-distro image for
+release testing rather than assuming the development bundle is portable.
+
+### Evidence
+
+- Arch x86-64/Wayland, Flutter 3.38.5 / Dart 3.10.4: formatting, analysis,
+  26 deterministic Flutter tests, and a Linux release build passed.
+- The packaged `--check-tdlib` loaded TDLib 1.8.70. A separate native
+  client emitted `authorizationStateWaitTdlibParameters` and closed
+  without submitting credentials. This is not end-to-end Telegram auth.
+- The release binary played local MP3/FLAC with libmpv. Captured non-silent
+  PCM at an isolated PipeWire sink. `playerctl` exercised metadata, pause,
+  absolute and relative seek, resume, next/previous and stop; the MPRIS
+  name disappeared after exit.
+  The smoke run used a local extraction of the signed Arch mpv package,
+  not a system-wide installation.
+- An isolated Secret Service verified hidden terminal input, key retention
+  after `--configure`, TTY echo restoration on SIGINT, and a competing
+  profile lock. Catalog selection and track metadata survived a SQLite
+  close/reopen in tests. Telegram session reuse is not yet verified.
+
+### Risk register
+
+| Risk | Current mitigation and remaining decision |
+| --- | --- |
+| Login and Telegram API behavior | Test the [real-account walkthrough](DEVELOPMENT.md#проверка-на-реальном-аккаунте), including permitted media in Saved Messages and restart. Verify the live login states and rate limits. Phone/code/2FA and email are implemented; QR, registration, and purchase-required flows are out of scope. |
+| Growing catalog and file cache | Only explicitly selected audio is downloaded. Files must finish downloading before playback, and stale requests cannot start an old track. Pages are upserted as received; `sync` scans from the beginning rather than resuming a persisted cursor. Before the product UI is connected, decide on cache bounds, reclamation, background sync, and deleted/changed metadata reconciliation. |
+| Native binary origin, compatibility and licensing | Keep the exact TDLib schema pin and verified checksum. Choose a supported distro baseline and validate it in a clean image. Before redistribution, inventory the exact prebuilt's statically linked code and notices, and decide whether to depend on distro libmpv or ship audited LGPL-compatible builds with corresponding sources and notices. |
+| Linux session assumptions | The credential store fails closed without working Secret Service. Validate additional desktop/keyring combinations and system media-key routing; `playerctl` on the session bus was exercised, hardware keys were not. |
+| Telegram distribution policy | This is a local developer spike, not a release. Before publishing, review [Telegram API terms](https://core.telegram.org/api/terms), including sponsored messages if exposing channel content. Secret/protected sources and non-savable/expiring audio are not indexed. |
+
+## Graphical Linux integration
+
+The default Linux entrypoint opens the real `LinuxMusicSession`, the SQLite
+catalog, and one `PlaybackController` used by both the Flutter shell and MPRIS.
+The native audio engine initializes on first playback, so a missing libmpv
+does not block sign-in or indexing. The GUI surfaces a playback failure;
+unavailable system controls do not block the in-app player. A window close
+requests asynchronous cleanup of the session, media service, and engine.
+
+`MusicSession` is the UI-facing contract. The Linux implementation owns the
+profile lock and keyring, typed auth prompts, Telegram client, and the selected
+chat's cached catalog. It publishes saved pages while sync runs; changing the
+source invalidates the previous sync, and a connection failure preserves
+previously saved pages. The downloader resolves each message via its source
+identity and hands off a complete local file. The shell observes playback
+snapshots and has no independent real queue or playback clock.
+
+Scope: one selected Telegram source, background scans from the start (no
+resumable cursor), session-local favorites and recent history. Queue edits,
+shuffle and repeat are shared with MPRIS; no bounded cache or live change
+reconciliation yet. API credentials and the encryption key reuse the
+diagnostic slice's private keyring entry and data directory.
+
+`--dart-define=SONE_DEMO=true` opts into fixtures only in debug builds. It opens
+neither Telegram nor libmpv. The local library and playback also run on
+Android, Windows and macOS; the Telegram session remains Linux-only.
+
+The [release workflow](DEVELOPMENT.md#ci-и-выпуск-релизов) targets these four
+platforms and builds the default app, not the diagnostic entrypoint.
+
+### Local cover-art enrichment
+
+For tracks missing embedded ID3/FLAC/MP4 cover art, `RemoteArtworkStore`
+cascades across key-free HTTP endpoints (iTunes Search, Deezer Search, and
+MusicBrainz + Cover Art Archive) using `dart:io`'s `HttpClient` without extra
+third-party packages, persists validated images in `artwork_cache/` indexed by
+SQLite `remote_artwork_cache` with negative-cache TTL and cache-size bounds, and
+is gated by the persisted `remote_artwork_enabled` preference in Settings.

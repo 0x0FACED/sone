@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
+<title>Sone app icon concept C — S disc</title>
+<rect width="256" height="256" rx="56" fill="#AAD8BE"/>
+<circle cx="128" cy="128" r="92" fill="#192A22"/>
+<g transform="translate(128 128) scale(0.6) translate(-128 -128)">
+<path d="M204 52H90A38 38 0 0 0 90 128H166A38 38 0 0 1 166 204H52" fill="none" stroke="#AAD8BE" stroke-width="36" stroke-linecap="round"/>
+</g>
+</svg>

@@ -1,0 +1,1416 @@
+import 'dart:async';
+import 'dart:math' as math;
+
+import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:flutter/material.dart';
+
+import '../../l10n/generated/app_localizations.dart';
+import 'artwork.dart';
+import 'components.dart';
+import 'design.dart';
+import 'model.dart';
+import 'track_editor_sheet.dart';
+
+String _displayTitle(AppLocalizations l10n, ShellTrack track) =>
+    track.title.isEmpty ? l10n.untitledTrack : track.title;
+
+final class DesktopPlayerBar extends StatelessWidget {
+  const DesktopPlayerBar({
+    required this.model,
+    required this.onShowQueue,
+    required this.queueVisible,
+    super.key,
+  });
+
+  final ShellController model;
+  final VoidCallback onShowQueue;
+  final bool queueVisible;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final track = model.current;
+    return SoneSurface(
+      clipBehavior: Clip.none,
+      child: SizedBox(
+        height: 84,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: SoneSpace.lg),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final wide = constraints.maxWidth >= 740;
+              final centerWidth = (constraints.maxWidth * 0.48)
+                  .clamp(240.0, 520.0)
+                  .toDouble();
+              return Row(
+                spacing: SoneSpace.md,
+                children: [
+                  Expanded(
+                    child: Row(
+                      spacing: SoneSpace.sm,
+                      children: [
+                        TrackArtwork(
+                          artwork: track?.artwork,
+                          localPath: track?.localPath,
+                          title: track?.title ?? '',
+                          artist: track?.artist ?? '',
+                          album: track?.album ?? '',
+                          size: 48,
+                          priority: true,
+                          precacheHiRes: true,
+                        ),
+                        Expanded(
+                          child: _TrackLabels(track: track, playback: model),
+                        ),
+                        if (track != null && wide)
+                          _FavoriteButton(model: model),
+                      ],
+                    ),
+                  ),
+                  SizedBox(
+                    width: centerWidth,
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        _Transport(model: model, desktop: true),
+                        _SeekBar(model: model, desktop: true),
+                      ],
+                    ),
+                  ),
+                  Expanded(
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      spacing: SoneSpace.xs,
+                      children: [
+                        SoneIconButton(
+                          icon: Icons.queue_music_rounded,
+                          tooltip: queueVisible
+                              ? l10n.hideQueue
+                              : l10n.showQueue,
+                          selected: queueVisible,
+                          onPressed: onShowQueue,
+                          size: 36,
+                        ),
+                        Flexible(
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 126),
+                            child: _Volume(model: model),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+final class NowPlayingPanel extends StatelessWidget {
+  const NowPlayingPanel({required this.model, this.onClose, super.key});
+
+  final ShellController model;
+  final VoidCallback? onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final track = model.current;
+    return SoneSurface(
+      child: Column(
+        children: [
+          _PanelHeading(title: l10n.nowPlaying, onClose: onClose),
+          Expanded(
+            child: CustomScrollView(
+              primary: false,
+              slivers: [
+                SliverPadding(
+                  padding: const EdgeInsets.fromLTRB(
+                    SoneSpace.lg,
+                    0,
+                    SoneSpace.lg,
+                    SoneSpace.sm,
+                  ),
+                  sliver: SliverToBoxAdapter(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        TrackArtwork(
+                          artwork: track?.artwork,
+                          localPath: track?.localPath,
+                          title: track?.title ?? '',
+                          artist: track?.artist ?? '',
+                          album: track?.album ?? '',
+                          radius: SoneRadius.control,
+                          priority: true,
+                        ),
+                        const SizedBox(height: SoneSpace.md),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: _TrackLabels(
+                                track: track,
+                                playback: model,
+                                titleSize: 20,
+                                subtitleSize: 13,
+                                marquee: true,
+                                fadeColor: SonePalette.surface,
+                              ),
+                            ),
+                            _FavoriteButton(model: model),
+                          ],
+                        ),
+                        _SeekBar(model: model, desktop: true),
+                        const SizedBox(height: SoneSpace.lg),
+                        const Divider(height: 1),
+                        Padding(
+                          padding: const EdgeInsets.only(top: SoneSpace.lg),
+                          child: Text(l10n.upNext, style: SoneType.title),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                _QueueSliver(model: model),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+final class MiniPlayer extends StatelessWidget {
+  const MiniPlayer({required this.model, required this.onOpen, super.key});
+
+  final ShellController model;
+  final VoidCallback onOpen;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final track = model.current;
+    return Semantics(
+      button: true,
+      hint: l10n.openPlayer,
+      child: SoneTapCard(
+        onTap: onOpen,
+        color: SonePalette.elevated,
+        radius: SoneRadius.panel + 2,
+        pressedScale: 0.982,
+        border: Border.all(color: SonePalette.border),
+        shadows: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.42),
+            blurRadius: 20,
+            offset: const Offset(0, 6),
+          ),
+        ],
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(
+                SoneSpace.sm,
+                SoneSpace.sm,
+                SoneSpace.xs,
+                0,
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Row(
+                      spacing: SoneSpace.sm,
+                      children: [
+                        TrackArtwork(
+                          artwork: track?.artwork,
+                          localPath: track?.localPath,
+                          title: track?.title ?? '',
+                          artist: track?.artist ?? '',
+                          album: track?.album ?? '',
+                          size: 42,
+                          priority: true,
+                          precacheHiRes: true,
+                        ),
+                        Expanded(
+                          child: _TrackLabels(track: track, playback: model),
+                        ),
+                      ],
+                    ),
+                  ),
+                  _PlayPauseButton(model: model),
+                  SoneIconButton(
+                    icon: Icons.skip_next_rounded,
+                    tooltip: l10n.nextTrack,
+                    onPressed: model.canNext ? model.next : null,
+                  ),
+                ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(
+                SoneSpace.sm,
+                0,
+                SoneSpace.sm,
+                SoneSpace.xs,
+              ),
+              child: _SeekBar(model: model, desktop: true, compact: true),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+Future<void> openNowPlayingSheet(BuildContext context, ShellController model) =>
+    openSoneSheetRoute<void>(context, (_) => NowPlayingPage(model: model));
+
+final class NowPlayingPage extends StatefulWidget {
+  const NowPlayingPage({required this.model, super.key});
+
+  final ShellController model;
+
+  @override
+  State<NowPlayingPage> createState() => _NowPlayingPageState();
+}
+
+final class _NowPlayingPageState extends State<NowPlayingPage> {
+  final _scrollController = ScrollController();
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  void _showQueue(BuildContext context) {
+    final model = widget.model;
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: SonePalette.surface,
+      isScrollControlled: true,
+      useSafeArea: true,
+      showDragHandle: true,
+      builder: (context) => FractionallySizedBox(
+        heightFactor: 0.72,
+        child: SafeArea(
+          top: false,
+          child: Column(
+            children: [
+              _PanelHeading(
+                title: AppLocalizations.of(context).queue,
+                onClose: () => Navigator.pop(context),
+              ),
+              Expanded(
+                child: ListenableBuilder(
+                  listenable: model,
+                  builder: (context, _) => CustomScrollView(
+                    primary: false,
+                    slivers: [_QueueSliver(model: model, touch: true)],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildContent(BuildContext context, Widget? child) {
+    final l10n = AppLocalizations.of(context);
+    final model = widget.model;
+    final track = model.current;
+    final upcoming = model.upcoming.firstOrNull;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        TrackArtwork(
+          artwork: track?.artwork,
+          localPath: track?.localPath,
+          title: track?.title ?? '',
+          artist: track?.artist ?? '',
+          album: track?.album ?? '',
+          radius: SoneRadius.panel,
+          priority: true,
+        ),
+        const SizedBox(height: SoneSpace.xl),
+        Row(
+          children: [
+            Expanded(
+              child: _TrackLabels(
+                track: track,
+                playback: model,
+                titleSize: 28,
+                subtitleSize: 15,
+                marquee: true,
+                fadeColor: SonePalette.background,
+              ),
+            ),
+            if (track != null && model.canEditTrack(track))
+              SoneIconButton(
+                icon: Icons.edit_outlined,
+                tooltip: l10n.editTrack,
+                onPressed: () =>
+                    unawaited(showTrackEditor(context, model, track)),
+                size: 44,
+                iconSize: 20,
+              ),
+            _FavoriteButton(model: model, size: 48),
+          ],
+        ),
+        const SizedBox(height: SoneSpace.md),
+        _SeekBar(model: model),
+        const SizedBox(height: SoneSpace.lg),
+        _Transport(model: model),
+        const SizedBox(height: SoneSpace.xl),
+        SoneTapCard(
+          onTap: () => _showQueue(context),
+          color: SonePalette.surface,
+          radius: SoneRadius.panel,
+          pressedScale: 0.98,
+          border: Border.all(color: SonePalette.border),
+          child: Padding(
+            padding: const EdgeInsets.all(SoneSpace.md),
+            child: Row(
+              spacing: SoneSpace.md,
+              children: [
+                const Icon(Icons.queue_music_rounded),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(l10n.queue),
+                      Text(
+                        upcoming == null
+                            ? l10n.queueEmpty
+                            : _displayTitle(l10n, upcoming),
+                        style: SoneType.caption,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
+                  ),
+                ),
+                const Icon(
+                  Icons.chevron_right_rounded,
+                  color: SonePalette.muted,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final model = widget.model;
+    return SoneSwipeDismissSheet(
+      scrollController: _scrollController,
+      title: l10n.nowPlaying,
+      subtitle: model.demo ? l10n.demoSilent : null,
+      child: SingleChildScrollView(
+        controller: _scrollController,
+        physics: const ClampingScrollPhysics(),
+        padding: const EdgeInsets.fromLTRB(
+          SoneSpace.xl,
+          SoneSpace.md,
+          SoneSpace.xl,
+          SoneSpace.xl,
+        ),
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 420),
+            child: ListenableBuilder(listenable: model, builder: _buildContent),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+final class _PanelHeading extends StatelessWidget {
+  const _PanelHeading({required this.title, this.onClose});
+
+  final String title;
+  final VoidCallback? onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(
+        SoneSpace.lg,
+        SoneSpace.sm,
+        SoneSpace.sm,
+        SoneSpace.sm,
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Semantics(
+              header: true,
+              child: Text(title, style: SoneType.sectionTitle),
+            ),
+          ),
+          if (onClose case final close?)
+            SoneIconButton(
+              icon: Icons.close_rounded,
+              tooltip: AppLocalizations.of(context).close,
+              onPressed: close,
+            )
+          else
+            const SizedBox(height: 36),
+        ],
+      ),
+    );
+  }
+}
+
+final class _TrackLabels extends StatelessWidget {
+  const _TrackLabels({
+    required this.track,
+    this.playback,
+    this.titleSize = 14,
+    this.subtitleSize = 12,
+    this.marquee = false,
+    this.fadeColor = SonePalette.surface,
+  });
+
+  final ShellTrack? track;
+  final ShellController? playback;
+  final double titleSize;
+  final double subtitleSize;
+  final bool marquee;
+  final Color fadeColor;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final track = this.track;
+    final loading = playback?.isLoading == true;
+    final failed = playback?.hasPlaybackError == true;
+    final status = loading
+        ? l10n.loadingAudio
+        : failed
+        ? l10n.audioFailed
+        : null;
+    final title = track == null
+        ? status ?? l10n.nothingPlaying
+        : _displayTitle(l10n, track);
+    final subtitle = track == null
+        ? status == null
+              ? l10n.pickTrack
+              : null
+        : status ?? (track.artist.isEmpty ? l10n.unknownArtist : track.artist);
+    final titleStyle = SoneType.title.copyWith(
+      fontSize: titleSize,
+      height: 1.15,
+    );
+    final subtitleStyle = SoneType.metadata.copyWith(
+      color: failed && !loading ? Theme.of(context).colorScheme.error : null,
+      fontSize: subtitleSize,
+      height: 1.15,
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      spacing: SoneSpace.xs,
+      children: [
+        Semantics(
+          liveRegion: track == null && status != null,
+          child: marquee
+              ? _MarqueeText(
+                  text: title,
+                  style: titleStyle,
+                  fadeColor: fadeColor,
+                )
+              : Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: titleStyle,
+                ),
+        ),
+        if (subtitle != null)
+          Semantics(
+            liveRegion: status != null,
+            child: Text(
+              subtitle,
+              maxLines: status == null ? 1 : 2,
+              overflow: TextOverflow.ellipsis,
+              style: subtitleStyle,
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+/// Slowly scrolls overflowing single-line titles and pauses at the beginning.
+final class _MarqueeText extends StatefulWidget {
+  const _MarqueeText({
+    required this.text,
+    required this.style,
+    required this.fadeColor,
+  });
+
+  final String text;
+  final TextStyle style;
+  final Color fadeColor;
+
+  @override
+  State<_MarqueeText> createState() => _MarqueeTextState();
+}
+
+class _MarqueeTextState extends State<_MarqueeText> {
+  static const _startPause = Duration(milliseconds: 2200);
+  static const _endPause = Duration(milliseconds: 1200);
+  static const _fadeDuration = Duration(milliseconds: 260);
+  static const _pixelsPerSecond = 26.0;
+
+  final _scrollController = ScrollController();
+  Timer? _timer;
+  double _overflow = 0;
+  double _opacity = 1;
+  bool _scheduled = false;
+  int _cycleId = 0;
+
+  @override
+  void didUpdateWidget(covariant _MarqueeText oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.text != widget.text || oldWidget.style != widget.style) {
+      _resetCycle();
+    }
+  }
+
+  @override
+  void dispose() {
+    _cycleId++;
+    _timer?.cancel();
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  void _resetCycle() {
+    _cycleId++;
+    _timer?.cancel();
+    _scheduled = false;
+    if (_scrollController.hasClients && _scrollController.offset != 0) {
+      _scrollController.jumpTo(0);
+    }
+    if (_opacity != 1) {
+      _opacity = 1;
+    }
+  }
+
+  void _schedule(double overflow) {
+    if ((_overflow - overflow).abs() > 1) {
+      _overflow = overflow;
+      _resetCycle();
+    }
+    if (_overflow <= 1 || _scheduled) return;
+    _scheduled = true;
+    final cycle = _cycleId;
+    _timer?.cancel();
+    _timer = Timer(_startPause, () async {
+      if (!mounted || cycle != _cycleId || !_scrollController.hasClients) {
+        return;
+      }
+      final maxScroll = _scrollController.position.maxScrollExtent;
+      if (maxScroll <= 1) return;
+      final ms = ((maxScroll / _pixelsPerSecond) * 1000).round().clamp(
+        1200,
+        16000,
+      );
+      await _scrollController.animateTo(
+        maxScroll,
+        duration: Duration(milliseconds: ms),
+        curve: Curves.linear,
+      );
+      if (!mounted || cycle != _cycleId) return;
+      _timer = Timer(_endPause, () {
+        if (!mounted || cycle != _cycleId) return;
+        setState(() => _opacity = 0);
+        _timer = Timer(_fadeDuration, () {
+          if (!mounted || cycle != _cycleId) return;
+          if (_scrollController.hasClients) _scrollController.jumpTo(0);
+          setState(() {
+            _opacity = 1;
+            _scheduled = false;
+          });
+          _schedule(_overflow);
+        });
+      });
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final disableAnimations = MediaQuery.disableAnimationsOf(context);
+    final scaler = MediaQuery.textScalerOf(context);
+    final direction = Directionality.of(context);
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final painter = TextPainter(
+          text: TextSpan(text: widget.text, style: widget.style),
+          maxLines: 1,
+          textDirection: direction,
+          textScaler: scaler,
+        )..layout();
+        final overflow = math.max(0.0, painter.width - constraints.maxWidth);
+        if (overflow <= 1.0 || disableAnimations) {
+          _resetCycle();
+          return Text(
+            widget.text,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: widget.style,
+          );
+        }
+
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _schedule(overflow);
+        });
+
+        return AnimatedOpacity(
+          opacity: _opacity,
+          duration: _fadeDuration,
+          child: Stack(
+            children: [
+              SingleChildScrollView(
+                controller: _scrollController,
+                scrollDirection: Axis.horizontal,
+                physics: const NeverScrollableScrollPhysics(),
+                child: Text(
+                  widget.text,
+                  maxLines: 1,
+                  softWrap: false,
+                  style: widget.style,
+                ),
+              ),
+              PositionedDirectional(
+                end: 0,
+                top: 0,
+                bottom: 0,
+                width: 18,
+                child: IgnorePointer(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: AlignmentDirectional.centerStart,
+                        end: AlignmentDirectional.centerEnd,
+                        colors: [
+                          widget.fadeColor.withValues(alpha: 0),
+                          widget.fadeColor,
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+enum _QueueAction { up, down, remove }
+
+final class _QueueSliver extends StatelessWidget {
+  const _QueueSliver({required this.model, this.touch = false});
+
+  final ShellController model;
+  final bool touch;
+
+  int _resolveTrack(List<ShellTrack> snapshot, int index) {
+    final current = model.upcoming;
+    if (identical(current, snapshot)) return index;
+    final track = snapshot[index];
+    return current.indexWhere((item) => item.id == track.id);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final tracks = model.upcoming;
+    return SliverPadding(
+      padding: const EdgeInsets.fromLTRB(
+        SoneSpace.sm,
+        0,
+        SoneSpace.sm,
+        SoneSpace.lg,
+      ),
+      sliver: tracks.isEmpty
+          ? SliverToBoxAdapter(
+              child: Padding(
+                padding: const EdgeInsets.all(SoneSpace.sm),
+                child: Text(l10n.queueEmpty, style: SoneType.metadata),
+              ),
+            )
+          : SliverReorderableList(
+              itemCount: tracks.length,
+              onReorder: (oldIndex, newIndex) {
+                final to = newIndex > oldIndex ? newIndex - 1 : newIndex;
+                if (oldIndex != to && identical(model.upcoming, tracks)) {
+                  model.moveUpcoming(oldIndex, to);
+                }
+              },
+              proxyDecorator: (child, index, animation) => Material(
+                color: SonePalette.elevated,
+                elevation: 6,
+                borderRadius: BorderRadius.circular(SoneRadius.control),
+                child: child,
+              ),
+              itemBuilder: (context, index) {
+                final track = tracks[index];
+                final title = _displayTitle(l10n, track);
+                return Row(
+                  key: ValueKey(track.id),
+                  children: [
+                    Expanded(
+                      child: Tooltip(
+                        message: l10n.playNamed(title),
+                        child: SoneTapCard(
+                          color: Colors.transparent,
+                          radius: SoneRadius.control,
+                          pressedScale: 0.985,
+                          onTap: () {
+                            final currentIndex = _resolveTrack(tracks, index);
+                            if (currentIndex >= 0) {
+                              model.playUpcoming(currentIndex);
+                            }
+                          },
+                          child: Padding(
+                            padding: const EdgeInsets.all(SoneSpace.sm),
+                            child: Row(
+                              spacing: SoneSpace.sm,
+                              children: [
+                                TrackArtwork(
+                                  artwork: track.artwork,
+                                  localPath: track.localPath,
+                                  title: track.title,
+                                  artist: track.artist,
+                                  album: track.album,
+                                  size: 36,
+                                  priority: true,
+                                ),
+                                Expanded(child: _TrackLabels(track: track)),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    PopupMenuButton<_QueueAction>(
+                      tooltip: l10n.actionsNamed(title),
+                      icon: const Icon(
+                        Icons.more_horiz_rounded,
+                        color: SonePalette.muted,
+                      ),
+                      padding: EdgeInsets.zero,
+                      iconSize: touch ? 24 : 20,
+                      onSelected: (action) {
+                        final currentIndex = _resolveTrack(tracks, index);
+                        if (currentIndex < 0) return;
+                        switch (action) {
+                          case _QueueAction.up:
+                            model.moveUpcoming(currentIndex, currentIndex - 1);
+                          case _QueueAction.down:
+                            model.moveUpcoming(currentIndex, currentIndex + 1);
+                          case _QueueAction.remove:
+                            model.removeUpcoming(currentIndex);
+                        }
+                      },
+                      itemBuilder: (context) => [
+                        PopupMenuItem(
+                          value: _QueueAction.up,
+                          enabled: index > 0,
+                          child: Text(l10n.moveUp),
+                        ),
+                        PopupMenuItem(
+                          value: _QueueAction.down,
+                          enabled: index < tracks.length - 1,
+                          child: Text(l10n.moveDown),
+                        ),
+                        PopupMenuItem(
+                          value: _QueueAction.remove,
+                          child: Text(l10n.removeFromQueue),
+                        ),
+                      ],
+                    ),
+                    if (tracks.length > 1)
+                      ReorderableDragStartListener(
+                        index: index,
+                        child: MouseRegion(
+                          cursor: SystemMouseCursors.grab,
+                          child: Tooltip(
+                            message: l10n.reorderQueue,
+                            excludeFromSemantics: true,
+                            child: SizedBox(
+                              width: touch ? 48 : 30,
+                              height: touch ? 48 : 44,
+                              child: const Icon(
+                                Icons.drag_handle_rounded,
+                                size: 19,
+                                color: SonePalette.muted,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                );
+              },
+            ),
+    );
+  }
+}
+
+final class _SeekBar extends StatefulWidget {
+  const _SeekBar({
+    required this.model,
+    this.desktop = false,
+    this.compact = false,
+  });
+
+  final ShellController model;
+  final bool desktop;
+  final bool compact;
+
+  @override
+  State<_SeekBar> createState() => _SeekBarState();
+}
+
+final class _SeekBarState extends State<_SeekBar>
+    with SingleTickerProviderStateMixin {
+  double? _preview;
+  double? _pendingSeek;
+  double? _preSeekPositionMs;
+  Timer? _pendingTimer;
+  ValueListenable<Duration>? _listenedPosition;
+  Object? _lastTrackId;
+  double _lastNormalizedProgress = 0;
+  double _animFromNormalized = 0;
+  late final AnimationController _switchController;
+
+  @override
+  void initState() {
+    super.initState();
+    _switchController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 220),
+    );
+    _lastTrackId = widget.model.current?.id;
+    _attachPositionListener();
+  }
+
+  void _attachPositionListener() {
+    final target = widget.model.position;
+    if (identical(_listenedPosition, target)) return;
+    _listenedPosition?.removeListener(_onPositionChanged);
+    _listenedPosition = target..addListener(_onPositionChanged);
+  }
+
+  void _clearPendingSeek() {
+    _pendingTimer?.cancel();
+    _pendingTimer = null;
+    _pendingSeek = null;
+    _preSeekPositionMs = null;
+  }
+
+  void _onPositionChanged() {
+    final pending = _pendingSeek;
+    if (pending == null) return;
+    final currentMs = widget.model.position.value.inMilliseconds.toDouble();
+    final preSeek = _preSeekPositionMs;
+    final moved =
+        preSeek == null ||
+        (currentMs - preSeek).abs() > 50 ||
+        (currentMs - pending).abs() <= 50;
+    if (moved && (currentMs - pending).abs() <= 600) {
+      if (mounted) {
+        setState(_clearPendingSeek);
+      } else {
+        _clearPendingSeek();
+      }
+    }
+  }
+
+  @override
+  void didUpdateWidget(_SeekBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.model, widget.model)) {
+      _attachPositionListener();
+    }
+    final trackId = widget.model.current?.id;
+    if (trackId != _lastTrackId) {
+      _preview = null;
+      _clearPendingSeek();
+      if (_lastTrackId != null &&
+          trackId != null &&
+          _lastNormalizedProgress > 0) {
+        _animFromNormalized = _currentVisualNormalized();
+        _switchController.forward(from: 0);
+      } else {
+        _switchController.stop();
+      }
+      _lastTrackId = trackId;
+    } else if (!widget.model.canSeek) {
+      _preview = null;
+      _clearPendingSeek();
+    }
+  }
+
+  @override
+  void dispose() {
+    _pendingTimer?.cancel();
+    _listenedPosition?.removeListener(_onPositionChanged);
+    _switchController.dispose();
+    super.dispose();
+  }
+
+  double _currentVisualNormalized() {
+    if (_switchController.isAnimating) {
+      final t = Curves.easeOutCubic.transform(_switchController.value);
+      return _animFromNormalized +
+          (_lastNormalizedProgress - _animFromNormalized) * t;
+    }
+    return _lastNormalizedProgress;
+  }
+
+  Duration _asDuration(double value) => Duration(milliseconds: value.round());
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final model = widget.model;
+    final trackId = model.current?.id;
+    final duration = model.playbackDuration > Duration.zero
+        ? model.playbackDuration
+        : (model.current?.duration ?? Duration.zero);
+    final end = duration.inMilliseconds.toDouble();
+    final hasDuration = end > 0;
+    final enabled = model.canSeek && hasDuration;
+    final desktop = widget.desktop;
+    final compact = widget.compact;
+    final sliderHeight = compact ? 18.0 : (desktop ? 24.0 : 36.0);
+    final totalText = hasDuration ? formatDuration(duration) : '—';
+    final total = AnimatedSwitcher(
+      duration: const Duration(milliseconds: 220),
+      switchInCurve: Curves.easeOutCubic,
+      switchOutCurve: Curves.easeInCubic,
+      layoutBuilder: (currentChild, previousChildren) => Stack(
+        alignment: Alignment.centerRight,
+        children: [...previousChildren, ?currentChild],
+      ),
+      transitionBuilder: (child, animation) =>
+          FadeTransition(opacity: animation, child: child),
+      child: _TimeLabel(totalText, key: ValueKey<String>(totalText)),
+    );
+    final seek = ValueListenableBuilder<Duration>(
+      valueListenable: model.position,
+      builder: (context, position, _) {
+        final activeTarget = enabled ? (_preview ?? _pendingSeek) : null;
+        final rawValue = (activeTarget ?? position.inMilliseconds.toDouble())
+            .clamp(0.0, hasDuration ? end : 0.0)
+            .toDouble();
+        final targetNormalized = hasDuration
+            ? (rawValue / end).clamp(0.0, 1.0)
+            : 0.0;
+        if (activeTarget == null) {
+          _lastNormalizedProgress = targetNormalized;
+        }
+        final time = hasDuration
+            ? formatDuration(_asDuration(rawValue))
+            : position > Duration.zero
+            ? formatDuration(position)
+            : '—';
+        final elapsed = _TimeLabel(time, active: _preview != null);
+        Widget buildSliderForValue(double sliderValue) {
+          Widget slider = SizedBox(
+            height: sliderHeight,
+            child: Semantics(
+              label: l10n.playbackPosition,
+              child: Slider(
+                value: sliderValue,
+                max: hasDuration ? end : 1,
+                label: time,
+                onChangeStart: enabled
+                    ? (value) {
+                        _switchController.stop();
+                        _clearPendingSeek();
+                        setState(() => _preview = value);
+                      }
+                    : null,
+                onChanged: enabled
+                    ? (value) => setState(() => _preview = value)
+                    : null,
+                onChangeEnd: enabled
+                    ? (value) {
+                        if (model.canSeek && model.current?.id == trackId) {
+                          _preSeekPositionMs = model
+                              .position
+                              .value
+                              .inMilliseconds
+                              .toDouble();
+                          _pendingSeek = value;
+                          _pendingTimer?.cancel();
+                          _pendingTimer = Timer(
+                            const Duration(milliseconds: 750),
+                            () {
+                              _pendingTimer = null;
+                              if (!mounted || _pendingSeek == null) return;
+                              setState(_clearPendingSeek);
+                            },
+                          );
+                          _preview = null;
+                          model.seek(_asDuration(value));
+                          if (mounted) setState(() {});
+                        } else {
+                          setState(() {
+                            _preview = null;
+                            _clearPendingSeek();
+                          });
+                        }
+                      }
+                    : null,
+                semanticFormatterCallback: (value) =>
+                    formatDuration(_asDuration(value)),
+              ),
+            ),
+          );
+          if (!enabled && model.isLoading && hasDuration) {
+            final baseTheme = SliderTheme.of(context);
+            slider = SliderTheme(
+              data: baseTheme.copyWith(
+                disabledActiveTrackColor:
+                    baseTheme.activeTrackColor ?? SonePalette.accent,
+                disabledInactiveTrackColor:
+                    baseTheme.inactiveTrackColor ?? SonePalette.border,
+                disabledThumbColor: baseTheme.thumbColor ?? SonePalette.accent,
+              ),
+              child: slider,
+            );
+          }
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            spacing: SoneSpace.sm,
+            children: [
+              elapsed,
+              Expanded(child: slider),
+              total,
+            ],
+          );
+        }
+
+        if (_switchController.isAnimating &&
+            activeTarget == null &&
+            hasDuration) {
+          return AnimatedBuilder(
+            animation: _switchController,
+            builder: (context, _) {
+              final t = Curves.easeOutCubic.transform(_switchController.value);
+              final ratio =
+                  (_animFromNormalized +
+                          (targetNormalized - _animFromNormalized) * t)
+                      .clamp(0.0, 1.0);
+              return buildSliderForValue(ratio * end);
+            },
+          );
+        }
+        return buildSliderForValue(rawValue);
+      },
+    );
+    return SliderTheme(
+      data: desktop
+          ? _desktopSliderTheme(context)
+          : _playerSliderTheme(context),
+      child: seek,
+    );
+  }
+}
+
+final class _TimeLabel extends StatelessWidget {
+  const _TimeLabel(this.text, {super.key, this.active = false});
+
+  static final _activeStyle = SoneType.time.copyWith(color: SonePalette.accent);
+
+  final String text;
+  final bool active;
+
+  @override
+  Widget build(BuildContext context) {
+    return Text(text, style: active ? _activeStyle : SoneType.time);
+  }
+}
+
+SliderThemeData _desktopSliderTheme(BuildContext context) {
+  return SliderTheme.of(context).copyWith(
+    trackHeight: 3,
+    thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 4),
+    overlayShape: const RoundSliderOverlayShape(overlayRadius: 11),
+    padding: const EdgeInsets.symmetric(horizontal: 5),
+  );
+}
+
+SliderThemeData _playerSliderTheme(BuildContext context) {
+  return SliderTheme.of(context).copyWith(
+    trackHeight: 4,
+    thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
+    overlayShape: const RoundSliderOverlayShape(overlayRadius: 14),
+    padding: const EdgeInsets.symmetric(horizontal: 6),
+  );
+}
+
+final class _Volume extends StatelessWidget {
+  const _Volume({required this.model});
+
+  final ShellController model;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final volume = model.volume;
+    String percent(double value) => l10n.percent((value * 100).round());
+    return Row(
+      children: [
+        Icon(
+          volume == 0
+              ? Icons.volume_off_rounded
+              : volume < 0.5
+              ? Icons.volume_down_rounded
+              : Icons.volume_up_rounded,
+          size: 18,
+          color: model.current == null ? SonePalette.dim : SonePalette.muted,
+        ),
+        Expanded(
+          child: SliderTheme(
+            data: _desktopSliderTheme(context),
+            child: Semantics(
+              label: l10n.volume,
+              child: Slider(
+                value: volume,
+                label: percent(volume),
+                onChanged: model.current == null ? null : model.setVolume,
+                semanticFormatterCallback: percent,
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+final class _Transport extends StatelessWidget {
+  const _Transport({required this.model, this.desktop = false});
+
+  final ShellController model;
+  final bool desktop;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final enabled = model.current != null;
+    final repeat = model.repeat;
+    final size = desktop ? 36.0 : 48.0;
+    final iconSize = desktop ? 20.0 : 24.0;
+    final shuffle = SoneIconButton(
+      icon: Icons.shuffle_rounded,
+      tooltip: model.shuffle ? l10n.disableShuffle : l10n.shuffle,
+      onPressed: enabled ? model.toggleShuffle : null,
+      selected: model.shuffle,
+      size: size,
+      iconSize: iconSize,
+    );
+    final previous = SoneIconButton(
+      icon: Icons.skip_previous_rounded,
+      tooltip: l10n.previousTrack,
+      onPressed: model.canPrevious || model.isPlaying ? model.previous : null,
+      size: size,
+      iconSize: iconSize + 4,
+    );
+    final next = SoneIconButton(
+      icon: Icons.skip_next_rounded,
+      tooltip: l10n.nextTrack,
+      onPressed: model.canNext ? model.next : null,
+      size: size,
+      iconSize: iconSize + 4,
+    );
+    final repeatButton = SoneIconButton(
+      icon: repeat == RepeatMode.one
+          ? Icons.repeat_one_rounded
+          : Icons.repeat_rounded,
+      tooltip: switch (repeat) {
+        RepeatMode.off => l10n.repeatOff,
+        RepeatMode.all => l10n.repeatAll,
+        RepeatMode.one => l10n.repeatOne,
+      },
+      onPressed: enabled ? model.cycleRepeat : null,
+      selected: repeat != RepeatMode.off,
+      size: size,
+      iconSize: iconSize,
+    );
+    final play = _PlayPauseButton(
+      model: model,
+      filled: true,
+      size: desktop ? 38 : 64,
+    );
+    if (desktop) {
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        spacing: SoneSpace.xs,
+        children: [shuffle, previous, play, next, repeatButton],
+      );
+    }
+    return Row(
+      children: [
+        Expanded(child: Center(child: shuffle)),
+        Expanded(child: Center(child: previous)),
+        play,
+        Expanded(child: Center(child: next)),
+        Expanded(child: Center(child: repeatButton)),
+      ],
+    );
+  }
+}
+
+final class _FavoriteButton extends StatelessWidget {
+  const _FavoriteButton({required this.model, this.size = 36});
+
+  final ShellController model;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final track = model.current;
+    final favorite = track != null && model.isFavorite(track);
+    return SoneIconButton(
+      icon: favorite ? Icons.favorite_rounded : Icons.favorite_border_rounded,
+      tooltip: favorite ? l10n.removeFavorite : l10n.addFavorite,
+      onPressed: track == null ? null : () => model.toggleFavorite(track),
+      selected: favorite,
+      size: size,
+    );
+  }
+}
+
+final class _PlayPauseButton extends StatefulWidget {
+  const _PlayPauseButton({
+    required this.model,
+    this.filled = false,
+    this.size = 48,
+  });
+
+  final ShellController model;
+  final bool filled;
+  final double size;
+
+  @override
+  State<_PlayPauseButton> createState() => _PlayPauseButtonState();
+}
+
+final class _PlayPauseButtonState extends State<_PlayPauseButton> {
+  static const _spinnerDelay = Duration(milliseconds: 380);
+
+  Timer? _loadingTimer;
+  bool _showLoadingSpinner = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncLoadingState();
+  }
+
+  @override
+  void didUpdateWidget(_PlayPauseButton oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _syncLoadingState();
+  }
+
+  void _syncLoadingState() {
+    final loading = widget.model.isLoading && !widget.model.hasPlaybackError;
+    if (loading) {
+      if (_loadingTimer == null && !_showLoadingSpinner) {
+        _loadingTimer = Timer(_spinnerDelay, () {
+          _loadingTimer = null;
+          if (!mounted) return;
+          if (widget.model.isLoading && !widget.model.hasPlaybackError) {
+            setState(() => _showLoadingSpinner = true);
+          }
+        });
+      }
+    } else {
+      _loadingTimer?.cancel();
+      _loadingTimer = null;
+      _showLoadingSpinner = false;
+    }
+  }
+
+  @override
+  void dispose() {
+    _loadingTimer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final model = widget.model;
+    final filled = widget.filled;
+    final size = widget.size;
+    if (_showLoadingSpinner && model.isLoading && !model.hasPlaybackError) {
+      return SizedBox.square(
+        dimension: size,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: filled ? SonePalette.accent : Colors.transparent,
+          ),
+          child: Center(
+            child: ExcludeSemantics(
+              child: SizedBox.square(
+                dimension: 18,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  color: filled ? SonePalette.background : SonePalette.accent,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+    final showPause =
+        model.isPlaying || (model.isLoading && !model.hasPlaybackError);
+    return SoneIconButton(
+      icon: model.hasPlaybackError
+          ? Icons.refresh_rounded
+          : showPause
+          ? Icons.pause_rounded
+          : Icons.play_arrow_rounded,
+      tooltip: model.hasPlaybackError
+          ? l10n.tryAgain
+          : showPause
+          ? l10n.pause
+          : l10n.play,
+      onPressed: model.current == null ? null : model.togglePlayback,
+      size: size,
+      filled: filled,
+      iconSize: filled ? (size >= 60 ? 34 : 24) : 28,
+    );
+  }
+}

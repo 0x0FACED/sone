@@ -1,0 +1,98 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+
+import 'audio/media_kit_audio.dart';
+import 'local/local_library.dart';
+import 'platform/android_media.dart';
+import 'platform/mpris.dart';
+import 'playback.dart';
+import 'session/linux_session.dart';
+import 'shell/workspace.dart';
+
+const _androidStorageChannel = MethodChannel('dev.sone.sone/android_storage');
+
+Future<bool> launchNativeApp() async {
+  final supported =
+      Platform.isLinux ||
+      Platform.isAndroid ||
+      Platform.isWindows ||
+      Platform.isMacOS;
+  if (!supported) return false;
+
+  final playback = PlaybackController(
+    MediaKitAudioEngine(deferInitialization: !Platform.isAndroid),
+    advanceOnEnd: true,
+  );
+  final localLibrary = await LocalLibraryController.open();
+  if (Platform.isAndroid) {
+    unawaited(_requestAndroidAudioAndRescan(localLibrary));
+  } else {
+    unawaited(localLibrary.rescan());
+  }
+
+  final linux = Platform.isLinux;
+  final android = Platform.isAndroid;
+  runApp(
+    SoneApp(
+      playback: playback,
+      localLibrary: localLibrary,
+      session: linux ? LinuxMusicSession() : null,
+      autoStartSession: linux && _hasSavedTelegramSession(),
+      publishMediaControls: linux
+          ? () async {
+              final mpris = await MprisService.start(playback);
+              return mpris.close;
+            }
+          : android
+          ? () async {
+              final media = await AndroidMediaService.start(
+                playback,
+                resolveArtwork: (track) =>
+                    localLibrary.resolveTrackArtwork(track, priority: true),
+                artworkNotifier: localLibrary,
+              );
+              return media.close;
+            }
+          : null,
+    ),
+  );
+  return true;
+}
+
+Future<void> _requestAndroidAudioAndRescan(
+  LocalLibraryController localLibrary,
+) async {
+  try {
+    final granted = await _androidStorageChannel.invokeMethod<bool>(
+      'requestAudioPermission',
+    );
+    if (granted == true && localLibrary.folders.isEmpty) {
+      for (final folder in defaultSuggestedFolders()) {
+        if (folder.label == 'Music' ||
+            folder.label == 'Download' ||
+            folder.label == 'Downloads') {
+          await localLibrary.addFolder(folder.path, label: folder.label);
+        }
+      }
+    }
+  } on MissingPluginException {
+    // Ignore when running outside Android activity host.
+  }
+  await localLibrary.rescan();
+}
+
+bool _hasSavedTelegramSession() {
+  final env = Platform.environment;
+  final xdg = env['XDG_DATA_HOME'];
+  final home = env['HOME'];
+  final base = xdg != null && xdg.startsWith('/')
+      ? xdg
+      : home != null && home.startsWith('/')
+      ? '$home/.local/share'
+      : null;
+  if (base == null) return false;
+  return Directory('$base/sone-spike/tdlib').existsSync();
+}

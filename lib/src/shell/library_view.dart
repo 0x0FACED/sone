@@ -1,0 +1,1368 @@
+import 'dart:async';
+import 'dart:math' as math;
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import '../../l10n/generated/app_localizations.dart';
+import 'artwork.dart';
+import 'components.dart';
+import 'design.dart';
+import 'duplicates_sheet.dart';
+import 'model.dart';
+import 'playlist_view.dart';
+import 'shell_labels.dart';
+import 'track_editor_sheet.dart';
+
+final class LibraryView extends StatefulWidget {
+  const LibraryView({
+    required this.model,
+    required this.compact,
+    this.searchFocus,
+    this.sourceControls,
+    super.key,
+  });
+
+  final ShellController model;
+  final bool compact;
+  final FocusNode? searchFocus;
+  final Widget? sourceControls;
+
+  @override
+  State<LibraryView> createState() => _LibraryViewState();
+}
+
+class _LibraryViewState extends State<LibraryView> {
+  static final _compactHeadline = SoneType.headline.copyWith(fontSize: 25);
+
+  ({LibrarySection section, String? value, CollectionMode mode})? _returnTo;
+  List<ShellTrack>? _groupedTracks;
+  CollectionMode? _groupedMode;
+  List<_TrackGroup> _groups = const [];
+  late final _searchText = TextEditingController(text: widget.model.query);
+  final _inlineSearchKey = GlobalKey();
+  FocusNode? _ownedSearchFocus;
+  FocusNode? _listenedFocus;
+  double _searchTriggerOffset = 180;
+  double _lastScrollPixels = 0;
+  DateTime? _lastQueryEditAt;
+  bool _floatingSearch = false;
+  bool _scrolledFromTop = false;
+  int _prewarmEpoch = 0;
+  List<ShellTrack>? _prewarmTracks;
+  bool? _prewarmCompact;
+  Object? _prewarmResolver;
+  double? _prewarmDpr;
+
+  FocusNode get _searchFocus =>
+      widget.searchFocus ??
+      (_ownedSearchFocus ??= FocusNode(debugLabel: 'Library search'));
+
+  @override
+  void initState() {
+    super.initState();
+    _attachFocusListener();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _measureSearchOffset());
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _scheduleArtworkPrewarm();
+  }
+
+  @override
+  void didUpdateWidget(covariant LibraryView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.searchFocus != widget.searchFocus) {
+      _attachFocusListener();
+    }
+    _scheduleArtworkPrewarm();
+    if (widget.model.section != LibrarySection.library) {
+      _floatingSearch = false;
+      _scrolledFromTop = false;
+      _lastScrollPixels = 0;
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _measureSearchOffset(),
+      );
+    }
+    final query = widget.model.query;
+    if (query != _searchText.text) {
+      _searchText.value = TextEditingValue(
+        text: query,
+        selection: TextSelection.collapsed(offset: query.length),
+      );
+    }
+  }
+
+  void _attachFocusListener() {
+    final target = _searchFocus;
+    if (identical(_listenedFocus, target)) return;
+    _listenedFocus?.removeListener(_onSearchFocusChanged);
+    _listenedFocus = target..addListener(_onSearchFocusChanged);
+  }
+
+  void _onSearchFocusChanged() {
+    if (!mounted || _searchFocus.hasFocus || !_floatingSearch) return;
+    _updateFloatingSearch(_lastScrollPixels);
+  }
+
+  void _onQueryChanged(String value) {
+    _lastQueryEditAt = DateTime.now();
+    widget.model.setQuery(value);
+  }
+
+  void _measureSearchOffset() {
+    if (!mounted || widget.model.section != LibrarySection.library) return;
+    if (_lastScrollPixels > 1) return;
+    final viewBox = context.findRenderObject() as RenderBox?;
+    final searchBox =
+        _inlineSearchKey.currentContext?.findRenderObject() as RenderBox?;
+    if (viewBox == null ||
+        !viewBox.attached ||
+        searchBox == null ||
+        !searchBox.attached ||
+        !searchBox.hasSize) {
+      return;
+    }
+    final dy = searchBox.localToGlobal(Offset.zero, ancestor: viewBox).dy;
+    final trigger = (dy + searchBox.size.height - 6).clamp(80.0, 480.0);
+    if ((trigger - _searchTriggerOffset).abs() > 2) {
+      _searchTriggerOffset = trigger;
+    }
+  }
+
+  void _updateFloatingSearch(double scrollPixels, {bool userDragged = false}) {
+    if (!mounted) return;
+    _lastScrollPixels = scrollPixels;
+    if (widget.model.section != LibrarySection.library) {
+      if (_floatingSearch) setState(() => _floatingSearch = false);
+      return;
+    }
+    final recentlyEdited =
+        _lastQueryEditAt != null &&
+        DateTime.now().difference(_lastQueryEditAt!) <
+            const Duration(milliseconds: 350);
+    final keepForTyping =
+        _searchFocus.hasFocus && recentlyEdited && !userDragged;
+    final nextScrolled = scrollPixels > 4;
+    final nextFloating = _floatingSearch
+        ? scrollPixels >= _searchTriggerOffset - 16 || keepForTyping
+        : scrollPixels >= _searchTriggerOffset;
+    if (nextFloating != _floatingSearch || nextScrolled != _scrolledFromTop) {
+      if (!nextFloating && _searchFocus.hasFocus) {
+        _searchFocus.unfocus();
+      }
+      setState(() {
+        _scrolledFromTop = nextScrolled;
+        _floatingSearch = nextFloating;
+      });
+    }
+  }
+
+  void _scheduleArtworkPrewarm() {
+    final tracks = widget.model.visibleTracks;
+    final compact = widget.compact;
+    final resolver = TrackArtworkScope.maybeOf(context);
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    if (identical(tracks, _prewarmTracks) &&
+        compact == _prewarmCompact &&
+        identical(resolver, _prewarmResolver) &&
+        dpr == _prewarmDpr) {
+      return;
+    }
+    _prewarmTracks = tracks;
+    _prewarmCompact = compact;
+    _prewarmResolver = resolver;
+    _prewarmDpr = dpr;
+    final epoch = ++_prewarmEpoch;
+    if (tracks.isEmpty) return;
+    final entries = <ArtworkWarmupEntry>[
+      for (final track in tracks)
+        (
+          localPath: track.localPath,
+          title: track.title,
+          artist: track.artist,
+          album: track.album,
+        ),
+    ];
+    final size = compact ? 44.0 : 40.0;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || epoch != _prewarmEpoch) return;
+      unawaited(
+        prewarmTrackArtworkList(
+          context,
+          tracks: entries,
+          size: size,
+          shouldContinue: () => mounted && epoch == _prewarmEpoch,
+        ),
+      );
+    });
+  }
+
+  @override
+  void dispose() {
+    _prewarmEpoch++;
+    _listenedFocus?.removeListener(_onSearchFocusChanged);
+    _ownedSearchFocus?.dispose();
+    _searchText.dispose();
+    super.dispose();
+  }
+
+  void _openGroup(CollectionMode mode, _TrackGroup group) {
+    final model = widget.model;
+    _returnTo = (section: model.section, value: model.sectionValue, mode: mode);
+    model.setScope(
+      mode == CollectionMode.albums
+          ? LibrarySection.album
+          : LibrarySection.artist,
+      group.key,
+    );
+  }
+
+  void _openPlaylist(String playlistId) {
+    final model = widget.model;
+    if (widget.compact) {
+      unawaited(showPlaylistPage(context, model, playlistId));
+      return;
+    }
+    _returnTo = (
+      section: model.section,
+      value: model.sectionValue,
+      mode: CollectionMode.playlists,
+    );
+    model.setScope(LibrarySection.playlist, playlistId);
+  }
+
+  void _closeGroup() {
+    final model = widget.model;
+    final fallback = switch (model.section) {
+      LibrarySection.album => CollectionMode.albums,
+      LibrarySection.playlist => CollectionMode.playlists,
+      _ => CollectionMode.artists,
+    };
+    final origin = _returnTo;
+    _returnTo = null;
+    model.setScope(origin?.section ?? LibrarySection.library, origin?.value);
+    model.setMode(origin?.mode ?? fallback);
+  }
+
+  List<_TrackGroup> _groupsFor(List<ShellTrack> tracks, CollectionMode mode) {
+    if (!identical(tracks, _groupedTracks) || mode != _groupedMode) {
+      final albums = mode == CollectionMode.albums;
+      final groups = <String, _TrackGroup>{};
+      for (final track in tracks) {
+        final key = albums ? track.albumKey : track.artist;
+        final group = groups.putIfAbsent(
+          key,
+          () => _TrackGroup(
+            key,
+            albums ? track.album : track.artist,
+            albums ? track.artist : null,
+          ),
+        );
+        group.count++;
+        group.artwork ??= track.artwork;
+        group.artworkPath ??= track.localPath;
+      }
+      _groupedTracks = tracks;
+      _groupedMode = mode;
+      _groups = groups.values.toList(growable: false);
+    }
+    return _groups;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final model = widget.model;
+    final compact = widget.compact;
+    final section = model.section;
+    final title = sectionTitle(l10n, section, model.sectionValue, model);
+    final isPlaylistDetail =
+        section == LibrarySection.playlist && model.sectionValue != null;
+    final drillDown =
+        section == LibrarySection.album ||
+        section == LibrarySection.artist ||
+        isPlaylistDetail;
+    final mode = drillDown ? CollectionMode.tracks : model.mode;
+    final tracks = model.visibleTracks;
+    if (!drillDown) _returnTo = null;
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final short = constraints.maxHeight < 470;
+        final gutter = compact ? SoneSpace.md : SoneSpace.lg;
+        final width = constraints.maxWidth - gutter * 2;
+        final scaler = MediaQuery.textScalerOf(context);
+        final scale = scaler.scale(14);
+        final artistColumn = !compact && width >= 460 && scale <= 21;
+        final timeWidth = scale * 3.5;
+        final timeColumn =
+            !compact && width >= math.max(310.0, 230.0 + timeWidth);
+        final titleHeight = scaler.scale(compact ? 15 : 14) * 1.2;
+        final artistHeight = artistColumn
+            ? 0.0
+            : scaler.scale(compact ? 13 : 12) * 1.2 + 2;
+        final rowHeight = math.max(
+          compact ? 62.0 : 56.0,
+          titleHeight + artistHeight + SoneSpace.lg,
+        );
+        final inset = EdgeInsets.symmetric(horizontal: gutter);
+        final headerInset = gutter + _rowInset;
+        final showFloatingSearch =
+            section == LibrarySection.library &&
+            mode != CollectionMode.playlists &&
+            _floatingSearch;
+        final floatingBottomClearance = compact && model.current != null
+            ? 92.0
+            : SoneSpace.sm;
+        final fadeColor = compact
+            ? SonePalette.background
+            : SonePalette.surface;
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            NotificationListener<ScrollNotification>(
+              onNotification: (notification) {
+                if (notification is ScrollUpdateNotification) {
+                  _updateFloatingSearch(
+                    notification.metrics.pixels,
+                    userDragged: notification.dragDetails != null,
+                  );
+                } else if (notification is ScrollEndNotification) {
+                  _updateFloatingSearch(notification.metrics.pixels);
+                }
+                return false;
+              },
+              child: CustomScrollView(
+                key: ValueKey((section, model.sectionValue)),
+                primary: false,
+                cacheExtent: 900,
+                slivers: [
+                  SliverToBoxAdapter(
+                    child: Padding(
+                      padding: EdgeInsets.fromLTRB(
+                        headerInset,
+                        short
+                            ? SoneSpace.md
+                            : (compact ? SoneSpace.lg : SoneSpace.xl),
+                        headerInset,
+                        short ? SoneSpace.md : SoneSpace.lg,
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          ?widget.sourceControls,
+                          if (isPlaylistDetail)
+                            PlaylistDetailHeader(
+                              model: model,
+                              playlistId: model.sectionValue!,
+                              tracks: tracks,
+                              compact: compact,
+                              onBack: _closeGroup,
+                            )
+                          else ...[
+                            if (drillDown) ...[
+                              TextButton.icon(
+                                autofocus: !compact,
+                                onPressed: _closeGroup,
+                                icon: const Icon(
+                                  Icons.arrow_back_rounded,
+                                  size: 17,
+                                ),
+                                label: Text(
+                                  section == LibrarySection.album
+                                      ? l10n.backToAlbums
+                                      : l10n.backToArtists,
+                                ),
+                                style: TextButton.styleFrom(
+                                  foregroundColor: SonePalette.muted,
+                                  minimumSize: Size(0, compact ? 44 : 32),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: SoneSpace.sm,
+                                  ),
+                                  tapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
+                                ),
+                              ),
+                              const SizedBox(height: SoneSpace.sm),
+                            ],
+                            Semantics(
+                              header: true,
+                              child: Text(
+                                title,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: compact
+                                    ? _compactHeadline
+                                    : SoneType.headline,
+                              ),
+                            ),
+                            const SizedBox(height: SoneSpace.sm),
+                            Text(
+                              section == LibrarySection.library
+                                  ? l10n.trackCountAllSources(tracks.length)
+                                  : l10n.trackCount(tracks.length),
+                              style: SoneType.metadata,
+                            ),
+                            if (section == LibrarySection.library &&
+                                mode != CollectionMode.playlists) ...[
+                              SizedBox(
+                                height: short ? SoneSpace.md : SoneSpace.lg,
+                              ),
+                              KeyedSubtree(
+                                key: _inlineSearchKey,
+                                child: ExcludeFocus(
+                                  excluding: showFloatingSearch,
+                                  child: ExcludeSemantics(
+                                    excluding: showFloatingSearch,
+                                    child: IgnorePointer(
+                                      ignoring: showFloatingSearch,
+                                      child: Opacity(
+                                        opacity: showFloatingSearch ? 0 : 1,
+                                        child: SoneSearchField(
+                                          controller: _searchText,
+                                          focusNode: showFloatingSearch
+                                              ? null
+                                              : _searchFocus,
+                                          hint: l10n.searchHint,
+                                          label: l10n.searchLibrary,
+                                          clearLabel: l10n.clearSearch,
+                                          onChanged: _onQueryChanged,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                            if (section == LibrarySection.library &&
+                                mode != CollectionMode.playlists &&
+                                model.pendingDuplicateGroups.isNotEmpty) ...[
+                              SizedBox(
+                                height: short ? SoneSpace.sm : SoneSpace.md,
+                              ),
+                              DuplicatesNoticeBanner(
+                                count: model.pendingDuplicateGroups.length,
+                                onReview: () => unawaited(
+                                  showDuplicatesReviewSheet(context, model),
+                                ),
+                              ),
+                            ],
+                            if (!drillDown) ...[
+                              SizedBox(
+                                height: short ? SoneSpace.md : SoneSpace.lg,
+                              ),
+                              _CollectionTabs(
+                                mode: mode,
+                                compact: compact,
+                                showPlaylists:
+                                    section == LibrarySection.library &&
+                                    model.canManagePlaylists,
+                                onChanged: model.setMode,
+                              ),
+                            ],
+                          ],
+                        ],
+                      ),
+                    ),
+                  ),
+                  if (mode == CollectionMode.playlists)
+                    PlaylistCollectionSliver(
+                      model: model,
+                      compact: compact,
+                      width: width,
+                      inset: inset,
+                      bottomPadding: compact && model.current != null
+                          ? 92.0
+                          : SoneSpace.lg,
+                      onOpen: _openPlaylist,
+                    )
+                  else if (tracks.isEmpty)
+                    SliverFillRemaining(
+                      hasScrollBody: false,
+                      child: isPlaylistDetail && model.canManagePlaylists
+                          ? Padding(
+                              padding: const EdgeInsets.all(SoneSpace.xl),
+                              child: Center(
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      l10n.playlistEmpty,
+                                      style: SoneType.sectionTitle,
+                                    ),
+                                    const SizedBox(height: SoneSpace.xs),
+                                    Text(
+                                      l10n.playlistEmptyHint,
+                                      textAlign: TextAlign.center,
+                                      style: SoneType.metadata,
+                                    ),
+                                    const SizedBox(height: SoneSpace.lg),
+                                    FilledButton.icon(
+                                      onPressed: () => unawaited(
+                                        showPlaylistTrackPicker(
+                                          context,
+                                          model,
+                                          model.sectionValue!,
+                                        ),
+                                      ),
+                                      icon: const Icon(Icons.add_rounded),
+                                      label: Text(l10n.addTracks),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            )
+                          : _LibraryEmpty(
+                              section: section,
+                              sourceConnected: model.hasSources,
+                              searching:
+                                  section == LibrarySection.library &&
+                                  model.hasTracks &&
+                                  model.query.trim().isNotEmpty,
+                            ),
+                    )
+                  else if (mode == CollectionMode.tracks) ...[
+                    if (!compact)
+                      SliverPadding(
+                        padding: inset,
+                        sliver: SliverToBoxAdapter(
+                          child: Container(
+                            padding: const EdgeInsets.fromLTRB(
+                              _rowInset,
+                              SoneSpace.xs,
+                              _menuWidth,
+                              SoneSpace.sm,
+                            ),
+                            decoration: const BoxDecoration(
+                              border: Border(
+                                bottom: BorderSide(color: SonePalette.border),
+                              ),
+                            ),
+                            child: DefaultTextStyle(
+                              style: SoneType.eyebrow,
+                              child: _TrackColumns(
+                                title: Text(l10n.columnTitle),
+                                artist: artistColumn
+                                    ? Text(l10n.columnArtist)
+                                    : null,
+                                time: timeColumn
+                                    ? Tooltip(
+                                        message: l10n.duration,
+                                        child: const Icon(
+                                          Icons.schedule_rounded,
+                                          size: 15,
+                                          color: SonePalette.dim,
+                                        ),
+                                      )
+                                    : null,
+                                timeWidth: timeWidth,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    SliverPadding(
+                      padding: inset.copyWith(
+                        top: compact ? 0 : SoneSpace.xs,
+                        bottom: floatingBottomClearance,
+                      ),
+                      sliver: SliverFixedExtentList.builder(
+                        itemExtent: rowHeight,
+                        itemCount: tracks.length,
+                        itemBuilder: (context, index) {
+                          final track = tracks[index];
+                          return LibraryTrackRow(
+                            key: ValueKey(track.id),
+                            model: model,
+                            track: track,
+                            compact: compact,
+                            selected: model.selectedId == track.id,
+                            current: model.current?.id == track.id,
+                            artistColumn: artistColumn,
+                            timeColumn: timeColumn,
+                            timeWidth: timeWidth,
+                            playlistId: isPlaylistDetail
+                                ? model.sectionValue
+                                : null,
+                          );
+                        },
+                      ),
+                    ),
+                  ] else
+                    _GroupGrid(
+                      groups: _groupsFor(tracks, mode),
+                      albums: mode == CollectionMode.albums,
+                      width: width,
+                      compact: compact,
+                      inset: inset,
+                      bottomPadding: compact && model.current != null
+                          ? 92.0
+                          : SoneSpace.lg,
+                      onOpen: (group) => _openGroup(mode, group),
+                    ),
+                ],
+              ),
+            ),
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              height: 28,
+              child: IgnorePointer(
+                child: AnimatedOpacity(
+                  opacity: _scrolledFromTop ? 1 : 0,
+                  duration: const Duration(milliseconds: 160),
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: [fadeColor, fadeColor.withValues(alpha: 0)],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            Positioned(
+              bottom: 0,
+              left: 0,
+              right: 0,
+              height: compact && model.current != null ? 96 : 34,
+              child: IgnorePointer(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.bottomCenter,
+                      end: Alignment.topCenter,
+                      colors: [
+                        fadeColor,
+                        fadeColor.withValues(alpha: 0.72),
+                        fadeColor.withValues(alpha: 0),
+                      ],
+                      stops: const [0, 0.45, 1],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            if (section == LibrarySection.library)
+              Positioned(
+                top: SoneSpace.sm,
+                left: headerInset,
+                right: headerInset,
+                child: IgnorePointer(
+                  ignoring: !showFloatingSearch,
+                  child: Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 520),
+                      child: AnimatedSwitcher(
+                        duration: const Duration(milliseconds: 200),
+                        switchInCurve: Curves.easeOutCubic,
+                        switchOutCurve: Curves.easeInCubic,
+                        transitionBuilder: (child, animation) =>
+                            SlideTransition(
+                              position: Tween<Offset>(
+                                begin: const Offset(0, -0.4),
+                                end: Offset.zero,
+                              ).animate(animation),
+                              child: FadeTransition(
+                                opacity: animation,
+                                child: child,
+                              ),
+                            ),
+                        child: showFloatingSearch
+                            ? SoneSearchField(
+                                key: const ValueKey('floating-search'),
+                                controller: _searchText,
+                                focusNode: _searchFocus,
+                                hint: l10n.searchHint,
+                                label: l10n.searchLibrary,
+                                clearLabel: l10n.clearSearch,
+                                floating: true,
+                                onChanged: _onQueryChanged,
+                              )
+                            : const SizedBox.shrink(),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+String _artistName(AppLocalizations l10n, String artist) =>
+    artist.isEmpty ? l10n.unknownArtist : artist;
+
+class _CollectionTabs extends StatelessWidget {
+  const _CollectionTabs({
+    required this.mode,
+    required this.compact,
+    required this.showPlaylists,
+    required this.onChanged,
+  });
+
+  final CollectionMode mode;
+  final bool compact;
+  final bool showPlaylists;
+  final ValueChanged<CollectionMode> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    return Wrap(
+      spacing: SoneSpace.sm,
+      runSpacing: SoneSpace.xs,
+      children: [
+        for (final option in CollectionMode.values)
+          if (option != CollectionMode.playlists || showPlaylists)
+            SoneFilterButton(
+              label: switch (option) {
+                CollectionMode.tracks => l10n.tracks,
+                CollectionMode.albums => l10n.albums,
+                CollectionMode.artists => l10n.artists,
+                CollectionMode.playlists => l10n.playlistsTab,
+              },
+              selected: mode == option,
+              compact: compact,
+              onPressed: () => onChanged(option),
+            ),
+      ],
+    );
+  }
+}
+
+class _LibraryEmpty extends StatelessWidget {
+  const _LibraryEmpty({
+    required this.section,
+    required this.searching,
+    required this.sourceConnected,
+  });
+
+  final LibrarySection section;
+  final bool searching, sourceConnected;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final emptySection =
+        section == LibrarySection.library && sourceConnected && !searching
+        ? LibrarySection.source
+        : section;
+    final (icon, title, message) = switch (emptySection) {
+      LibrarySection.library when searching => (
+        Icons.search_off_rounded,
+        l10n.noResults,
+        l10n.noResultsHint,
+      ),
+      LibrarySection.favorites => (
+        Icons.favorite_border_rounded,
+        l10n.favoritesEmpty,
+        l10n.favoritesEmptyHint,
+      ),
+      LibrarySection.playlist => (
+        Icons.playlist_play_rounded,
+        l10n.playlistEmpty,
+        l10n.playlistEmptyHint,
+      ),
+      LibrarySection.source => (
+        Icons.library_music_outlined,
+        l10n.sourceEmpty,
+        l10n.sourceEmptyHint,
+      ),
+      LibrarySection.album || LibrarySection.artist => (
+        Icons.music_note_outlined,
+        l10n.collectionEmpty,
+        l10n.collectionEmptyHint,
+      ),
+      LibrarySection.library ||
+      LibrarySection.search ||
+      LibrarySection.settings => (
+        Icons.library_music_outlined,
+        l10n.libraryEmpty,
+        l10n.libraryEmptyHint,
+      ),
+    };
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 344),
+        child: Padding(
+          padding: const EdgeInsets.all(SoneSpace.xl),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              SoneSurface(
+                color: SonePalette.elevated,
+                child: Padding(
+                  padding: const EdgeInsets.all(SoneSpace.lg),
+                  child: Icon(icon, color: SonePalette.muted, size: 24),
+                ),
+              ),
+              const SizedBox(height: SoneSpace.lg),
+              Text(
+                title,
+                textAlign: TextAlign.center,
+                style: SoneType.sectionTitle,
+              ),
+              const SizedBox(height: SoneSpace.xs),
+              Text(
+                message,
+                textAlign: TextAlign.center,
+                style: SoneType.metadata,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+const double _rowInset = 8;
+const double _menuWidth = 36;
+const double _compactMenuWidth = 48;
+
+class _TrackColumns extends StatelessWidget {
+  const _TrackColumns({
+    required this.title,
+    required this.artist,
+    required this.time,
+    required this.timeWidth,
+  });
+
+  final Widget title;
+  final Widget? artist;
+  final Widget? time;
+  final double timeWidth;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        Expanded(flex: 3, child: title),
+        if (artist case final artist?) ...[
+          const SizedBox(width: SoneSpace.md),
+          Expanded(flex: 2, child: artist),
+        ],
+        if (time case final time?) ...[
+          const SizedBox(width: SoneSpace.sm),
+          SizedBox(
+            width: timeWidth,
+            child: Align(
+              alignment: AlignmentDirectional.centerEnd,
+              child: time,
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+}
+
+/// Dense track list row used in both the main library and opened playlists.
+class LibraryTrackRow extends StatefulWidget {
+  const LibraryTrackRow({
+    required this.model,
+    required this.track,
+    required this.compact,
+    required this.selected,
+    required this.current,
+    required this.artistColumn,
+    required this.timeColumn,
+    required this.timeWidth,
+    this.playlistId,
+    this.onPlay,
+    super.key,
+  });
+
+  final ShellController model;
+  final ShellTrack track;
+  final bool compact, selected, current, artistColumn, timeColumn;
+  final double timeWidth;
+  final String? playlistId;
+  final VoidCallback? onPlay;
+
+  @override
+  State<LibraryTrackRow> createState() => _LibraryTrackRowState();
+}
+
+enum _TrackAction {
+  play,
+  next,
+  enqueue,
+  favorite,
+  playlist,
+  removePlaylist,
+  edit,
+}
+
+class _LibraryTrackRowState extends State<LibraryTrackRow> {
+  static final _artistStyle = SoneType.caption.copyWith(height: 1.2);
+  static final _compactArtistStyle = SoneType.metadata.copyWith(height: 1.2);
+  static final _timeStyle = SoneType.time.copyWith(fontSize: 12);
+
+  bool _hover = false;
+  bool _focus = false;
+  DateTime? _lastTapAt;
+
+  void _play() => widget.onPlay != null
+      ? widget.onPlay!()
+      : widget.model.playTrack(widget.track);
+
+  void _playOrToggle() {
+    if (widget.current) {
+      widget.model.togglePlayback();
+    } else {
+      _play();
+    }
+  }
+
+  void _handleTap() {
+    if (widget.compact) {
+      _playOrToggle();
+      return;
+    }
+    widget.model.select(widget.track);
+    final now = DateTime.now();
+    final previous = _lastTapAt;
+    if (previous != null &&
+        now.difference(previous) <= const Duration(milliseconds: 350)) {
+      _lastTapAt = null;
+      _playOrToggle();
+    } else {
+      _lastTapAt = now;
+    }
+  }
+
+  Future<void> _showActions(
+    BuildContext anchor, {
+    Offset? globalPosition,
+  }) async {
+    final l10n = AppLocalizations.of(context);
+    final model = widget.model;
+    final track = widget.track;
+    final navigator = Navigator.of(context, rootNavigator: true);
+    final overlay = navigator.overlay!.context.findRenderObject()! as RenderBox;
+    final box = anchor.findRenderObject()! as RenderBox;
+    final point = overlay.globalToLocal(
+      globalPosition ??
+          box.localToGlobal(Offset(box.size.width, box.size.height)),
+    );
+    final position = RelativeRect.fromSize(point & Size.zero, overlay.size);
+    final favorite = model.isFavorite(track);
+    final itemHeight = widget.compact ? 48.0 : 40.0;
+    PopupMenuItem<_TrackAction> item(
+      _TrackAction action,
+      IconData icon,
+      String label,
+    ) {
+      return PopupMenuItem(
+        value: action,
+        height: itemHeight,
+        child: Row(
+          children: [
+            Icon(icon, size: 18, color: SonePalette.muted),
+            const SizedBox(width: SoneSpace.md),
+            Flexible(child: Text(label)),
+          ],
+        ),
+      );
+    }
+
+    final isCurrentPlaying = widget.current && model.isPlaying;
+    final action = await showMenu<_TrackAction>(
+      context: context,
+      useRootNavigator: true,
+      requestFocus: true,
+      semanticLabel: l10n.trackActions,
+      position: position,
+      items: [
+        item(
+          _TrackAction.play,
+          isCurrentPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
+          isCurrentPlaying ? l10n.pause : l10n.play,
+        ),
+        item(_TrackAction.next, Icons.playlist_play_rounded, l10n.playNext),
+        item(_TrackAction.enqueue, Icons.queue_music_rounded, l10n.addToQueue),
+        const PopupMenuDivider(height: SoneSpace.sm),
+        item(
+          _TrackAction.favorite,
+          favorite ? Icons.favorite_rounded : Icons.favorite_border_rounded,
+          favorite ? l10n.removeFavorite : l10n.addFavorite,
+        ),
+        if (model.canManagePlaylists)
+          item(
+            _TrackAction.playlist,
+            Icons.playlist_add_rounded,
+            l10n.addToPlaylist,
+          ),
+        if ((widget.playlistId != null ||
+                (model.section == LibrarySection.playlist &&
+                    model.sectionValue != null)) &&
+            model.canManagePlaylists)
+          item(
+            _TrackAction.removePlaylist,
+            Icons.remove_circle_outline_rounded,
+            l10n.removeFromPlaylist,
+          ),
+        if (model.canEditTrack(track))
+          item(_TrackAction.edit, Icons.edit_outlined, l10n.editTrack),
+      ],
+    );
+    if (!mounted || action == null) return;
+    switch (action) {
+      case _TrackAction.play:
+        _playOrToggle();
+      case _TrackAction.next:
+        model.addToQueue(track, playNext: true);
+      case _TrackAction.enqueue:
+        model.addToQueue(track);
+      case _TrackAction.favorite:
+        model.toggleFavorite(track);
+      case _TrackAction.edit:
+        await showTrackEditor(context, model, track);
+      case _TrackAction.playlist:
+        await showAddTrackToPlaylistSheet(context, model, track);
+      case _TrackAction.removePlaylist:
+        final playlistId = widget.playlistId ?? model.sectionValue;
+        if (playlistId != null) {
+          model.removeFromPlaylist(playlistId, track);
+        }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final track = widget.track;
+    final compact = widget.compact;
+    final cover = compact ? 44.0 : 40.0;
+    final menuWidth = compact ? _compactMenuWidth : _menuWidth;
+    const shape = BorderRadius.all(Radius.circular(SoneRadius.control));
+    final foreground = widget.current
+        ? SonePalette.accent
+        : SonePalette.foreground;
+    final title = Text(
+      track.title.isEmpty ? l10n.untitledTrack : track.title,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style:
+          (widget.current || widget.selected ? SoneType.title : SoneType.body)
+              .copyWith(
+                color: foreground,
+                fontSize: compact ? 15 : 14,
+                height: 1.2,
+              ),
+    );
+    final artist = Text(
+      _artistName(l10n, track.artist),
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: compact ? _compactArtistStyle : _artistStyle,
+    );
+
+    final rowContent = Padding(
+      padding: EdgeInsetsDirectional.only(start: _rowInset, end: menuWidth),
+      child: _TrackColumns(
+        title: Row(
+          children: [
+            TrackArtwork(
+              artwork: track.artwork,
+              localPath: track.localPath,
+              title: track.title,
+              artist: track.artist,
+              album: track.album,
+              size: cover,
+            ),
+            SizedBox(width: compact ? SoneSpace.md : SoneSpace.sm),
+            Expanded(
+              child: widget.artistColumn
+                  ? title
+                  : Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [title, const SizedBox(height: 2), artist],
+                    ),
+            ),
+          ],
+        ),
+        artist: widget.artistColumn ? artist : null,
+        time: widget.timeColumn
+            ? Text(
+                formatDuration(track.duration),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: _timeStyle,
+              )
+            : null,
+        timeWidth: widget.timeWidth,
+      ),
+    );
+
+    final inkRow = Semantics(
+      button: true,
+      selected: widget.selected,
+      value: widget.current
+          ? (widget.model.isPlaying
+                ? l10n.currentlyPlaying
+                : widget.model.isLoading
+                ? l10n.loadingAudio
+                : l10n.currentTrack)
+          : null,
+      child: compact
+          ? InkWell(onTap: _handleTap, child: rowContent)
+          : CallbackShortcuts(
+              bindings: {
+                const SingleActivator(
+                  LogicalKeyboardKey.enter,
+                  includeRepeats: false,
+                ): _playOrToggle,
+                const SingleActivator(
+                  LogicalKeyboardKey.numpadEnter,
+                  includeRepeats: false,
+                ): _playOrToggle,
+                const SingleActivator(LogicalKeyboardKey.contextMenu): () =>
+                    _showActions(context),
+                const SingleActivator(
+                  LogicalKeyboardKey.f10,
+                  shift: true,
+                ): () =>
+                    _showActions(context),
+              },
+              child: InkWell(
+                onTap: _handleTap,
+                focusColor: SonePalette.hoverRowFocus,
+                hoverColor: Colors.transparent,
+                child: rowContent,
+              ),
+            ),
+    );
+
+    final surface = Material(
+      color: widget.selected
+          ? SonePalette.selected
+          : (!compact && _hover ? SonePalette.hover : Colors.transparent),
+      borderRadius: shape,
+      clipBehavior: Clip.antiAlias,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          inkRow,
+          if (widget.current)
+            const PositionedDirectional(
+              start: 0,
+              top: SoneSpace.md,
+              bottom: SoneSpace.md,
+              width: 2,
+              child: IgnorePointer(
+                child: ColoredBox(color: SonePalette.accent),
+              ),
+            ),
+          if (!compact && (_hover || _focus))
+            PositionedDirectional(
+              start: _rowInset,
+              top: 0,
+              bottom: 0,
+              width: cover,
+              child: Center(
+                child: ExcludeFocus(
+                  child: SizedBox.square(
+                    dimension: cover,
+                    child: IconButton(
+                      tooltip: widget.current && widget.model.isPlaying
+                          ? l10n.pause
+                          : l10n.play,
+                      onPressed: _playOrToggle,
+                      style: IconButton.styleFrom(
+                        backgroundColor: SonePalette.artworkOverlay,
+                        foregroundColor: widget.current
+                            ? SonePalette.accent
+                            : SonePalette.foreground,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        padding: EdgeInsets.zero,
+                        shape: const RoundedRectangleBorder(
+                          borderRadius: BorderRadius.all(
+                            Radius.circular(SoneRadius.artwork),
+                          ),
+                        ),
+                      ),
+                      icon: Icon(
+                        widget.current && widget.model.isPlaying
+                            ? Icons.pause_rounded
+                            : Icons.play_arrow_rounded,
+                        size: 24,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          PositionedDirectional(
+            end: 0,
+            top: 0,
+            bottom: 0,
+            width: menuWidth,
+            child: Center(
+              child: Builder(
+                builder: (anchor) => SizedBox.square(
+                  dimension: menuWidth,
+                  child: IconButton(
+                    tooltip: l10n.trackActions,
+                    onPressed: () => _showActions(anchor),
+                    color: compact || _hover || _focus
+                        ? SonePalette.muted
+                        : SonePalette.dim,
+                    padding: EdgeInsets.zero,
+                    icon: Icon(
+                      compact
+                          ? Icons.more_vert_rounded
+                          : Icons.more_horiz_rounded,
+                      size: 19,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 2),
+      child: compact
+          ? surface
+          : Focus(
+              canRequestFocus: false,
+              skipTraversal: true,
+              onFocusChange: (focus) => setState(() => _focus = focus),
+              child: MouseRegion(
+                onEnter: (_) => setState(() => _hover = true),
+                onExit: (_) => setState(() => _hover = false),
+                child: GestureDetector(
+                  onSecondaryTapUp: (details) => _showActions(
+                    context,
+                    globalPosition: details.globalPosition,
+                  ),
+                  child: surface,
+                ),
+              ),
+            ),
+    );
+  }
+}
+
+class _TrackGroup {
+  _TrackGroup(this.key, this.title, this.artist);
+
+  final String key, title;
+  final String? artist;
+  int count = 0;
+  int? artwork;
+  String? artworkPath;
+}
+
+class _GroupGrid extends StatelessWidget {
+  const _GroupGrid({
+    required this.groups,
+    required this.albums,
+    required this.width,
+    required this.compact,
+    required this.inset,
+    required this.bottomPadding,
+    required this.onOpen,
+  });
+
+  final List<_TrackGroup> groups;
+  final bool albums, compact;
+  final double width, bottomPadding;
+  final EdgeInsets inset;
+  final ValueChanged<_TrackGroup> onOpen;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    const gap = SoneSpace.md;
+    const padding = SoneSpace.sm;
+    final columns = ((width + gap) / ((compact ? 128 : 148) + gap))
+        .floor()
+        .clamp(1, compact ? 3 : 5)
+        .toInt();
+    final tileWidth = (width - gap * (columns - 1)) / columns;
+    final artworkSize = (tileWidth - padding * 2)
+        .clamp(0.0, albums ? 180.0 : 140.0)
+        .toDouble();
+    final labelHeight = MediaQuery.textScalerOf(context).scale(15) * 2.5;
+    return SliverPadding(
+      padding: inset.copyWith(bottom: bottomPadding),
+      sliver: SliverGrid.builder(
+        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+          crossAxisCount: columns,
+          crossAxisSpacing: gap,
+          mainAxisSpacing: gap,
+          mainAxisExtent:
+              artworkSize + labelHeight + padding * 2 + SoneSpace.md,
+        ),
+        itemCount: groups.length,
+        itemBuilder: (context, index) {
+          final group = groups[index];
+          final artist = group.artist;
+          return SoneTapCard(
+            key: ValueKey(group.key),
+            color: SonePalette.elevated,
+            pressedScale: 0.97,
+            onTap: () => onOpen(group),
+            child: Padding(
+              padding: const EdgeInsets.all(padding),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Center(
+                    child: TrackArtwork(
+                      artwork: group.artwork,
+                      localPath: group.artworkPath,
+                      album: albums ? group.title : '',
+                      artist: albums ? (group.artist ?? '') : group.title,
+                      size: artworkSize,
+                      radius: albums ? SoneRadius.artwork : artworkSize / 2,
+                    ),
+                  ),
+                  const SizedBox(height: SoneSpace.sm),
+                  Text(
+                    group.title.isNotEmpty
+                        ? group.title
+                        : albums
+                        ? l10n.noAlbum
+                        : l10n.unknownArtist,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: SoneType.title,
+                  ),
+                  Text(
+                    artist == null
+                        ? l10n.trackCount(group.count)
+                        : l10n.artistTrackCount(
+                            _artistName(l10n, artist),
+                            group.count,
+                          ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: SoneType.caption,
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+}

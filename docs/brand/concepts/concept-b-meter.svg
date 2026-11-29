@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
+<title>Sone app icon concept B — Meter</title>
+<rect width="256" height="256" rx="56" fill="#AAD8BE"/>
+<g fill="#192A22">
+<rect x="38" y="96" width="30" height="64" rx="15"/>
+<rect x="88" y="76" width="30" height="104" rx="15"/>
+<rect x="138" y="54" width="30" height="148" rx="15"/>
+<rect x="188" y="82" width="30" height="92" rx="15"/>
+</g>
+</svg>

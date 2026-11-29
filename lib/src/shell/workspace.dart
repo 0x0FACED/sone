@@ -1,0 +1,1223 @@
+import 'dart:async';
+import 'dart:ui' show AppExitResponse;
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import '../../l10n/generated/app_localizations.dart';
+import '../local/local_library.dart';
+import '../playback.dart';
+import '../session/session.dart';
+import 'artwork.dart';
+import 'components.dart';
+import 'connection_view.dart';
+import 'design.dart';
+import 'library_view.dart';
+import 'local_sources_view.dart';
+import 'model.dart';
+import 'player_view.dart';
+import 'playlist_view.dart';
+import 'search_view.dart';
+import 'settings_view.dart';
+import 'shell_labels.dart';
+
+final class SoneApp extends StatefulWidget {
+  const SoneApp({
+    this.playback,
+    this.localLibrary,
+    this.session,
+    this.autoStartSession = false,
+    this.publishMediaControls,
+    this.demo = false,
+    super.key,
+  }) : assert(
+         (session == null && localLibrary == null && !demo) || playback != null,
+       );
+
+  final PlaybackController? playback;
+  final LocalLibraryController? localLibrary;
+  final MusicSession? session;
+  final bool autoStartSession;
+  final Future<Future<void> Function()> Function()? publishMediaControls;
+  final bool demo;
+
+  @override
+  State<SoneApp> createState() => _SoneAppState();
+}
+
+final class _SoneAppState extends State<SoneApp> {
+  late final ShellController? _model;
+  late final AppLifecycleListener _lifecycle;
+  Future<Future<void> Function()?>? _mediaControls;
+  Future<void>? _closing;
+  bool _mediaControlsFailed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final playback = widget.playback;
+    _model = playback == null
+        ? null
+        : ShellController(
+            playback: playback,
+            localLibrary: widget.localLibrary,
+            session: widget.session,
+            demo: widget.demo,
+          );
+    _lifecycle = AppLifecycleListener(
+      onExitRequested: () async {
+        await _close();
+        return AppExitResponse.exit;
+      },
+    );
+    final session = widget.session;
+    if (session != null && widget.autoStartSession) {
+      unawaited(session.start());
+    }
+    final publish = widget.publishMediaControls;
+    if (publish != null) _mediaControls = _publishControls(publish);
+  }
+
+  Future<Future<void> Function()?> _publishControls(
+    Future<Future<void> Function()> Function() publish,
+  ) async {
+    try {
+      return await publish();
+    } catch (_) {
+      if (mounted && _closing == null) {
+        setState(() => _mediaControlsFailed = true);
+      }
+      return null;
+    }
+  }
+
+  Future<void> _close() => _closing ??= Future.wait<void>([
+    _release(() async {
+      final stopAdvertising = await _mediaControls;
+      await stopAdvertising?.call();
+    }),
+    _release(() => widget.localLibrary?.close()),
+    _release(() => widget.session?.close()),
+    _release(() => widget.playback?.dispose()),
+  ]);
+
+  static Future<void> _release(Future<void>? Function() operation) async {
+    try {
+      await operation();
+    } catch (_) {
+      debugPrint('Sone: a resource did not close cleanly.');
+    }
+  }
+
+  @override
+  void dispose() {
+    _lifecycle.dispose();
+    _model?.dispose();
+    unawaited(_close());
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final model = _model;
+    final home = _home();
+    Widget wrapArtwork(Widget child) => widget.localLibrary == null
+        ? child
+        : TrackArtworkScope(notifier: widget.localLibrary, child: child);
+    if (model == null) {
+      return wrapArtwork(
+        MaterialApp(
+          title: 'Sone',
+          debugShowCheckedModeBanner: false,
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          theme: buildSoneTheme(),
+          home: home,
+        ),
+      );
+    }
+    return wrapArtwork(
+      ValueListenableBuilder<Locale?>(
+        valueListenable: model.localeOverride,
+        child: home,
+        builder: (context, locale, child) => MaterialApp(
+          title: 'Sone',
+          debugShowCheckedModeBanner: false,
+          locale: locale,
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          theme: buildSoneTheme(),
+          home: child,
+        ),
+      ),
+    );
+  }
+
+  Widget _home() {
+    final model = _model;
+    if (model == null) {
+      return const _UnsupportedPlatform();
+    }
+    return _Workspace(
+      model: model,
+      localLibrary: widget.localLibrary,
+      session: widget.session,
+      mediaControlsFailed: _mediaControlsFailed,
+    );
+  }
+}
+
+final class _Workspace extends StatefulWidget {
+  const _Workspace({
+    required this.model,
+    required this.localLibrary,
+    required this.session,
+    required this.mediaControlsFailed,
+  });
+  final ShellController model;
+  final LocalLibraryController? localLibrary;
+  final MusicSession? session;
+  final bool mediaControlsFailed;
+
+  @override
+  State<_Workspace> createState() => _WorkspaceState();
+}
+
+final class _WorkspaceState extends State<_Workspace> {
+  static const _desktopMin = 640.0;
+  static const _sidebarMin = 960.0;
+  static const _panelMin = 1200.0;
+
+  ShellController get _model => widget.model;
+  final _scaffold = GlobalKey<ScaffoldState>();
+  final _searchFocus = FocusNode(debugLabel: 'Sone search');
+  bool _showPanel = true;
+  bool _drawerOpen = false;
+
+  @override
+  void dispose() {
+    _searchFocus.dispose();
+    super.dispose();
+  }
+
+  void _switchTo(LibrarySection section, [String? value]) {
+    if (section != LibrarySection.library) _searchFocus.unfocus();
+    _model.setScope(section, value);
+  }
+
+  void _focusLibrarySearch() {
+    _model.setScope(LibrarySection.library);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _model.section != LibrarySection.library) return;
+      final input = _searchFocus.context;
+      if (input != null) Scrollable.ensureVisible(input);
+      _searchFocus.requestFocus();
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  void _openNowPlaying() => openNowPlayingSheet(context, _model);
+
+  @override
+  Widget build(BuildContext context) {
+    final keyboardVisible = MediaQuery.viewInsetsOf(context).bottom > 0;
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.keyF, control: true):
+            _focusLibrarySearch,
+        const SingleActivator(LogicalKeyboardKey.keyF, meta: true):
+            _focusLibrarySearch,
+        const SingleActivator(LogicalKeyboardKey.mediaPlayPause):
+            _model.togglePlayback,
+        const SingleActivator(LogicalKeyboardKey.mediaTrackNext): _model.next,
+        const SingleActivator(LogicalKeyboardKey.mediaTrackPrevious):
+            _model.previous,
+      },
+      child: Focus(
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final width = constraints.maxWidth;
+            final phone = width < _desktopMin;
+            final rail = width < _sidebarMin;
+            final canPin = width >= _panelMin;
+            final pinned = canPin && _showPanel;
+            final library = RepaintBoundary(
+              child: FocusTraversalGroup(
+                child: ListenableBuilder(
+                  listenable: _model,
+                  builder: (context, _) => Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (widget.mediaControlsFailed)
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(
+                            SoneSpace.xl,
+                            SoneSpace.md,
+                            SoneSpace.xl,
+                            0,
+                          ),
+                          child: Text(
+                            AppLocalizations.of(
+                              context,
+                            ).mediaControlsUnavailable,
+                            style: SoneType.metadata,
+                          ),
+                        ),
+                      if ((widget.localLibrary != null ||
+                              widget.session != null) &&
+                          _model.section != LibrarySection.library &&
+                          _model.section != LibrarySection.source &&
+                          _model.section != LibrarySection.search &&
+                          _model.section != LibrarySection.settings)
+                        _SourceControls(
+                          model: _model,
+                          localLibrary: widget.localLibrary,
+                          session: widget.session,
+                          compact: phone,
+                        ),
+                      Expanded(
+                        child: switch (_model.section) {
+                          LibrarySection.settings => SettingsView(
+                            model: _model,
+                            compact: phone,
+                            localLibrary: widget.localLibrary,
+                            session: widget.session,
+                          ),
+                          LibrarySection.search => SearchView(compact: phone),
+                          _ => LibraryView(
+                            model: _model,
+                            compact: phone,
+                            searchFocus: _searchFocus,
+                            sourceControls:
+                                (widget.localLibrary != null ||
+                                        widget.session != null) &&
+                                    (_model.section == LibrarySection.library ||
+                                        _model.section == LibrarySection.source)
+                                ? _SourceControls(
+                                    model: _model,
+                                    localLibrary: widget.localLibrary,
+                                    session: widget.session,
+                                    embedded: true,
+                                    compact: phone,
+                                  )
+                                : null,
+                          ),
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+            return Scaffold(
+              key: _scaffold,
+              endDrawer: phone || canPin
+                  ? null
+                  : Drawer(
+                      width: 316,
+                      backgroundColor: SonePalette.surface,
+                      surfaceTintColor: Colors.transparent,
+                      shape: const RoundedRectangleBorder(
+                        borderRadius: BorderRadius.horizontal(
+                          left: Radius.circular(SoneRadius.panel),
+                        ),
+                      ),
+                      child: SafeArea(
+                        child: ListenableBuilder(
+                          listenable: _model,
+                          builder: (context, _) => NowPlayingPanel(
+                            model: _model,
+                            onClose: () =>
+                                _scaffold.currentState?.closeEndDrawer(),
+                          ),
+                        ),
+                      ),
+                    ),
+              onEndDrawerChanged: (open) => setState(() => _drawerOpen = open),
+              body: SafeArea(
+                child: phone
+                    ? _phone(library, dock: !keyboardVisible)
+                    : _desktop(
+                        library,
+                        rail: rail,
+                        canPin: canPin,
+                        pinned: pinned,
+                      ),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget _desktop(
+    Widget library, {
+    required bool rail,
+    required bool canPin,
+    required bool pinned,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.all(SoneSpace.md),
+      child: Column(
+        children: [
+          Expanded(
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                SizedBox(
+                  width: rail ? 72 : 232,
+                  child: SoneSurface(
+                    child: FocusTraversalGroup(
+                      child: ListenableBuilder(
+                        listenable: _model,
+                        builder: (context, _) => _Sidebar(
+                          model: _model,
+                          rail: rail,
+                          onNavigate: _switchTo,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: SoneSpace.md),
+                Expanded(child: SoneSurface(child: library)),
+                if (pinned) ...[
+                  const SizedBox(width: SoneSpace.md),
+                  SizedBox(
+                    width: 308,
+                    child: FocusTraversalGroup(
+                      child: ListenableBuilder(
+                        listenable: _model,
+                        builder: (context, _) => NowPlayingPanel(model: _model),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(height: SoneSpace.md),
+          FocusTraversalGroup(
+            child: ListenableBuilder(
+              listenable: _model,
+              builder: (context, _) => DesktopPlayerBar(
+                model: _model,
+                queueVisible: canPin ? pinned : _drawerOpen,
+                onShowQueue: () {
+                  if (canPin) {
+                    setState(() => _showPanel = !_showPanel);
+                  } else if (_drawerOpen) {
+                    _scaffold.currentState?.closeEndDrawer();
+                  } else {
+                    _scaffold.currentState?.openEndDrawer();
+                  }
+                },
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _phone(Widget library, {required bool dock}) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      Padding(
+        padding: const EdgeInsets.fromLTRB(
+          SoneSpace.lg,
+          SoneSpace.md,
+          SoneSpace.lg,
+          SoneSpace.sm,
+        ),
+        child: ListenableBuilder(
+          listenable: Listenable.merge([
+            _model,
+            ?widget.localLibrary,
+            ?widget.session,
+          ]),
+          builder: (context, _) {
+            final l10n = AppLocalizations.of(context);
+            final local = widget.localLibrary;
+            final tg = widget.session;
+            final selectedChat = tg?.selectedChat;
+            final telegramReady = tg != null && tg.stage == SessionStage.ready;
+            final showLibraryActions =
+                _model.section == LibrarySection.library ||
+                _model.section == LibrarySection.source;
+            return Row(
+              children: [
+                const _Wordmark(compact: true),
+                const Spacer(),
+                if (showLibraryActions && local != null) ...[
+                  SoneIconButton(
+                    icon: Icons.create_new_folder_outlined,
+                    tooltip: l10n.addFolder,
+                    onPressed: () => showAddLocalFolderDialog(context, local),
+                    size: 40,
+                    iconSize: 20,
+                  ),
+                  if (local.folders.isNotEmpty)
+                    SoneIconButton(
+                      icon: Icons.refresh_rounded,
+                      tooltip: l10n.rescanFolders,
+                      onPressed: local.scanning ? null : local.rescan,
+                      size: 40,
+                      iconSize: 20,
+                    ),
+                ],
+                if (showLibraryActions &&
+                    telegramReady &&
+                    selectedChat != null &&
+                    !tg.syncFailed)
+                  SoneIconButton(
+                    icon: Icons.sync_rounded,
+                    tooltip: l10n.syncLibrary,
+                    onPressed: tg.syncing ? null : tg.sync,
+                    size: 40,
+                    iconSize: 20,
+                  ),
+                if (_model.demo) ...[
+                  const SizedBox(width: SoneSpace.xs),
+                  const _DemoLabel(),
+                ],
+              ],
+            );
+          },
+        ),
+      ),
+      Expanded(
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            library,
+            if (dock)
+              ListenableBuilder(
+                listenable: _model,
+                builder: (context, _) {
+                  final track = _model.current;
+                  final hasTrack = track != null;
+                  return Positioned(
+                    left: SoneSpace.md,
+                    right: SoneSpace.md,
+                    bottom: SoneSpace.sm,
+                    child: IgnorePointer(
+                      ignoring: !hasTrack,
+                      child: AnimatedSwitcher(
+                        duration: const Duration(milliseconds: 220),
+                        switchInCurve: Curves.easeOutCubic,
+                        switchOutCurve: Curves.easeInCubic,
+                        transitionBuilder: (child, animation) =>
+                            SlideTransition(
+                              position: Tween<Offset>(
+                                begin: const Offset(0, 0.35),
+                                end: Offset.zero,
+                              ).animate(animation),
+                              child: FadeTransition(
+                                opacity: animation,
+                                child: child,
+                              ),
+                            ),
+                        child: hasTrack
+                            ? MiniPlayer(
+                                key: const ValueKey('floating-mini-player'),
+                                model: _model,
+                                onOpen: _openNowPlaying,
+                              )
+                            : const SizedBox.shrink(),
+                      ),
+                    ),
+                  );
+                },
+              ),
+          ],
+        ),
+      ),
+      if (dock)
+        ListenableBuilder(
+          listenable: _model,
+          builder: (context, _) => FocusTraversalGroup(
+            child: _BottomNavigation(model: _model, onNavigate: _switchTo),
+          ),
+        ),
+    ],
+  );
+}
+
+final class _UnsupportedPlatform extends StatelessWidget {
+  const _UnsupportedPlatform();
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    body: SafeArea(
+      child: Center(
+        child: Padding(
+          padding: const EdgeInsets.all(SoneSpace.xl),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const _Wordmark(),
+              const SizedBox(height: SoneSpace.lg),
+              Text(
+                AppLocalizations.of(context).playbackLinuxOnly,
+                textAlign: TextAlign.center,
+                style: SoneType.metadata,
+              ),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+final class _SourceControls extends StatelessWidget {
+  const _SourceControls({
+    required this.model,
+    required this.localLibrary,
+    required this.session,
+    this.embedded = false,
+    this.compact = false,
+  });
+
+  final ShellController model;
+  final LocalLibraryController? localLibrary;
+  final MusicSession? session;
+  final bool embedded;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final listenables = <Listenable>[model, ?localLibrary, ?session];
+    return ListenableBuilder(
+      listenable: Listenable.merge(listenables),
+      builder: (context, _) => _buildControls(context),
+    );
+  }
+
+  Widget _buildControls(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final local = localLibrary;
+    final tg = session;
+    final selectedChat = tg?.selectedChat;
+    final currentLocalFolder = model.section == LibrarySection.source
+        ? model.localFolderForSource(model.sectionValue ?? '')
+        : null;
+    final telegramReady = tg != null && tg.stage == SessionStage.ready;
+    final hasLocalNotice =
+        local != null && (local.scanning || local.error != null);
+    final hasTelegramNotice =
+        tg != null && telegramReady && (tg.syncing || tg.syncFailed);
+    final showDesktopActions = !compact;
+
+    final actions = <Widget>[
+      if (showDesktopActions && local != null) ...[
+        TextButton.icon(
+          onPressed: () => showAddLocalFolderDialog(context, local),
+          icon: const Icon(Icons.create_new_folder_outlined, size: 18),
+          label: Text(l10n.addFolder),
+        ),
+        if (local.folders.isNotEmpty)
+          SoneIconButton(
+            icon: Icons.refresh_rounded,
+            tooltip: l10n.rescanFolders,
+            onPressed: local.scanning ? null : local.rescan,
+            size: 40,
+            iconSize: 20,
+          ),
+      ],
+      if (local != null && currentLocalFolder != null)
+        TextButton.icon(
+          onPressed: () =>
+              unawaited(local.removeFolder(currentLocalFolder.path)),
+          icon: const Icon(Icons.delete_outline_rounded, size: 18),
+          label: Text(l10n.removeFolder),
+        ),
+      if (showDesktopActions && tg != null)
+        if (telegramReady) ...[
+          TextButton.icon(
+            onPressed: () => showTelegramSources(context, tg),
+            icon: const Icon(Icons.forum_outlined, size: 18),
+            label: Text(l10n.chooseTelegramChat),
+          ),
+          if (selectedChat != null && !tg.syncFailed)
+            SoneIconButton(
+              icon: Icons.sync_rounded,
+              tooltip: l10n.syncLibrary,
+              onPressed: tg.syncing ? null : tg.sync,
+              size: 40,
+              iconSize: 20,
+            ),
+        ] else
+          TextButton.icon(
+            onPressed: () => showTelegramConnectDialog(context, tg),
+            icon: const Icon(Icons.chat_bubble_outline_rounded, size: 18),
+            label: Text(l10n.connectTelegram),
+          ),
+    ];
+
+    if (actions.isEmpty &&
+        model.hasSources &&
+        !hasLocalNotice &&
+        !hasTelegramNotice) {
+      return const SizedBox.shrink();
+    }
+
+    return Padding(
+      padding: embedded
+          ? const EdgeInsets.only(bottom: SoneSpace.md)
+          : const EdgeInsets.fromLTRB(
+              SoneSpace.xl,
+              SoneSpace.md,
+              SoneSpace.xl,
+              0,
+            ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (actions.isNotEmpty)
+            Wrap(
+              spacing: SoneSpace.sm,
+              runSpacing: SoneSpace.xs,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: actions,
+            ),
+          if (!model.hasSources)
+            Text(l10n.noSourceSelected, style: SoneType.metadata),
+          if (local != null) LocalSyncNotice(localLibrary: local),
+          if (tg != null && telegramReady) SyncNotice(session: tg),
+        ],
+      ),
+    );
+  }
+}
+
+typedef _Navigate = void Function(LibrarySection section, [String? value]);
+
+const _destinations = [
+  (LibrarySection.library, Icons.library_music_outlined),
+  (LibrarySection.favorites, Icons.favorite_border_rounded),
+  (LibrarySection.search, Icons.search_rounded),
+];
+
+bool _matches(
+  ShellController model,
+  LibrarySection destination, [
+  String? value,
+]) =>
+    model.section == destination && model.sectionValue == value ||
+    destination == LibrarySection.library &&
+        (model.section == LibrarySection.album ||
+            model.section == LibrarySection.artist);
+
+final class _Sidebar extends StatelessWidget {
+  const _Sidebar({
+    required this.model,
+    required this.rail,
+    required this.onNavigate,
+  });
+  final ShellController model;
+  final bool rail;
+  final _Navigate onNavigate;
+
+  @override
+  Widget build(BuildContext context) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      Padding(
+        padding: EdgeInsets.fromLTRB(
+          rail ? SoneSpace.sm : SoneSpace.xl,
+          SoneSpace.xl,
+          rail ? SoneSpace.sm : SoneSpace.lg,
+          SoneSpace.lg,
+        ),
+        child: _Wordmark(iconOnly: rail),
+      ),
+      Expanded(
+        child: ListView(
+          key: const PageStorageKey('sidebar'),
+          padding: EdgeInsets.symmetric(
+            horizontal: rail ? SoneSpace.md : SoneSpace.sm,
+          ),
+          children: [
+            for (final (section, icon) in _destinations)
+              _NavRow(
+                label: sectionTitle(
+                  AppLocalizations.of(context),
+                  section,
+                  null,
+                ),
+                icon: icon,
+                selected: _matches(model, section),
+                iconOnly: rail,
+                onTap: () => onNavigate(section),
+              ),
+            if (rail) ...[
+              if (model.sources.isNotEmpty || model.playlists.isNotEmpty) ...[
+                const Divider(height: SoneSpace.xl),
+                _CollectionsMenu(
+                  model: model,
+                  onNavigate: onNavigate,
+                  compact: false,
+                ),
+              ],
+            ] else ...[
+              if (model.sources.isNotEmpty) ...[
+                const Padding(
+                  padding: EdgeInsets.symmetric(horizontal: SoneSpace.lg),
+                  child: Divider(height: SoneSpace.xl),
+                ),
+                _NavCaption(AppLocalizations.of(context).sources),
+                for (final name in model.sources)
+                  _NavRow(
+                    label: sourceName(
+                      AppLocalizations.of(context),
+                      name,
+                      model,
+                    ),
+                    icon: model.isLocalSource(name)
+                        ? Icons.folder_outlined
+                        : model.selectedChat?.id.toString() == name &&
+                              model.selectedChat?.isSavedMessages == true
+                        ? Icons.bookmark_border_rounded
+                        : name == model.sources.first && model.demo
+                        ? Icons.bookmark_border_rounded
+                        : Icons.forum_outlined,
+                    selected: _matches(model, LibrarySection.source, name),
+                    onTap: () => onNavigate(LibrarySection.source, name),
+                  ),
+              ],
+              if (model.canManagePlaylists || model.playlists.isNotEmpty) ...[
+                const SizedBox(height: SoneSpace.lg),
+                Row(
+                  children: [
+                    Expanded(
+                      child: _NavCaption(
+                        AppLocalizations.of(context).playlists,
+                      ),
+                    ),
+                    if (model.canManagePlaylists)
+                      SoneIconButton(
+                        icon: Icons.add_rounded,
+                        tooltip: AppLocalizations.of(context).createPlaylist,
+                        onPressed: () =>
+                            unawaited(showCreatePlaylistDialog(context, model)),
+                        size: 30,
+                        iconSize: 18,
+                      ),
+                  ],
+                ),
+                for (final name in model.playlists)
+                  _NavRow(
+                    label: playlistName(
+                      AppLocalizations.of(context),
+                      name,
+                      model,
+                    ),
+                    icon: Icons.queue_music_rounded,
+                    selected: _matches(model, LibrarySection.playlist, name),
+                    onTap: () => onNavigate(LibrarySection.playlist, name),
+                  ),
+              ],
+            ],
+          ],
+        ),
+      ),
+      Padding(
+        padding: EdgeInsets.symmetric(
+          horizontal: rail ? SoneSpace.md : SoneSpace.sm,
+          vertical: SoneSpace.sm,
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Divider(height: SoneSpace.md),
+            _NavRow(
+              label: AppLocalizations.of(context).settings,
+              icon: Icons.settings_outlined,
+              selected: _matches(model, LibrarySection.settings),
+              iconOnly: rail,
+              onTap: () => onNavigate(LibrarySection.settings),
+            ),
+          ],
+        ),
+      ),
+      if (model.demo)
+        Padding(
+          padding: EdgeInsets.fromLTRB(
+            rail ? SoneSpace.sm : SoneSpace.lg,
+            SoneSpace.sm,
+            rail ? SoneSpace.sm : SoneSpace.lg,
+            SoneSpace.md,
+          ),
+          child: Center(child: _DemoLabel(iconOnly: rail)),
+        ),
+    ],
+  );
+}
+
+final class _NavCaption extends StatelessWidget {
+  const _NavCaption(this.label);
+  final String label;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.fromLTRB(
+      SoneSpace.lg,
+      SoneSpace.xs,
+      SoneSpace.sm,
+      SoneSpace.sm,
+    ),
+    child: Text(label, style: SoneType.eyebrow),
+  );
+}
+
+final class _NavRow extends StatefulWidget {
+  const _NavRow({
+    required this.label,
+    required this.icon,
+    required this.selected,
+    required this.onTap,
+    this.iconOnly = false,
+  });
+  final String label;
+  final IconData icon;
+  final bool selected, iconOnly;
+  final VoidCallback onTap;
+
+  @override
+  State<_NavRow> createState() => _NavRowState();
+}
+
+final class _NavRowState extends State<_NavRow> {
+  bool _pressed = false;
+
+  void _setPressed(bool value) {
+    if (_pressed == value || !mounted) return;
+    setState(() => _pressed = value);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final selected = widget.selected;
+    final iconOnly = widget.iconOnly;
+    final color = selected ? SonePalette.accent : SonePalette.muted;
+    final glyph = Icon(widget.icon, size: 19, color: color);
+    const shape = BorderRadius.all(Radius.circular(SoneRadius.control));
+    return Semantics(
+      selected: selected,
+      button: true,
+      label: widget.label,
+      child: Tooltip(
+        message: iconOnly ? widget.label : '',
+        excludeFromSemantics: true,
+        child: Padding(
+          padding: const EdgeInsets.only(bottom: SoneSpace.xs / 2),
+          child: SonePressScale(
+            pressed: _pressed,
+            scale: 0.975,
+            child: Material(
+              color: selected ? SonePalette.selected : Colors.transparent,
+              borderRadius: shape,
+              child: InkWell(
+                onTap: widget.onTap,
+                onHighlightChanged: _setPressed,
+                borderRadius: shape,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 40),
+                  child: iconOnly
+                      ? Center(child: glyph)
+                      : Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: SoneSpace.md,
+                          ),
+                          child: Row(
+                            children: [
+                              glyph,
+                              const SizedBox(width: SoneSpace.md),
+                              Expanded(
+                                child: ExcludeSemantics(
+                                  child: Text(
+                                    widget.label,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: SoneType.body.copyWith(
+                                      color: selected
+                                          ? SonePalette.foreground
+                                          : color,
+                                      fontWeight: selected
+                                          ? FontWeight.w700
+                                          : FontWeight.w500,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+const _phoneDestinations = [
+  (LibrarySection.library, Icons.library_music_outlined),
+  (LibrarySection.favorites, Icons.favorite_border_rounded),
+  (LibrarySection.search, Icons.search_rounded),
+  (LibrarySection.settings, Icons.settings_outlined),
+];
+
+final class _BottomNavigation extends StatelessWidget {
+  const _BottomNavigation({required this.model, required this.onNavigate});
+  final ShellController model;
+  final _Navigate onNavigate;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    return Material(
+      color: SonePalette.background,
+      child: DecoratedBox(
+        decoration: const BoxDecoration(
+          border: Border(top: BorderSide(color: SonePalette.border)),
+        ),
+        child: Row(
+          children: [
+            for (final (section, icon) in _phoneDestinations)
+              Expanded(
+                child: _BottomNavTab(
+                  icon: icon,
+                  text: section == LibrarySection.library
+                      ? l10n.library
+                      : sectionTitle(l10n, section, null),
+                  selected: _matches(model, section),
+                  onTap: () => onNavigate(section),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+final class _BottomNavTab extends StatefulWidget {
+  const _BottomNavTab({
+    required this.icon,
+    required this.text,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String text;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  State<_BottomNavTab> createState() => _BottomNavTabState();
+}
+
+final class _BottomNavTabState extends State<_BottomNavTab> {
+  bool _pressed = false;
+
+  void _setPressed(bool value) {
+    if (_pressed == value || !mounted) return;
+    setState(() => _pressed = value);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      button: true,
+      selected: widget.selected,
+      child: SonePressScale(
+        pressed: _pressed,
+        scale: 0.94,
+        child: InkWell(
+          onTap: widget.onTap,
+          onHighlightChanged: _setPressed,
+          borderRadius: const BorderRadius.all(
+            Radius.circular(SoneRadius.control),
+          ),
+          child: _TabLabel(
+            icon: widget.icon,
+            text: widget.text,
+            selected: widget.selected,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+final class _TabLabel extends StatelessWidget {
+  const _TabLabel({
+    required this.icon,
+    required this.text,
+    required this.selected,
+  });
+  final IconData icon;
+  final String text;
+  final bool selected;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = selected ? SonePalette.accent : SonePalette.muted;
+    return ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: 58),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, color: color, size: 22),
+          const SizedBox(height: SoneSpace.xs),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: SoneSpace.xs),
+            child: Text(
+              text,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: SoneType.eyebrow.copyWith(
+                color: color,
+                letterSpacing: 0,
+                fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+typedef _Collection = (LibrarySection, String?);
+
+final class _CollectionsMenu extends StatelessWidget {
+  const _CollectionsMenu({
+    required this.model,
+    required this.onNavigate,
+    required this.compact,
+  });
+  final ShellController model;
+  final _Navigate onNavigate;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final active =
+        model.section == LibrarySection.source ||
+        model.section == LibrarySection.playlist;
+    return PopupMenuButton<_Collection>(
+      position: PopupMenuPosition.over,
+      tooltip: l10n.collectionsAndSources,
+      onSelected: (choice) => onNavigate(choice.$1, choice.$2),
+      itemBuilder: (_) => [
+        for (final source in model.sources)
+          PopupMenuItem(
+            value: (LibrarySection.source, source),
+            child: Text(sourceName(l10n, source, model)),
+          ),
+        if (model.playlists.isNotEmpty && model.sources.isNotEmpty)
+          const PopupMenuDivider(),
+        for (final playlist in model.playlists)
+          PopupMenuItem(
+            value: (LibrarySection.playlist, playlist),
+            child: Text(playlistName(l10n, playlist, model)),
+          ),
+      ],
+      child: compact
+          ? _TabLabel(
+              icon: Icons.grid_view_rounded,
+              text: l10n.collections,
+              selected: active,
+            )
+          : SizedBox(
+              height: 42,
+              child: Icon(
+                Icons.grid_view_rounded,
+                size: 19,
+                color: active ? SonePalette.accent : SonePalette.muted,
+              ),
+            ),
+    );
+  }
+}
+
+final class _Wordmark extends StatelessWidget {
+  const _Wordmark({this.iconOnly = false, this.compact = false});
+  final bool iconOnly, compact;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    label: 'Sone',
+    excludeSemantics: true,
+    child: Row(
+      mainAxisSize: MainAxisSize.min,
+      mainAxisAlignment: iconOnly
+          ? MainAxisAlignment.center
+          : MainAxisAlignment.start,
+      children: [
+        const SoneMark(),
+        if (!iconOnly) ...[
+          const SizedBox(width: SoneSpace.md),
+          Text(
+            'Sone',
+            style: compact
+                ? SoneType.wordmark.copyWith(fontSize: 22)
+                : SoneType.wordmark,
+          ),
+        ],
+      ],
+    ),
+  );
+}
+
+final class _DemoLabel extends StatelessWidget {
+  const _DemoLabel({this.iconOnly = false});
+  final bool iconOnly;
+
+  @override
+  Widget build(BuildContext context) => Tooltip(
+    message: AppLocalizations.of(context).demoTooltip,
+    child: DecoratedBox(
+      decoration: const BoxDecoration(
+        color: SonePalette.elevated,
+        borderRadius: BorderRadius.all(Radius.circular(SoneRadius.artwork)),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(
+          horizontal: SoneSpace.sm,
+          vertical: SoneSpace.xs + 2,
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(
+              Icons.science_outlined,
+              size: 13,
+              color: SonePalette.muted,
+            ),
+            if (!iconOnly) ...[
+              const SizedBox(width: SoneSpace.xs),
+              Text(
+                AppLocalizations.of(context).demoBadge,
+                style: SoneType.eyebrow.copyWith(
+                  color: SonePalette.muted,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    ),
+  );
+}

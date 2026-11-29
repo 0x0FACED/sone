@@ -1,0 +1,765 @@
+import 'dart:async';
+import 'dart:math' show Random;
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart' show Locale;
+
+import '../library.dart';
+import '../local/local_library.dart';
+import '../playback.dart';
+import '../session/session.dart';
+import 'demo_audio.dart';
+
+export '../playback.dart' show RepeatMode;
+
+enum LibrarySection {
+  library,
+  favorites,
+  // TODO(search): Implement multi-source track search and SoundCloud/YouTube
+  // link download + audio conversion here.
+  search,
+  source,
+  playlist,
+  album,
+  artist,
+  settings,
+}
+
+enum CollectionMode { tracks, albums, artists, playlists }
+
+typedef _TrackId = Object;
+
+@immutable
+final class ShellTrack {
+  ShellTrack._(
+    this._track, {
+    required this.album,
+    required this.source,
+    this.sourceTitle,
+    this.artwork,
+  }) : id = _track.identity;
+
+  final Track _track;
+  final String album, source;
+  final String? sourceTitle;
+  final int? artwork;
+
+  final Object id;
+  String get title => _track.title;
+  String get artist => _track.artist;
+  Duration get duration => _track.duration;
+  String? get localPath => _track.localPath;
+
+  String get albumKey => '$artist\u0000$album';
+
+  String get storageKey =>
+      _track.localPath ?? '${_track.chatId}:${_track.messageId}';
+}
+
+/// Projects one playback controller and connected local/Telegram catalogs into the UI.
+final class ShellController extends ChangeNotifier {
+  ShellController({
+    required PlaybackController playback,
+    LocalLibraryController? localLibrary,
+    MusicSession? session,
+    this.demo = false,
+  }) : _playback = playback,
+       _localLibrary = localLibrary,
+       _session = session,
+       _tracks = demo ? _demoTracks() : const [],
+       _state = playback.state {
+    if (demo) {
+      _sources = _demoSources;
+      for (final index in [2, 4, 7]) {
+        final track = _tracks[index];
+        _favorites[track.id] = track;
+      }
+      _playlists['nightRoutes'] = {
+        for (final index in [0, 2, 4, 6, 9]) _tracks[index].id,
+      };
+      _playlists['focus'] = {
+        for (final index in [1, 3, 5, 7, 8]) _tracks[index].id,
+      };
+      _run(_seedDemo());
+    }
+    _rebuildLibrary(notify: false);
+    _readPlayback(playback.state, initial: true);
+    _playbackChanges = playback.changes.listen(_readPlayback);
+    _localLibrary?.addListener(_onLibraryChanged);
+    _session?.addListener(_onLibraryChanged);
+  }
+
+  final PlaybackController _playback;
+  final LocalLibraryController? _localLibrary;
+  final MusicSession? _session;
+  final bool demo;
+  late final StreamSubscription<PlaybackSnapshot> _playbackChanges;
+  PlaybackSnapshot _state;
+  bool _disposed = false;
+  bool _sessionReady = false;
+  List<ShellTrack> _tracks;
+  List<Track> _telegramCatalog = const [];
+  List<Track> _localCatalog = const [];
+  List<LocalFolder> _localFolders = const [];
+  List<UserPlaylist> _localPlaylists = const [];
+  List<DuplicateGroup> _localDuplicateGroups = const [];
+  final _sourceTitles = <String, String>{};
+  List<String> _sources = const [];
+  SourceChat? _source;
+  final _favorites = <_TrackId, ShellTrack>{};
+  final _playlists = <String, Set<_TrackId>>{};
+  final position = ValueNotifier(Duration.zero);
+  List<ShellTrack> _visible = const [];
+  List<ShellTrack> _upcoming = const [];
+  ShellTrack? _current;
+  _TrackId? _selectedId;
+  var _section = LibrarySection.library;
+  String? _sectionValue;
+  var _mode = CollectionMode.tracks;
+  var _query = '';
+  String? _activePlaylistId;
+  final _random = Random();
+  final localeOverride = ValueNotifier<Locale?>(null);
+
+  bool get isPlaying => _state.status == PlaybackStatus.playing;
+  bool get isLoading => _state.isLoading;
+  bool get hasPlaybackError => _state.error != null;
+  bool get canSeek => _state.canSeek;
+  Duration get playbackDuration => _state.duration;
+  bool get shuffle => _state.shuffle;
+  RepeatMode get repeat => _state.repeat;
+  double get volume => _state.volume;
+  ShellTrack? get current => _current;
+  bool get canPrevious => _state.canPrevious || _state.canSeek;
+  bool get canNext => _state.canNext;
+  Object? get selectedId => _selectedId;
+  LibrarySection get section => _section;
+  String? get sectionValue => _sectionValue;
+  CollectionMode get mode => _mode;
+  String get query => _query;
+  List<ShellTrack> get visibleTracks => _visible;
+  List<ShellTrack> get allTracks => List.unmodifiable(_tracks);
+  List<ShellTrack> get upcoming => _upcoming;
+  List<String> get sources => _sources;
+  SourceChat? get selectedChat => _source;
+  List<String> get playlists {
+    final local = _localLibrary;
+    if (!demo && local != null) {
+      return List.unmodifiable([
+        for (final playlist in local.userPlaylists) playlist.id,
+      ]);
+    }
+    return _playlists.keys.toList(growable: false);
+  }
+
+  String? playlistTitle(String id) {
+    final local = _localLibrary;
+    if (!demo && local != null) {
+      for (final playlist in local.userPlaylists) {
+        if (playlist.id == id) return playlist.name;
+      }
+    }
+    return null;
+  }
+
+  List<ShellTrack> playlistTracks(String id) {
+    final local = _localLibrary;
+    if (!demo && local != null) {
+      UserPlaylist? target;
+      for (final playlist in local.userPlaylists) {
+        if (playlist.id == id) {
+          target = playlist;
+          break;
+        }
+      }
+      if (target == null) return const [];
+      final byKey = <String, ShellTrack>{
+        for (final track in _tracks) track.storageKey: track,
+      };
+      return List.unmodifiable([
+        for (final key in target.trackKeys) ?byKey[key],
+      ]);
+    }
+    final ids = _playlists[id];
+    if (ids == null) return const [];
+    return List.unmodifiable([
+      for (final track in _tracks)
+        if (ids.contains(track.id)) track,
+    ]);
+  }
+
+  bool isTrackInPlaylist(String playlistId, ShellTrack track) {
+    final local = _localLibrary;
+    if (!demo && local != null) {
+      for (final playlist in local.userPlaylists) {
+        if (playlist.id == playlistId) {
+          return playlist.trackKeys.contains(track.storageKey);
+        }
+      }
+      return false;
+    }
+    return _playlists[playlistId]?.contains(track.id) ?? false;
+  }
+
+  bool get canManagePlaylists => demo || _localLibrary != null;
+
+  String? createPlaylist(String name, {ShellTrack? initialTrack}) {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) return null;
+    final local = _localLibrary;
+    if (!demo && local != null) {
+      return local
+          .createPlaylist(trimmed, initialTrackKey: initialTrack?.storageKey)
+          ?.id;
+    }
+    if (!demo) return null;
+    final id = trimmed;
+    _playlists.putIfAbsent(id, () => <_TrackId>{});
+    if (initialTrack != null) _playlists[id]!.add(initialTrack.id);
+    notifyListeners();
+    return id;
+  }
+
+  void renamePlaylist(String playlistId, String name) {
+    final local = _localLibrary;
+    if (!demo && local != null) {
+      local.renamePlaylist(playlistId, name);
+    }
+  }
+
+  void deletePlaylist(String playlistId) {
+    final local = _localLibrary;
+    if (!demo && local != null) {
+      if (_section == LibrarySection.playlist && _sectionValue == playlistId) {
+        _section = LibrarySection.library;
+        _sectionValue = null;
+        _mode = CollectionMode.playlists;
+      }
+      local.deletePlaylist(playlistId);
+      return;
+    }
+    if (_playlists.remove(playlistId) != null) {
+      if (_section == LibrarySection.playlist && _sectionValue == playlistId) {
+        _section = LibrarySection.library;
+        _sectionValue = null;
+        _mode = CollectionMode.playlists;
+      }
+      _refreshVisible();
+      notifyListeners();
+    }
+  }
+
+  void addTracksToPlaylist(String playlistId, Iterable<ShellTrack> tracks) {
+    final local = _localLibrary;
+    if (!demo && local != null) {
+      local.addTracksToPlaylist(
+        playlistId,
+        tracks.map((track) => track.storageKey),
+      );
+      return;
+    }
+    var changed = false;
+    final bucket = _playlists[playlistId];
+    if (bucket != null) {
+      for (final track in tracks) {
+        if (bucket.add(track.id)) changed = true;
+      }
+    }
+    if (changed) {
+      if (_section == LibrarySection.playlist && _sectionValue == playlistId) {
+        _refreshVisible();
+      }
+      notifyListeners();
+    }
+  }
+
+  void removeFromPlaylist(String playlistId, ShellTrack track) {
+    final local = _localLibrary;
+    if (!demo && local != null) {
+      local.removeTrackFromPlaylist(playlistId, track.storageKey);
+      return;
+    }
+    if (_playlists[playlistId]?.remove(track.id) ?? false) {
+      if (_section == LibrarySection.playlist && _sectionValue == playlistId) {
+        _refreshVisible();
+      }
+      notifyListeners();
+    }
+  }
+
+  bool isPlaylistActive(String playlistId) {
+    if (_activePlaylistId != playlistId) return false;
+    final current = _current;
+    if (current == null) return false;
+    return playlistTracks(playlistId).any((item) => item.id == current.id);
+  }
+
+  void togglePlaylistPlayback(String playlistId) {
+    if (isPlaylistActive(playlistId)) {
+      togglePlayback();
+      return;
+    }
+    playPlaylist(playlistId, shuffle: _state.shuffle);
+  }
+
+  void togglePlaylistShuffle(String playlistId) {
+    if (isPlaylistActive(playlistId)) {
+      toggleShuffle();
+      return;
+    }
+    playPlaylist(playlistId, shuffle: true);
+  }
+
+  void playPlaylist(
+    String playlistId, {
+    bool shuffle = false,
+    int? initialIndex,
+  }) {
+    final tracks = playlistTracks(playlistId);
+    if (tracks.isEmpty) return;
+    _activePlaylistId = playlistId;
+    if (shuffle && initialIndex == null) {
+      final shuffled = List<ShellTrack>.of(tracks)..shuffle(_random);
+      _run(_playback.setQueue(shuffled.map(_playable), index: 0));
+      _playback.setShuffle(true);
+      return;
+    }
+    final index = (initialIndex ?? 0).clamp(0, tracks.length - 1);
+    _run(_playback.setQueue(tracks.map(_playable), index: index));
+    if (shuffle) {
+      _playback.setShuffle(true);
+    }
+  }
+
+  bool get hasTracks => _tracks.isNotEmpty;
+  bool get hasSources => _sources.isNotEmpty;
+  List<DuplicateGroup> get pendingDuplicateGroups =>
+      !demo && _localLibrary != null ? _localDuplicateGroups : const [];
+
+  void keepDuplicateGroup(DuplicateGroup group) =>
+      _localLibrary?.keepDuplicateGroup(group);
+
+  void keepOnlyDuplicateCandidate(DuplicateGroup group, String keepPath) =>
+      _localLibrary?.keepOnlyDuplicateCandidate(group, keepPath);
+
+  bool canEditTrack(ShellTrack track) =>
+      !demo && track.localPath != null && _localLibrary != null;
+
+  bool hasCustomArtwork(ShellTrack track) {
+    final path = track.localPath;
+    if (path == null || _localLibrary == null) return false;
+    return _localLibrary.hasCustomArtwork(path);
+  }
+
+  Future<Uint8List?> resolveTrackArtworkBytes(ShellTrack track) async {
+    final local = _localLibrary;
+    if (local == null) return null;
+    return local.resolveTrackArtwork(track._track, priority: true);
+  }
+
+  Future<void> updateTrackMetadata(
+    ShellTrack track, {
+    required String title,
+    required String artist,
+    Uint8List? artworkBytes,
+    bool clearArtwork = false,
+  }) async {
+    final path = track.localPath;
+    final local = _localLibrary;
+    if (path == null || local == null) return;
+    await local.updateTrackMetadata(
+      path: path,
+      title: title,
+      artist: artist,
+      artworkBytes: artworkBytes,
+      clearArtwork: clearArtwork,
+    );
+    for (final updated in local.tracks) {
+      if (updated.localPath == path) {
+        _playback.refreshTrackMetadata(updated);
+        break;
+      }
+    }
+  }
+
+  void setLocaleOverride(Locale? locale) {
+    if (localeOverride.value == locale) return;
+    localeOverride.value = locale;
+  }
+
+  bool isLocalSource(String source) => source.startsWith('local:');
+
+  LocalFolder? localFolderForSource(String source) {
+    for (final folder in _localFolders) {
+      if (folder.sourceKey == source) return folder;
+    }
+    return null;
+  }
+
+  /// Real source titles are literal text; demo keys are localized in the view.
+  String? sourceTitle(String source) => _sourceTitles[source];
+
+  void setScope(LibrarySection section, [String? value]) {
+    if (_section == section && _sectionValue == value) return;
+    _section = section;
+    _sectionValue = value;
+    _mode = CollectionMode.tracks;
+    _refreshVisible();
+    notifyListeners();
+  }
+
+  void setMode(CollectionMode mode) {
+    if (_mode == mode) return;
+    _mode = mode;
+    notifyListeners();
+  }
+
+  void setQuery(String query) {
+    if (_query == query) return;
+    _query = query;
+    _refreshVisible();
+    notifyListeners();
+  }
+
+  void select(ShellTrack track) {
+    if (_selectedId == track.id) return;
+    _selectedId = track.id;
+    notifyListeners();
+  }
+
+  bool isFavorite(ShellTrack track) => _favorites.containsKey(track.id);
+
+  void toggleFavorite(ShellTrack track) {
+    if (_favorites.remove(track.id) == null) _favorites[track.id] = track;
+    if (_section == LibrarySection.favorites) _refreshVisible();
+    notifyListeners();
+  }
+
+  void addToPlaylist(String playlist, ShellTrack track) =>
+      addTracksToPlaylist(playlist, [track]);
+
+  void playTrack(ShellTrack track) {
+    _activePlaylistId = _section == LibrarySection.playlist
+        ? _sectionValue
+        : null;
+    final place = _visible.indexWhere((entry) => entry.id == track.id);
+    final entries = place < 0 ? [track] : _visible;
+    _run(
+      _playback.setQueue(entries.map(_playable), index: place < 0 ? 0 : place),
+    );
+  }
+
+  void addToQueue(ShellTrack track, {bool playNext = false}) =>
+      _run(_playback.addToQueue(_playable(track), playNext: playNext));
+
+  void moveUpcoming(int from, int to) => _playback.moveUpcoming(from, to);
+
+  void removeUpcoming(int index) => _playback.removeUpcoming(index);
+
+  void playUpcoming(int index) => _run(_playback.playUpcoming(index));
+
+  void togglePlayback() => _run(_playback.toggle());
+
+  void seek(Duration target) => _run(_playback.seek(target));
+
+  void previous() => _run(_playback.previous(restartCurrent: true));
+
+  void next() => _run(_playback.next());
+
+  void setVolume(double volume) => _run(_playback.setVolume(volume));
+
+  void toggleShuffle() {
+    final state = _playback.state;
+    if (state.track != null) _playback.setShuffle(!state.shuffle);
+  }
+
+  void setShuffle(bool shuffle) => _playback.setShuffle(shuffle);
+
+  void setRepeat(RepeatMode mode) => _playback.setRepeat(mode);
+
+  void cycleRepeat() {
+    final state = _playback.state;
+    if (state.track == null) return;
+    final modes = RepeatMode.values;
+    _playback.setRepeat(modes[(state.repeat.index + 1) % modes.length]);
+  }
+
+  PlayableTrack _playable(ShellTrack entry) => PlayableTrack(entry._track, () {
+    if (demo) return Future.value(DemoAudioEngine.pathFor(entry.duration));
+    final localPath = entry._track.localPath;
+    if (localPath != null) return Future.value(localPath);
+    final session = _session;
+    if (session == null) throw const PlaybackException('No music session.');
+    return session.download(entry._track);
+  });
+
+  // Playback commands already publish selection and transport failures.
+  static void _run(Future<void> command) {
+    unawaited(command.onError<PlaybackException>((_, _) {}));
+  }
+
+  Future<void> _seedDemo() async {
+    final loading = _playback.setQueue(
+      _tracks.take(12).map(_playable),
+      index: 2,
+      play: false,
+    );
+    await Future.wait([loading, _playback.setVolume(0.68)]);
+    final state = _playback.state;
+    if (!_disposed &&
+        identical(state.track, _tracks[2]._track) &&
+        state.status == PlaybackStatus.paused &&
+        state.position == Duration.zero) {
+      await _playback.seek(const Duration(seconds: 92));
+    }
+  }
+
+  void _onLibraryChanged() => _rebuildLibrary(notify: true);
+
+  void _rebuildLibrary({required bool notify}) {
+    if (demo) {
+      if (notify) _refreshVisible();
+      return;
+    }
+    final local = _localLibrary;
+    final session = _session;
+    final ready = session != null && session.stage == SessionStage.ready;
+    final sessionReset = !ready && _sessionReady;
+    _sessionReady = ready;
+
+    final nextFolders = local?.folders ?? const <LocalFolder>[];
+    final nextLocalCatalog = local?.tracks ?? const <Track>[];
+    final nextPlaylists = local?.userPlaylists ?? const <UserPlaylist>[];
+    final nextDuplicates =
+        local?.pendingDuplicateGroups ?? const <DuplicateGroup>[];
+    final nextSource = ready ? session.selectedChat : null;
+    final nextTelegramCatalog = ready ? session.tracks : const <Track>[];
+
+    final sourceChanged =
+        nextSource?.id != _source?.id ||
+        nextSource?.title != _source?.title ||
+        nextSource?.isSavedMessages != _source?.isSavedMessages;
+
+    final foldersChanged = !_sameFolders(_localFolders, nextFolders);
+    final localTracksChanged = !identical(nextLocalCatalog, _localCatalog);
+    final playlistsChanged = !identical(nextPlaylists, _localPlaylists);
+    final duplicatesChanged = !identical(nextDuplicates, _localDuplicateGroups);
+    final telegramTracksChanged = !identical(
+      nextTelegramCatalog,
+      _telegramCatalog,
+    );
+
+    if (!sessionReset &&
+        !sourceChanged &&
+        !foldersChanged &&
+        !localTracksChanged &&
+        !playlistsChanged &&
+        !duplicatesChanged &&
+        !telegramTracksChanged) {
+      return;
+    }
+
+    if (sessionReset) {
+      _favorites.removeWhere((_, track) => !track._track.isLocal);
+      if (_current != null && !_current!._track.isLocal) {
+        _selectedId = null;
+        _run(_playback.setQueue(const []));
+      }
+    }
+
+    _localFolders = nextFolders;
+    _localCatalog = nextLocalCatalog;
+    _localPlaylists = nextPlaylists;
+    _localDuplicateGroups = nextDuplicates;
+    _source = nextSource;
+    _telegramCatalog = nextTelegramCatalog;
+
+    _sourceTitles.clear();
+    final nextSources = <String>[];
+    for (final folder in _localFolders) {
+      nextSources.add(folder.sourceKey);
+      _sourceTitles[folder.sourceKey] = folder.label;
+    }
+    if (nextSource != null) {
+      final chatKey = nextSource.id.toString();
+      nextSources.add(chatKey);
+      _sourceTitles[chatKey] = nextSource.title;
+    }
+    _sources = List.unmodifiable(nextSources);
+
+    if (_section == LibrarySection.source &&
+        _sectionValue != null &&
+        !_sources.contains(_sectionValue)) {
+      _section = LibrarySection.library;
+      _sectionValue = null;
+    }
+
+    _tracks = [
+      for (final track in _localCatalog) _project(track),
+      for (final track in _telegramCatalog) _project(track),
+    ];
+    _refreshVisible();
+    if (sessionReset) _readPlayback(_playback.state);
+    if (notify) notifyListeners();
+  }
+
+  static bool _sameFolders(List<LocalFolder> a, List<LocalFolder> b) {
+    if (identical(a, b)) return true;
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i].path != b[i].path || a[i].label != b[i].label) return false;
+    }
+    return true;
+  }
+
+  ShellTrack _project(Track track) {
+    if (demo) return _tracks[track.messageId - 1];
+    final sourceKey = track.sourceKey ?? track.chatId.toString();
+    return ShellTrack._(
+      track,
+      album: track.album,
+      source: sourceKey,
+      sourceTitle: _sourceTitles[sourceKey],
+    );
+  }
+
+  void _readPlayback(PlaybackSnapshot state, {bool initial = false}) {
+    if (!initial &&
+        _localLibrary == null &&
+        _session != null &&
+        !_sessionReady &&
+        !identical(state, _playback.state)) {
+      return;
+    }
+    final before = _state;
+    _state = state;
+    final track = state.track;
+    final trackChanged = !identical(track, _current?._track);
+    if (trackChanged) {
+      _current = track == null ? null : _project(track);
+      _selectedId = _current?.id;
+    }
+    if (track != null &&
+        track.localPath != null &&
+        track.duration <= Duration.zero &&
+        state.duration > Duration.zero) {
+      _localLibrary?.updateDurationIfUnknown(track.localPath!, state.duration);
+    }
+    final queueChanged = initial || !identical(before.upcoming, state.upcoming);
+    if (queueChanged) {
+      _upcoming = List.unmodifiable(state.upcoming.map(_project));
+    }
+    position.value = state.position;
+    if (trackChanged ||
+        queueChanged ||
+        before.status != state.status ||
+        before.duration != state.duration ||
+        before.volume != state.volume ||
+        before.shuffle != state.shuffle ||
+        before.repeat != state.repeat ||
+        before.canSeek != state.canSeek ||
+        before.canNext != state.canNext ||
+        before.canPrevious != state.canPrevious ||
+        before.isLoading != state.isLoading ||
+        before.error != state.error) {
+      notifyListeners();
+    }
+  }
+
+  void _refreshVisible() {
+    final value = _sectionValue;
+    final filtered = switch (_section) {
+      LibrarySection.library => _matchingTracks(_query),
+      LibrarySection.favorites => _favorites.values,
+      LibrarySection.source => _tracks.where((track) => track.source == value),
+      LibrarySection.playlist =>
+        value == null ? const <ShellTrack>[] : playlistTracks(value),
+      LibrarySection.album => _tracks.where((track) => track.albumKey == value),
+      LibrarySection.artist => _tracks.where((track) => track.artist == value),
+      LibrarySection.search || LibrarySection.settings => const <ShellTrack>[],
+    };
+    _visible = List.unmodifiable(filtered);
+  }
+
+  Iterable<ShellTrack> _matchingTracks(String query) {
+    final normalized = query.trim().toLowerCase();
+    if (normalized.isEmpty) return _tracks;
+    final terms = normalized.split(_wordSeparator);
+    return _tracks.where((track) {
+      final search = '${track.title} ${track.artist} ${track.album}'
+          .toLowerCase();
+      return terms.every(search.contains);
+    });
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _localLibrary?.removeListener(_onLibraryChanged);
+    _session?.removeListener(_onLibraryChanged);
+    _playbackChanges.cancel().ignore();
+    position.dispose();
+    localeOverride.dispose();
+    super.dispose();
+  }
+}
+
+const _demoSources = ['savedMessages', 'musicCabinet', 'quietRadio'];
+final _wordSeparator = RegExp(r'\s+');
+
+typedef _Fixture = (String, String, String, int, int?);
+const _front = <_Fixture>[
+  ('Midnight Signals', 'Neon Coast', 'City Frequencies', 243, 0),
+  ('Blue Hours', 'The Northbound', 'Late Transit', 187, 1),
+  ('Low Tide', 'Harbor Lines', 'A Quiet Shore', 212, 2),
+  ('A Walk Through Pines', 'Soft Current', 'Earth Tones', 316, 3),
+  ('Night Ferry', 'Neon Coast', 'City Frequencies', 258, 4),
+  ('Afterglow', 'Soft Current', 'Earth Tones', 283, 5),
+  ('End of the Line', 'The Northbound', 'Late Transit', 225, 6),
+  ('Последний свет над заливом', 'Harbor Lines', 'A Quiet Shore', 267, 7),
+  ('Rooms Without Windows', 'Field Notes', 'Rooms Without Windows', 323, null),
+  ('Cold Glass', 'Paper Satellites', 'Quiet Machines', 204, 1),
+  (
+    'The Light That Stayed On Until the Very Last Train',
+    'Field Notes',
+    'Rooms Without Windows',
+    362,
+    4,
+  ),
+  ('Low Tide', 'Harbor Lines', 'A Quiet Shore', 212, 2),
+];
+
+List<ShellTrack> _demoTracks() {
+  const phrases = [
+    'Satellite',
+    'Embers',
+    'Stillwater',
+    'Daybreak',
+    'North of Nowhere',
+    'A Day Elsewhere',
+    'Surface Noise',
+    'Nocturne',
+    'First Snow',
+  ];
+  return List.generate(192, (index) {
+    final (title, artist, album, seconds, artwork) =
+        _front[index % _front.length];
+    final source = index % _demoSources.length;
+    return ShellTrack._(
+      Track(
+        chatId: -source - 1,
+        messageId: index + 1,
+        title: index < _front.length
+            ? title
+            : '${phrases[(index ~/ 4) % phrases.length]} · ${index - _front.length + 1}',
+        artist: artist,
+        duration: Duration(
+          seconds: seconds + (index < _front.length ? 0 : index % 40),
+        ),
+      ),
+      album: album,
+      source: _demoSources[source],
+      artwork: artwork,
+    );
+  }, growable: false);
+}

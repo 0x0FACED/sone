@@ -1,0 +1,1226 @@
+import 'dart:async';
+import 'dart:collection';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:sqlite3/sqlite3.dart';
+
+import '../library.dart';
+import 'audio_metadata.dart';
+import 'duplicate_detector.dart';
+import 'remote_artwork.dart';
+
+export 'duplicate_detector.dart'
+    show DuplicateCandidate, DuplicateDecision, DuplicateGroup;
+
+@immutable
+final class LocalFolder {
+  const LocalFolder({
+    required this.path,
+    required this.label,
+    required this.addedAtMs,
+  });
+
+  final String path;
+  final String label;
+  final int addedAtMs;
+
+  String get sourceKey => 'local:$path';
+}
+
+@immutable
+final class UserPlaylist {
+  const UserPlaylist({
+    required this.id,
+    required this.name,
+    required this.trackKeys,
+    required this.createdAtMs,
+    required this.updatedAtMs,
+  });
+
+  final String id;
+  final String name;
+  final List<String> trackKeys;
+  final int createdAtMs;
+  final int updatedAtMs;
+}
+
+/// Suggests common user media folders that exist on disk.
+List<LocalFolder> defaultSuggestedFolders({Map<String, String>? environment}) {
+  final List<String> candidates;
+  if (environment == null && Platform.isAndroid) {
+    candidates = const [
+      '/storage/emulated/0/Music',
+      '/storage/emulated/0/Download',
+      '/storage/emulated/0/Downloads',
+      '/storage/emulated/0/Telegram',
+    ];
+  } else {
+    final env = environment ?? Platform.environment;
+    final home = _homeDirectory(env);
+    if (home == null) return const [];
+    candidates = <String>[
+      _join(home, 'Music'),
+      _join(home, 'Downloads'),
+      _join(_join(home, 'Downloads'), 'Telegram Desktop'),
+    ];
+  }
+  final seen = <String>{};
+  final result = <LocalFolder>[];
+  for (final raw in candidates) {
+    final dir = Directory(raw);
+    if (!dir.existsSync()) continue;
+    final resolved = _normalizeFolderPath(dir.path);
+    if (seen.add(resolved)) {
+      result.add(
+        LocalFolder(
+          path: resolved,
+          label: _folderBasename(resolved),
+          addedAtMs: 0,
+        ),
+      );
+    }
+  }
+  return result;
+}
+
+/// Returns the platform-appropriate path for Sone's local catalog SQLite file.
+String? defaultLocalDatabasePath({Map<String, String>? environment}) {
+  final env = environment ?? Platform.environment;
+  if (Platform.isWindows) {
+    final base = env['LOCALAPPDATA'] ?? env['APPDATA'];
+    if (base != null && base.isNotEmpty) {
+      return _join(_join(base, 'sone'), 'local.sqlite');
+    }
+  } else if (Platform.isMacOS) {
+    final home = _homeDirectory(env);
+    if (home != null) {
+      return _join(
+        _join(_join(home, 'Library'), 'Application Support'),
+        'sone/local.sqlite',
+      );
+    }
+  } else {
+    final xdg = env['XDG_DATA_HOME'];
+    if (xdg != null && xdg.startsWith('/')) {
+      return _join(_join(xdg, 'sone'), 'local.sqlite');
+    }
+    final home = _homeDirectory(env);
+    if (home != null && home.startsWith('/')) {
+      return _join(_join(_join(home, '.local'), 'share'), 'sone/local.sqlite');
+    }
+  }
+  return null;
+}
+
+String? _homeDirectory(Map<String, String> env) {
+  final home = env['HOME'] ?? env['USERPROFILE'];
+  if (home == null || home.isEmpty) return null;
+  return home;
+}
+
+String _join(String a, String b) {
+  final sep = Platform.pathSeparator;
+  final cleanA = a.endsWith(sep) || a.endsWith('/')
+      ? a.substring(0, a.length - 1)
+      : a;
+  final cleanB = b.startsWith(sep) || b.startsWith('/') ? b.substring(1) : b;
+  return '$cleanA$sep$cleanB';
+}
+
+String _normalizeFolderPath(String path) {
+  final sep = Platform.pathSeparator;
+  var normalized = Directory(path).absolute.path;
+  while (normalized.length > 1 &&
+      (normalized.endsWith(sep) || normalized.endsWith('/'))) {
+    normalized = normalized.substring(0, normalized.length - 1);
+  }
+  return normalized;
+}
+
+String _folderBasename(String path) {
+  final slash = path.lastIndexOf(Platform.pathSeparator);
+  final unixSlash = path.lastIndexOf('/');
+  final index = slash > unixSlash ? slash : unixSlash;
+  if (index < 0 || index + 1 >= path.length) return path;
+  return path.substring(index + 1);
+}
+
+final class _CachedEntry {
+  const _CachedEntry({
+    required this.path,
+    required this.folderPath,
+    required this.mtimeMs,
+    required this.size,
+    required this.title,
+    required this.artist,
+    required this.album,
+    required this.durationUs,
+    this.audioSig = '',
+  });
+
+  final String path;
+  final String folderPath;
+  final int mtimeMs;
+  final int size;
+  final String title;
+  final String artist;
+  final String album;
+  final int durationUs;
+  final String audioSig;
+}
+
+/// Abstract lookup contract consumed by UI artwork widgets without coupling
+/// widgets to SQLite or HTTP details.
+abstract interface class RemoteArtworkResolver implements Listenable {
+  bool get remoteArtworkEnabled;
+  int get artworkRevision;
+
+  bool isKnownNoEmbedded(String path);
+
+  void markEmbeddedResult(String path, {required bool hasEmbedded});
+
+  bool hasCustomArtwork(String path);
+
+  Future<Uint8List?> readCustomArtwork(String path);
+
+  Future<Uint8List?> readCachedRemoteArtwork({
+    required String title,
+    required String artist,
+    required String album,
+  });
+
+  Future<Uint8List?> resolveRemoteArtwork({
+    required String title,
+    required String artist,
+    required String album,
+    bool priority = false,
+    bool Function()? isCancelled,
+  });
+}
+
+/// SQLite-backed store and incremental scanner for local audio folders.
+final class LocalLibraryController extends ChangeNotifier
+    implements RemoteArtworkResolver {
+  LocalLibraryController._(
+    this._db,
+    this._readMetadata,
+    Directory artworkCacheDir,
+    this._customArtworkDir,
+    bool remoteArtworkNetwork,
+    List<LocalFolder> initialSeed, {
+    RemoteHttpGet? remoteHttpGet,
+    List<RemoteArtworkSource>? remoteSources,
+  }) {
+    _ensureSchema();
+    _remoteArtwork = RemoteArtworkStore(
+      db: _db,
+      cacheDir: artworkCacheDir,
+      networkEnabled: remoteArtworkNetwork,
+      httpGet: remoteHttpGet,
+      sources: remoteSources,
+    );
+    _seedIfNeeded(initialSeed);
+    _reloadPreferences();
+    _reloadFromDb();
+  }
+
+  static LocalLibraryController openSync({
+    String? databasePath,
+    List<LocalFolder>? defaultFolders,
+    Future<AudioMetadata> Function(String path) readMetadata =
+        readAudioMetadata,
+    bool remoteArtworkNetwork = false,
+    RemoteHttpGet? remoteHttpGet,
+    List<RemoteArtworkSource>? remoteSources,
+  }) {
+    final resolvedPath = databasePath ?? defaultLocalDatabasePath();
+    if (resolvedPath == null) {
+      throw StateError('Could not determine local storage directory.');
+    }
+    final dbFile = File(resolvedPath);
+    dbFile.parent.createSync(recursive: true);
+    final cacheDir = Directory(
+      '${dbFile.parent.path}${Platform.pathSeparator}artwork_cache',
+    );
+    final customArtworkDir = Directory(
+      '${dbFile.parent.path}${Platform.pathSeparator}custom_artwork',
+    );
+    final db = sqlite3.open(resolvedPath);
+    try {
+      final seed =
+          defaultFolders ??
+          defaultSuggestedFolders()
+              .where((folder) {
+                final name = _folderBasename(folder.path);
+                return name == 'Music' ||
+                    name == 'Download' ||
+                    name == 'Downloads';
+              })
+              .toList(growable: false);
+      return LocalLibraryController._(
+        db,
+        readMetadata,
+        cacheDir,
+        customArtworkDir,
+        remoteArtworkNetwork,
+        seed,
+        remoteHttpGet: remoteHttpGet,
+        remoteSources: remoteSources,
+      );
+    } catch (_) {
+      db.dispose();
+      rethrow;
+    }
+  }
+
+  static Future<LocalLibraryController> open({
+    String? databasePath,
+    List<LocalFolder>? defaultFolders,
+    Future<AudioMetadata> Function(String path) readMetadata =
+        readAudioMetadata,
+    bool remoteArtworkNetwork = true,
+  }) async {
+    var resolvedPath = databasePath ?? defaultLocalDatabasePath();
+    if (resolvedPath == null) {
+      final supportDir = await getApplicationSupportDirectory();
+      resolvedPath = _join(supportDir.path, 'local.sqlite');
+    }
+    return openSync(
+      databasePath: resolvedPath,
+      defaultFolders: defaultFolders,
+      readMetadata: readMetadata,
+      remoteArtworkNetwork: remoteArtworkNetwork,
+    );
+  }
+
+  final Database _db;
+  final Future<AudioMetadata> Function(String path) _readMetadata;
+  final Directory _customArtworkDir;
+  late final RemoteArtworkStore _remoteArtwork;
+  final Map<String, bool> _knownEmbeddedArt = {};
+  final Map<String, ({String title, String artist, String artworkPath})>
+  _trackOverrides = {};
+
+  bool _disposed = false;
+  bool _scanning = false;
+  bool _remoteArtworkEnabled = true;
+  String? _error;
+  int _generation = 0;
+  int _artworkRevision = 0;
+  int _playlistSeq = 0;
+  Future<void>? _activeScan;
+
+  List<LocalFolder> _folders = const [];
+  List<Track> _tracks = const [];
+  List<UserPlaylist> _userPlaylists = const [];
+  List<DuplicateGroup> _pendingDuplicateGroups = const [];
+
+  List<LocalFolder> get folders => _folders;
+  List<Track> get tracks => _tracks;
+  List<UserPlaylist> get userPlaylists => _userPlaylists;
+  List<DuplicateGroup> get pendingDuplicateGroups => _pendingDuplicateGroups;
+  bool get scanning => _scanning;
+  String? get error => _error;
+  @override
+  bool get remoteArtworkEnabled => _remoteArtworkEnabled;
+  @override
+  int get artworkRevision => _artworkRevision;
+
+  @override
+  bool isKnownNoEmbedded(String path) => _knownEmbeddedArt[path] == false;
+
+  @override
+  bool hasCustomArtwork(String path) =>
+      (_trackOverrides[path]?.artworkPath ?? '').isNotEmpty;
+
+  @override
+  Future<Uint8List?> readCustomArtwork(String path) async {
+    if (_disposed) return null;
+    final artPath = _trackOverrides[path]?.artworkPath ?? '';
+    if (artPath.isEmpty) return null;
+    final file = File(artPath);
+    try {
+      if (await file.exists()) {
+        final bytes = await file.readAsBytes();
+        if (RemoteArtworkStore.isValidImageBytes(bytes)) return bytes;
+      }
+    } on FileSystemException {
+      // Clear stale path if missing/unreadable.
+    }
+    return null;
+  }
+
+  /// Resolves the highest-priority artwork bytes for [track] across custom
+  /// overrides, embedded tags, and remote artwork caches.
+  Future<Uint8List?> resolveTrackArtwork(
+    Track track, {
+    bool priority = false,
+  }) async {
+    final path = track.localPath;
+    if (path != null) {
+      final custom = await readCustomArtwork(path);
+      if (custom != null) return custom;
+      if (!isKnownNoEmbedded(path)) {
+        final embedded = await readAudioArtwork(path);
+        markEmbeddedResult(path, hasEmbedded: embedded != null);
+        if (embedded != null) return embedded;
+      }
+    }
+    return resolveRemoteArtwork(
+      title: track.title,
+      artist: track.artist,
+      album: track.album,
+      priority: priority,
+    );
+  }
+
+  /// Updates persisted user overrides for a local track's metadata and cover art.
+  Future<void> updateTrackMetadata({
+    required String path,
+    required String title,
+    required String artist,
+    Uint8List? artworkBytes,
+    bool clearArtwork = false,
+  }) async {
+    if (_disposed) return;
+    final existing = _trackOverrides[path];
+    var nextArtPath = clearArtwork ? '' : (existing?.artworkPath ?? '');
+
+    if (clearArtwork && existing != null && existing.artworkPath.isNotEmpty) {
+      _deleteFileQuietly(existing.artworkPath);
+    }
+    if (artworkBytes != null &&
+        RemoteArtworkStore.isValidImageBytes(artworkBytes)) {
+      await _customArtworkDir.create(recursive: true);
+      final targetPath = _join(
+        _customArtworkDir.path,
+        '${_stableHash53(path).toRadixString(16)}.img',
+      );
+      final temp = File('$targetPath.tmp');
+      await temp.writeAsBytes(artworkBytes);
+      await temp.rename(targetPath);
+      if (existing != null &&
+          existing.artworkPath.isNotEmpty &&
+          existing.artworkPath != targetPath) {
+        _deleteFileQuietly(existing.artworkPath);
+      }
+      nextArtPath = targetPath;
+    }
+
+    if (_disposed) return;
+    final normalizedTitle = title.trim();
+    final normalizedArtist = artist.trim();
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    _trackOverrides[path] = (
+      title: normalizedTitle,
+      artist: normalizedArtist,
+      artworkPath: nextArtPath,
+    );
+    _db.execute(
+      '''
+      INSERT INTO local_track_override (path, title, artist, artwork_path, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(path) DO UPDATE SET
+        title = excluded.title,
+        artist = excluded.artist,
+        artwork_path = excluded.artwork_path,
+        updated_at = excluded.updated_at
+      ''',
+      [path, normalizedTitle, normalizedArtist, nextArtPath, nowMs],
+    );
+    if (artworkBytes != null || clearArtwork) {
+      _artworkRevision++;
+    }
+    _reloadFromDb();
+    notifyListeners();
+  }
+
+  static void _deleteFileQuietly(String filePath) {
+    try {
+      final file = File(filePath);
+      if (file.existsSync()) file.deleteSync();
+    } on FileSystemException {
+      // Ignore cleanup failure for removed temp/custom cover files.
+    }
+  }
+
+  @override
+  void markEmbeddedResult(String path, {required bool hasEmbedded}) {
+    if (_disposed || _knownEmbeddedArt[path] == hasEmbedded) return;
+    _knownEmbeddedArt[path] = hasEmbedded;
+    _db.execute(
+      '''
+      INSERT INTO local_embedded_art (path, has_embedded) VALUES (?, ?)
+      ON CONFLICT(path) DO UPDATE SET has_embedded = excluded.has_embedded
+      ''',
+      [path, hasEmbedded ? 1 : 0],
+    );
+  }
+
+  void _reloadPreferences() {
+    final rows = _db.select(
+      "SELECT value FROM local_meta WHERE key = 'remote_artwork_enabled'",
+    );
+    if (rows.isNotEmpty) {
+      _remoteArtworkEnabled = rows.first['value'] != '0';
+    }
+    _knownEmbeddedArt.clear();
+    final embeddedRows = _db.select(
+      'SELECT path, has_embedded FROM local_embedded_art',
+    );
+    for (final row in embeddedRows) {
+      _knownEmbeddedArt[row['path'] as String] =
+          (row['has_embedded'] as int) != 0;
+    }
+    _trackOverrides.clear();
+    final overrideRows = _db.select(
+      'SELECT path, title, artist, artwork_path FROM local_track_override',
+    );
+    for (final row in overrideRows) {
+      _trackOverrides[row['path'] as String] = (
+        title: row['title'] as String,
+        artist: row['artist'] as String,
+        artworkPath: row['artwork_path'] as String,
+      );
+    }
+  }
+
+  Future<void> setRemoteArtworkEnabled(bool enabled) async {
+    if (_disposed || _remoteArtworkEnabled == enabled) return;
+    _remoteArtworkEnabled = enabled;
+    _db.execute(
+      "INSERT OR REPLACE INTO local_meta (key, value) VALUES ('remote_artwork_enabled', ?)",
+      [enabled ? '1' : '0'],
+    );
+    notifyListeners();
+  }
+
+  @override
+  Future<Uint8List?> readCachedRemoteArtwork({
+    required String title,
+    required String artist,
+    required String album,
+  }) => _remoteArtwork.readCached(title: title, artist: artist, album: album);
+
+  @override
+  Future<Uint8List?> resolveRemoteArtwork({
+    required String title,
+    required String artist,
+    required String album,
+    bool priority = false,
+    bool Function()? isCancelled,
+  }) => _remoteArtwork.resolve(
+    title: title,
+    artist: artist,
+    album: album,
+    allowNetwork: _remoteArtworkEnabled,
+    priority: priority,
+    isCancelled: isCancelled,
+  );
+
+  void _ensureSchema() {
+    _db.execute('''
+      PRAGMA foreign_keys = ON;
+      CREATE TABLE IF NOT EXISTS local_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS local_folder (
+        path TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        added_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS local_track (
+        path TEXT PRIMARY KEY,
+        folder_path TEXT NOT NULL REFERENCES local_folder(path) ON DELETE CASCADE,
+        mtime_ms INTEGER NOT NULL,
+        size INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        artist TEXT NOT NULL,
+        album TEXT NOT NULL,
+        duration_us INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS local_embedded_art (
+        path TEXT PRIMARY KEY,
+        has_embedded INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS local_track_override (
+        path TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        artist TEXT NOT NULL,
+        artwork_path TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS user_playlist (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS user_playlist_track (
+        playlist_id TEXT NOT NULL REFERENCES user_playlist(id) ON DELETE CASCADE,
+        track_key TEXT NOT NULL,
+        position INTEGER NOT NULL,
+        added_at INTEGER NOT NULL,
+        PRIMARY KEY (playlist_id, track_key)
+      );
+      CREATE TABLE IF NOT EXISTS local_duplicate_decision (
+        path TEXT PRIMARY KEY,
+        group_key TEXT NOT NULL,
+        decision TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_local_track_folder
+        ON local_track(folder_path);
+      CREATE INDEX IF NOT EXISTS idx_user_playlist_track_order
+        ON user_playlist_track(playlist_id, position, added_at);
+    ''');
+    final cols = _db.select('PRAGMA table_info(local_track)');
+    final hasAudioSig = cols.any((row) => row['name'] == 'audio_sig');
+    if (!hasAudioSig) {
+      _db.execute(
+        "ALTER TABLE local_track ADD COLUMN audio_sig TEXT NOT NULL DEFAULT ''",
+      );
+    }
+  }
+
+  void _seedIfNeeded(List<LocalFolder> seed) {
+    final alreadySeeded = _db.select(
+      "SELECT value FROM local_meta WHERE key = 'seeded_defaults'",
+    );
+    if (alreadySeeded.isNotEmpty) return;
+    _db.execute('BEGIN');
+    try {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final insert = _db.prepare(
+        'INSERT OR IGNORE INTO local_folder (path, label, added_at) VALUES (?, ?, ?)',
+      );
+      try {
+        for (final folder in seed) {
+          if (Directory(folder.path).existsSync()) {
+            insert.execute([
+              _normalizeFolderPath(folder.path),
+              folder.label,
+              now,
+            ]);
+          }
+        }
+      } finally {
+        insert.dispose();
+      }
+      _db.execute(
+        "INSERT OR REPLACE INTO local_meta (key, value) VALUES ('seeded_defaults', '1')",
+      );
+      _db.execute('COMMIT');
+    } catch (_) {
+      _db.execute('ROLLBACK');
+      rethrow;
+    }
+  }
+
+  void _reloadFromDb() {
+    final folderRows = _db.select(
+      'SELECT path, label, added_at FROM local_folder ORDER BY added_at ASC, label ASC',
+    );
+    _folders = UnmodifiableListView([
+      for (final row in folderRows)
+        LocalFolder(
+          path: row['path'] as String,
+          label: row['label'] as String,
+          addedAtMs: row['added_at'] as int,
+        ),
+    ]);
+
+    final trackRows = _db.select('''
+      SELECT path, folder_path, mtime_ms, size, title, artist, album, duration_us, audio_sig
+      FROM local_track
+      ORDER BY LOWER(artist) ASC, LOWER(album) ASC, LOWER(title) ASC, path ASC
+    ''');
+    final decisionRows = _db.select(
+      'SELECT path, decision FROM local_duplicate_decision',
+    );
+    final decisions = <String, DuplicateDecision>{};
+    for (final row in decisionRows) {
+      final path = row['path'] as String;
+      final value = row['decision'] as String;
+      decisions[path] = value == 'hidden'
+          ? DuplicateDecision.hidden
+          : DuplicateDecision.keep;
+    }
+
+    final candidates = <DuplicateCandidate>[
+      for (final row in trackRows)
+        DuplicateCandidate(
+          path: row['path'] as String,
+          size: row['size'] as int,
+          mtimeMs: row['mtime_ms'] as int,
+          audioSig: row['audio_sig'] as String,
+          track: _toTrackWithOverride(
+            path: row['path'] as String,
+            folderPath: row['folder_path'] as String,
+            title: row['title'] as String,
+            artist: row['artist'] as String,
+            album: row['album'] as String,
+            durationUs: row['duration_us'] as int,
+          ),
+        ),
+    ];
+
+    final analysis = analyzeLibraryDuplicates(
+      candidates: candidates,
+      decisions: decisions,
+    );
+    _pendingDuplicateGroups = analysis.pendingGroups;
+    _tracks = UnmodifiableListView([
+      for (final item in candidates)
+        if (decisions[item.path] != DuplicateDecision.hidden &&
+            !analysis.autoHiddenPaths.contains(item.path))
+          item.track,
+    ]);
+
+    final playlistRows = _db.select(
+      'SELECT id, name, created_at, updated_at FROM user_playlist ORDER BY created_at ASC, name ASC',
+    );
+    final tracksByPlaylist = <String, List<String>>{};
+    final playlistTrackRows = _db.select(
+      'SELECT playlist_id, track_key FROM user_playlist_track ORDER BY playlist_id ASC, position ASC, added_at ASC',
+    );
+    for (final row in playlistTrackRows) {
+      final pid = row['playlist_id'] as String;
+      (tracksByPlaylist[pid] ??= <String>[]).add(row['track_key'] as String);
+    }
+    _userPlaylists = UnmodifiableListView([
+      for (final row in playlistRows)
+        UserPlaylist(
+          id: row['id'] as String,
+          name: row['name'] as String,
+          trackKeys: UnmodifiableListView(
+            tracksByPlaylist[row['id'] as String] ?? const <String>[],
+          ),
+          createdAtMs: row['created_at'] as int,
+          updatedAtMs: row['updated_at'] as int,
+        ),
+    ]);
+  }
+
+  /// Creates a persistent user playlist and optionally seeds it with [initialTrackKey].
+  UserPlaylist? createPlaylist(String rawName, {String? initialTrackKey}) {
+    if (_disposed) return null;
+    final name = rawName.trim();
+    if (name.isEmpty) return null;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final id = 'pl_${now}_${_playlistSeq++}';
+    _db.execute('BEGIN');
+    try {
+      _db.execute(
+        'INSERT INTO user_playlist (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)',
+        [id, name, now, now],
+      );
+      if (initialTrackKey != null && initialTrackKey.isNotEmpty) {
+        _db.execute(
+          'INSERT OR IGNORE INTO user_playlist_track (playlist_id, track_key, position, added_at) VALUES (?, ?, 0, ?)',
+          [id, initialTrackKey, now],
+        );
+      }
+      _db.execute('COMMIT');
+    } catch (_) {
+      _db.execute('ROLLBACK');
+      rethrow;
+    }
+    _reloadFromDb();
+    notifyListeners();
+    return _userPlaylists.where((p) => p.id == id).firstOrNull;
+  }
+
+  void renamePlaylist(String playlistId, String rawName) {
+    if (_disposed) return;
+    final name = rawName.trim();
+    if (name.isEmpty) return;
+    _db.execute(
+      'UPDATE user_playlist SET name = ?, updated_at = ? WHERE id = ?',
+      [name, DateTime.now().millisecondsSinceEpoch, playlistId],
+    );
+    _reloadFromDb();
+    notifyListeners();
+  }
+
+  void deletePlaylist(String playlistId) {
+    if (_disposed) return;
+    _db.execute('DELETE FROM user_playlist WHERE id = ?', [playlistId]);
+    _reloadFromDb();
+    notifyListeners();
+  }
+
+  void addTracksToPlaylist(String playlistId, Iterable<String> trackKeys) {
+    if (_disposed) return;
+    final keys = [
+      for (final k in trackKeys)
+        if (k.isNotEmpty) k,
+    ];
+    if (keys.isEmpty) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final maxPosRow = _db.select(
+      'SELECT COALESCE(MAX(position), -1) AS max_pos FROM user_playlist_track WHERE playlist_id = ?',
+      [playlistId],
+    );
+    var nextPos = (maxPosRow.first['max_pos'] as int) + 1;
+    _db.execute('BEGIN');
+    try {
+      final insert = _db.prepare('''
+        INSERT OR IGNORE INTO user_playlist_track (playlist_id, track_key, position, added_at)
+        VALUES (?, ?, ?, ?)
+      ''');
+      try {
+        for (final key in keys) {
+          insert.execute([playlistId, key, nextPos++, now]);
+        }
+      } finally {
+        insert.dispose();
+      }
+      _db.execute('UPDATE user_playlist SET updated_at = ? WHERE id = ?', [
+        now,
+        playlistId,
+      ]);
+      _db.execute('COMMIT');
+    } catch (_) {
+      _db.execute('ROLLBACK');
+      rethrow;
+    }
+    _reloadFromDb();
+    notifyListeners();
+  }
+
+  void removeTrackFromPlaylist(String playlistId, String trackKey) {
+    if (_disposed) return;
+    _db.execute(
+      'DELETE FROM user_playlist_track WHERE playlist_id = ? AND track_key = ?',
+      [playlistId, trackKey],
+    );
+    _db.execute('UPDATE user_playlist SET updated_at = ? WHERE id = ?', [
+      DateTime.now().millisecondsSinceEpoch,
+      playlistId,
+    ]);
+    _reloadFromDb();
+    notifyListeners();
+  }
+
+  /// Marks every candidate in [group] as intentionally kept in the library.
+  void keepDuplicateGroup(DuplicateGroup group) {
+    if (_disposed) return;
+    _saveDuplicateDecisions(group.groupKey, {
+      for (final item in group.candidates) item.path: DuplicateDecision.keep,
+    });
+  }
+
+  /// Keeps [keepPath] visible and hides all other candidates in [group] from Sone.
+  void keepOnlyDuplicateCandidate(DuplicateGroup group, String keepPath) {
+    if (_disposed) return;
+    _saveDuplicateDecisions(group.groupKey, {
+      for (final item in group.candidates)
+        item.path: item.path == keepPath
+            ? DuplicateDecision.keep
+            : DuplicateDecision.hidden,
+    });
+  }
+
+  void _saveDuplicateDecisions(
+    String groupKey,
+    Map<String, DuplicateDecision> entries,
+  ) {
+    if (entries.isEmpty) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    _db.execute('BEGIN');
+    try {
+      final stmt = _db.prepare('''
+        INSERT INTO local_duplicate_decision (path, group_key, decision, updated_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(path) DO UPDATE SET
+          group_key = excluded.group_key,
+          decision = excluded.decision,
+          updated_at = excluded.updated_at
+      ''');
+      try {
+        for (final entry in entries.entries) {
+          stmt.execute([
+            entry.key,
+            groupKey,
+            entry.value == DuplicateDecision.hidden ? 'hidden' : 'keep',
+            now,
+          ]);
+        }
+      } finally {
+        stmt.dispose();
+      }
+      _db.execute('COMMIT');
+    } catch (_) {
+      _db.execute('ROLLBACK');
+      rethrow;
+    }
+    _reloadFromDb();
+    notifyListeners();
+  }
+
+  Track _toTrackWithOverride({
+    required String path,
+    required String folderPath,
+    required String title,
+    required String artist,
+    required String album,
+    required int durationUs,
+  }) {
+    final override = _trackOverrides[path];
+    return _toTrack(
+      path: path,
+      folderPath: folderPath,
+      title: override != null && override.title.isNotEmpty
+          ? override.title
+          : title,
+      artist: override != null ? override.artist : artist,
+      album: album,
+      durationUs: durationUs,
+    );
+  }
+
+  static Track _toTrack({
+    required String path,
+    required String folderPath,
+    required String title,
+    required String artist,
+    required String album,
+    required int durationUs,
+  }) {
+    return Track(
+      chatId: -_stableHash53(folderPath),
+      messageId: _stableHash53(path),
+      title: title,
+      artist: artist,
+      album: album,
+      duration: Duration(microseconds: durationUs < 0 ? 0 : durationUs),
+      localPath: path,
+      sourceKey: 'local:$folderPath',
+    );
+  }
+
+  /// 53-bit positive non-zero FNV-1a hash safe for JS/Dart int and D-Bus paths.
+  static int _stableHash53(String input) {
+    var hash = 0x811c9dc5;
+    for (final unit in input.codeUnits) {
+      hash ^= unit;
+      hash = (hash * 0x01000193) & 0x1FFFFFFFFFFFFF;
+    }
+    return hash == 0 ? 1 : hash;
+  }
+
+  Future<bool> addFolder(String rawPath, {String? label}) async {
+    if (_disposed) return false;
+    final trimmed = rawPath.trim();
+    if (trimmed.isEmpty) return false;
+    final dir = Directory(trimmed);
+    if (!await dir.exists()) return false;
+    final normalized = _normalizeFolderPath(dir.path);
+    final folderLabel = (label ?? _folderBasename(normalized)).trim();
+
+    _db.execute(
+      '''
+      INSERT INTO local_folder (path, label, added_at) VALUES (?, ?, ?)
+      ON CONFLICT(path) DO UPDATE SET label = excluded.label
+      ''',
+      [
+        normalized,
+        folderLabel.isEmpty ? normalized : folderLabel,
+        DateTime.now().millisecondsSinceEpoch,
+      ],
+    );
+    _generation++;
+    _reloadFromDb();
+    notifyListeners();
+    unawaited(rescan());
+    return true;
+  }
+
+  Future<void> removeFolder(String folderPath) async {
+    if (_disposed) return;
+    final normalized = _normalizeFolderPath(folderPath);
+    final removedRows = _db.select(
+      'SELECT path FROM local_track WHERE folder_path = ?',
+      [normalized],
+    );
+    _db.execute(
+      'DELETE FROM local_embedded_art WHERE path IN (SELECT path FROM local_track WHERE folder_path = ?)',
+      [normalized],
+    );
+    _db.execute(
+      'DELETE FROM local_track_override WHERE path IN (SELECT path FROM local_track WHERE folder_path = ?)',
+      [normalized],
+    );
+    _db.execute(
+      'DELETE FROM local_duplicate_decision WHERE path IN (SELECT path FROM local_track WHERE folder_path = ?)',
+      [normalized],
+    );
+    for (final row in removedRows) {
+      final path = row['path'] as String;
+      _knownEmbeddedArt.remove(path);
+      final removedOverride = _trackOverrides.remove(path);
+      if (removedOverride != null && removedOverride.artworkPath.isNotEmpty) {
+        _deleteFileQuietly(removedOverride.artworkPath);
+      }
+    }
+    _db.execute('DELETE FROM local_folder WHERE path = ?', [normalized]);
+    _generation++;
+    _reloadFromDb();
+    notifyListeners();
+  }
+
+  void updateDurationIfUnknown(String path, Duration duration) {
+    if (_disposed || duration <= Duration.zero) return;
+    _db.execute(
+      'UPDATE local_track SET duration_us = ? WHERE path = ? AND duration_us <= 0',
+      [duration.inMicroseconds, path],
+    );
+    final index = _tracks.indexWhere((track) => track.localPath == path);
+    if (index < 0 || _tracks[index].duration > Duration.zero) return;
+    _reloadFromDb();
+    notifyListeners();
+  }
+
+  Future<void> rescan() {
+    if (_disposed) return Future.value();
+    final active = _activeScan;
+    if (active != null) return active;
+    final scan = _scan(_generation);
+    _activeScan = scan;
+    return scan.whenComplete(() {
+      if (identical(_activeScan, scan)) _activeScan = null;
+    });
+  }
+
+  Future<void> _scan(int startGeneration) async {
+    final folders = List<LocalFolder>.of(_folders);
+    _scanning = true;
+    _error = null;
+    notifyListeners();
+
+    try {
+      var generation = startGeneration;
+      for (final folder in folders) {
+        if (_disposed || generation != _generation) break;
+        await _scanFolder(folder, generation);
+      }
+    } catch (_) {
+      if (!_disposed) {
+        _error = 'Could not scan one or more local folders.';
+      }
+    } finally {
+      if (!_disposed) {
+        _scanning = false;
+        _reloadFromDb();
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<void> _scanFolder(LocalFolder folder, int generation) async {
+    final dir = Directory(folder.path);
+    if (!await dir.exists()) return;
+
+    final cachedRows = _db.select(
+      'SELECT path, folder_path, mtime_ms, size, title, artist, album, duration_us, audio_sig FROM local_track WHERE folder_path = ?',
+      [folder.path],
+    );
+    final cachedByPath = <String, _CachedEntry>{
+      for (final row in cachedRows)
+        row['path'] as String: _CachedEntry(
+          path: row['path'] as String,
+          folderPath: row['folder_path'] as String,
+          mtimeMs: row['mtime_ms'] as int,
+          size: row['size'] as int,
+          title: row['title'] as String,
+          artist: row['artist'] as String,
+          album: row['album'] as String,
+          durationUs: row['duration_us'] as int,
+          audioSig: row['audio_sig'] as String,
+        ),
+    };
+
+    final seenPaths = <String>{};
+    final toUpsert = <_CachedEntry>[];
+    final toBackfillSig = <({String path, String sig})>[];
+
+    await for (final path in _walkAudioFiles(dir)) {
+      if (_disposed || generation != _generation) return;
+      seenPaths.add(path);
+      final FileStat stat;
+      try {
+        stat = await File(path).stat();
+      } on FileSystemException {
+        continue;
+      }
+      if (stat.type != FileSystemEntityType.file) continue;
+      final mtime = stat.modified.millisecondsSinceEpoch;
+      final size = stat.size;
+      final existing = cachedByPath[path];
+      if (existing != null &&
+          existing.mtimeMs == mtime &&
+          existing.size == size) {
+        if (existing.audioSig.isEmpty && size >= 256) {
+          final sig = await computeAudioContentSignature(path);
+          if (_disposed || generation != _generation) return;
+          if (sig.isNotEmpty) {
+            toBackfillSig.add((path: path, sig: sig));
+          }
+        }
+        continue;
+      }
+      final meta = await _readMetadata(path);
+      if (_disposed || generation != _generation) return;
+      final audioSig = size >= 256
+          ? await computeAudioContentSignature(path)
+          : '';
+      if (_disposed || generation != _generation) return;
+      toUpsert.add(
+        _CachedEntry(
+          path: path,
+          folderPath: folder.path,
+          mtimeMs: mtime,
+          size: size,
+          title: meta.title,
+          artist: meta.artist,
+          album: meta.album,
+          durationUs: meta.duration.inMicroseconds,
+          audioSig: audioSig,
+        ),
+      );
+    }
+
+    final toDelete = [
+      for (final existingPath in cachedByPath.keys)
+        if (!seenPaths.contains(existingPath)) existingPath,
+    ];
+
+    if (_disposed || generation != _generation) return;
+    if (toUpsert.isEmpty && toDelete.isEmpty && toBackfillSig.isEmpty) return;
+
+    _db.execute('BEGIN');
+    try {
+      if (toUpsert.isNotEmpty) {
+        final upsert = _db.prepare('''
+          INSERT INTO local_track (path, folder_path, mtime_ms, size, title, artist, album, duration_us, audio_sig)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(path) DO UPDATE SET
+            folder_path = excluded.folder_path,
+            mtime_ms = excluded.mtime_ms,
+            size = excluded.size,
+            title = excluded.title,
+            artist = excluded.artist,
+            album = excluded.album,
+            duration_us = excluded.duration_us,
+            audio_sig = excluded.audio_sig
+        ''');
+        try {
+          for (final item in toUpsert) {
+            upsert.execute([
+              item.path,
+              item.folderPath,
+              item.mtimeMs,
+              item.size,
+              item.title,
+              item.artist,
+              item.album,
+              item.durationUs,
+              item.audioSig,
+            ]);
+          }
+        } finally {
+          upsert.dispose();
+        }
+      }
+      if (toBackfillSig.isNotEmpty) {
+        final backfill = _db.prepare(
+          'UPDATE local_track SET audio_sig = ? WHERE path = ?',
+        );
+        try {
+          for (final item in toBackfillSig) {
+            backfill.execute([item.sig, item.path]);
+          }
+        } finally {
+          backfill.dispose();
+        }
+      }
+      if (toDelete.isNotEmpty) {
+        final remove = _db.prepare('DELETE FROM local_track WHERE path = ?');
+        final removeDecision = _db.prepare(
+          'DELETE FROM local_duplicate_decision WHERE path = ?',
+        );
+        try {
+          for (final path in toDelete) {
+            remove.execute([path]);
+            removeDecision.execute([path]);
+          }
+        } finally {
+          remove.dispose();
+          removeDecision.dispose();
+        }
+      }
+      final resetEmbedded = _db.prepare(
+        'DELETE FROM local_embedded_art WHERE path = ?',
+      );
+      try {
+        for (final item in toUpsert) {
+          resetEmbedded.execute([item.path]);
+        }
+        for (final path in toDelete) {
+          resetEmbedded.execute([path]);
+        }
+      } finally {
+        resetEmbedded.dispose();
+      }
+      _db.execute('COMMIT');
+      for (final item in toUpsert) {
+        _knownEmbeddedArt.remove(item.path);
+      }
+      for (final path in toDelete) {
+        _knownEmbeddedArt.remove(path);
+      }
+    } catch (_) {
+      _db.execute('ROLLBACK');
+      rethrow;
+    }
+
+    if (!_disposed && generation == _generation) {
+      _reloadFromDb();
+      notifyListeners();
+    }
+  }
+
+  static Stream<String> _walkAudioFiles(Directory root) async* {
+    final queue = Queue<Directory>()..add(root);
+    while (queue.isNotEmpty) {
+      final current = queue.removeFirst();
+      try {
+        await for (final entity in current.list(followLinks: false)) {
+          final name = _folderBasename(entity.path);
+          if (name.startsWith('.')) continue;
+          if (entity is Directory) {
+            queue.add(entity);
+          } else if (entity is File && isSupportedAudioPath(entity.path)) {
+            yield entity.path;
+          }
+        }
+      } on FileSystemException {
+        // Ignore unreadable subdirectories while continuing the scan.
+      }
+    }
+  }
+
+  Future<void> close() async {
+    if (_disposed) return;
+    _disposed = true;
+    _generation++;
+    await _activeScan?.catchError((Object _) {});
+    _remoteArtwork.dispose();
+    _db.dispose();
+    super.dispose();
+  }
+}

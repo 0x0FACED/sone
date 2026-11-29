@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+<title id="title">Sone app icon</title>
+<rect width="256" height="256" rx="56" fill="#AAD8BE"/>
+<path fill="#192A22" d="M204 34H90A56 56 0 0 0 90 146H166A20 20 0 0 1 166 186H52A18 18 0 0 0 52 222H166A56 56 0 0 0 166 110H90A20 20 0 0 1 90 70H204A18 18 0 0 0 204 34Z"/>
+</svg>

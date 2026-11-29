@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Sone S, 0.65 of the 256 grid: inside the 66 dp adaptive-icon safe circle. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="256"
+    android:viewportHeight="256">
+    <group
+        android:scaleX="0.65"
+        android:scaleY="0.65"
+        android:pivotX="128"
+        android:pivotY="128">
+        <path
+            android:fillColor="#192A22"
+            android:pathData="M204 34H90A56 56 0 0 0 90 146H166A20 20 0 0 1 166 186H52A18 18 0 0 0 52 222H166A56 56 0 0 0 166 110H90A20 20 0 0 1 90 70H204A18 18 0 0 0 204 34Z" />
+    </group>
+</vector>

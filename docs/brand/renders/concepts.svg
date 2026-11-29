@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1600" height="840" viewBox="0 0 1600 840"><rect width="1600" height="840" fill="#f7f7f4"/><text x="60" y="78" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="40" font-weight="700" fill="#161616">Sone — app icon concepts</text><text x="60" y="116" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="20" fill="#6b6b6b">Local-first music player · sage #AAD8BE on ink #192A22 · mark at 73% of the tile</text><rect x="60" y="150" width="474.667" height="630" rx="18" fill="#fff" stroke="#161616" stroke-width="2"/><g><svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 256 256" x="90" y="190" width="414.667" height="300" preserveAspectRatio="xMidYMid meet">
+<title>Sone app icon concept A — Level S</title>
+<rect width="256" height="256" rx="56" fill="#AAD8BE"/>
+<path d="M204 52H90A38 38 0 0 0 90 128H166A38 38 0 0 1 166 204H52" fill="none" stroke="#192A22" stroke-width="36" stroke-linecap="round"/>
+</svg>
+</g><g><svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 256 256" x="90" y="516" width="64" height="64" preserveAspectRatio="xMidYMid meet">
+<title>Sone app icon concept A — Level S</title>
+<rect width="256" height="256" rx="56" fill="#AAD8BE"/>
+<path d="M204 52H90A38 38 0 0 0 90 128H166A38 38 0 0 1 166 204H52" fill="none" stroke="#192A22" stroke-width="36" stroke-linecap="round"/>
+</svg>
+</g><text x="122" y="600" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#8a8a8a" text-anchor="middle">64px</text><g><svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 256 256" x="180" y="548" width="32" height="32" preserveAspectRatio="xMidYMid meet">
+<title>Sone app icon concept A — Level S</title>
+<rect width="256" height="256" rx="56" fill="#AAD8BE"/>
+<path d="M204 52H90A38 38 0 0 0 90 128H166A38 38 0 0 1 166 204H52" fill="none" stroke="#192A22" stroke-width="36" stroke-linecap="round"/>
+</svg>
+</g><text x="196" y="600" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#8a8a8a" text-anchor="middle">32px</text><g><svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 256 256" x="238" y="564" width="16" height="16" preserveAspectRatio="xMidYMid meet">
+<title>Sone app icon concept A — Level S</title>
+<rect width="256" height="256" rx="56" fill="#AAD8BE"/>
+<path d="M204 52H90A38 38 0 0 0 90 128H166A38 38 0 0 1 166 204H52" fill="none" stroke="#192A22" stroke-width="36" stroke-linecap="round"/>
+</svg>
+</g><text x="246" y="600" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#8a8a8a" text-anchor="middle">16px</text><text x="90.0" y="636" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="26" font-weight="700" fill="#161616">A · Level S</text><text x="90.0" y="664" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="15" font-weight="700" fill="#161616" letter-spacing="1.5">RECOMMENDED</text><text x="90.0" y="698" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="19" fill="#555">The name&#x27;s S, drawn on the player&#x27;s own bar</text><text x="90.0" y="724" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="19" fill="#555">geometry — one bold letter, no music</text><text x="90.0" y="750" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="19" fill="#555">clichés.</text><rect x="562.667" y="150" width="474.667" height="630" rx="18" fill="#fff" stroke="#e4e4e0" stroke-width="1"/><g><svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 256 256" x="592.667" y="190" width="414.667" height="300" preserveAspectRatio="xMidYMid meet">
+<title>Sone app icon concept B — Meter</title>
+<rect width="256" height="256" rx="56" fill="#AAD8BE"/>
+<g fill="#192A22">
+<rect x="38" y="96" width="30" height="64" rx="15"/>
+<rect x="88" y="76" width="30" height="104" rx="15"/>
+<rect x="138" y="54" width="30" height="148" rx="15"/>
+<rect x="188" y="82" width="30" height="92" rx="15"/>
+</g>
+</svg>
+</g><g><svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 256 256" x="592.667" y="516" width="64" height="64" preserveAspectRatio="xMidYMid meet">
+<title>Sone app icon concept B — Meter</title>
+<rect width="256" height="256" rx="56" fill="#AAD8BE"/>
+<g fill="#192A22">
+<rect x="38" y="96" width="30" height="64" rx="15"/>
+<rect x="88" y="76" width="30" height="104" rx="15"/>
+<rect x="138" y="54" width="30" height="148" rx="15"/>
+<rect x="188" y="82" width="30" height="92" rx="15"/>
+</g>
+</svg>
+</g><text x="624.667" y="600" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#8a8a8a" text-anchor="middle">64px</text><g><svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 256 256" x="682.667" y="548" width="32" height="32" preserveAspectRatio="xMidYMid meet">
+<title>Sone app icon concept B — Meter</title>
+<rect width="256" height="256" rx="56" fill="#AAD8BE"/>
+<g fill="#192A22">
+<rect x="38" y="96" width="30" height="64" rx="15"/>
+<rect x="88" y="76" width="30" height="104" rx="15"/>
+<rect x="138" y="54" width="30" height="148" rx="15"/>
+<rect x="188" y="82" width="30" height="92" rx="15"/>
+</g>
+</svg>
+</g><text x="698.667" y="600" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#8a8a8a" text-anchor="middle">32px</text><g><svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 256 256" x="740.667" y="564" width="16" height="16" preserveAspectRatio="xMidYMid meet">
+<title>Sone app icon concept B — Meter</title>
+<rect width="256" height="256" rx="56" fill="#AAD8BE"/>
+<g fill="#192A22">
+<rect x="38" y="96" width="30" height="64" rx="15"/>
+<rect x="88" y="76" width="30" height="104" rx="15"/>
+<rect x="138" y="54" width="30" height="148" rx="15"/>
+<rect x="188" y="82" width="30" height="92" rx="15"/>
+</g>
+</svg>
+</g><text x="748.667" y="600" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#8a8a8a" text-anchor="middle">16px</text><text x="592.6666666666667" y="636" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="26" font-weight="700" fill="#161616">B · Meter</text><text x="592.6666666666667" y="670" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="19" fill="#555">The four level bars already used in the</text><text x="592.6666666666667" y="696" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="19" fill="#555">app, redrawn as an app icon.</text><rect x="1065.33" y="150" width="474.667" height="630" rx="18" fill="#fff" stroke="#e4e4e0" stroke-width="1"/><g><svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 256 256" x="1095.33" y="190" width="414.667" height="300" preserveAspectRatio="xMidYMid meet">
+<title>Sone app icon concept C — S disc</title>
+<rect width="256" height="256" rx="56" fill="#AAD8BE"/>
+<circle cx="128" cy="128" r="92" fill="#192A22"/>
+<g transform="translate(128 128) scale(0.6) translate(-128 -128)">
+<path d="M204 52H90A38 38 0 0 0 90 128H166A38 38 0 0 1 166 204H52" fill="none" stroke="#AAD8BE" stroke-width="36" stroke-linecap="round"/>
+</g>
+</svg>
+</g><g><svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 256 256" x="1095.33" y="516" width="64" height="64" preserveAspectRatio="xMidYMid meet">
+<title>Sone app icon concept C — S disc</title>
+<rect width="256" height="256" rx="56" fill="#AAD8BE"/>
+<circle cx="128" cy="128" r="92" fill="#192A22"/>
+<g transform="translate(128 128) scale(0.6) translate(-128 -128)">
+<path d="M204 52H90A38 38 0 0 0 90 128H166A38 38 0 0 1 166 204H52" fill="none" stroke="#AAD8BE" stroke-width="36" stroke-linecap="round"/>
+</g>
+</svg>
+</g><text x="1127.33" y="600" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#8a8a8a" text-anchor="middle">64px</text><g><svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 256 256" x="1185.33" y="548" width="32" height="32" preserveAspectRatio="xMidYMid meet">
+<title>Sone app icon concept C — S disc</title>
+<rect width="256" height="256" rx="56" fill="#AAD8BE"/>
+<circle cx="128" cy="128" r="92" fill="#192A22"/>
+<g transform="translate(128 128) scale(0.6) translate(-128 -128)">
+<path d="M204 52H90A38 38 0 0 0 90 128H166A38 38 0 0 1 166 204H52" fill="none" stroke="#AAD8BE" stroke-width="36" stroke-linecap="round"/>
+</g>
+</svg>
+</g><text x="1201.33" y="600" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#8a8a8a" text-anchor="middle">32px</text><g><svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 256 256" x="1243.33" y="564" width="16" height="16" preserveAspectRatio="xMidYMid meet">
+<title>Sone app icon concept C — S disc</title>
+<rect width="256" height="256" rx="56" fill="#AAD8BE"/>
+<circle cx="128" cy="128" r="92" fill="#192A22"/>
+<g transform="translate(128 128) scale(0.6) translate(-128 -128)">
+<path d="M204 52H90A38 38 0 0 0 90 128H166A38 38 0 0 1 166 204H52" fill="none" stroke="#AAD8BE" stroke-width="36" stroke-linecap="round"/>
+</g>
+</svg>
+</g><text x="1251.33" y="600" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#8a8a8a" text-anchor="middle">16px</text><text x="1095.3333333333335" y="636" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="26" font-weight="700" fill="#161616">C · S disc</text><text x="1095.3333333333335" y="670" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="19" fill="#555">The S carried inside a record: a dark disc</text><text x="1095.3333333333335" y="696" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="19" fill="#555">with a mint label.</text></svg>

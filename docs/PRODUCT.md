@@ -1,0 +1,35 @@
+# Product brief
+
+## Goal
+A native-feeling music player for listening to audio stored in Telegram chats, bots, channels and Saved Messages. Telegram is a source, not the user interface. No mandatory custom server or separate upload workflow.
+
+## Initial target
+Linux desktop first (including Wayland). Desktop keyboard and mouse interactions are first-class. Android, Windows and macOS are future targets, not MVP acceptance requirements.
+
+## Primary journey
+1. Sign in to a Telegram user account.
+2. Select one or more chats containing music (including private bot conversations).
+3. Index audio history incrementally, show progress and permit browsing before full sync completes.
+4. Search and play a track; navigate the queue, seek, pause, shuffle and repeat.
+5. Automatically discover new audio while connected; retain local library metadata across restarts.
+6. Control playback with system media keys and MPRIS/playerctl.
+
+## MVP
+- Authentication including applicable Telegram 2FA and recoverable errors.
+- Source management and incremental, resumable synchronization.
+- Tracks list with artwork, title, artist, duration, source and date where available; inline local search by title, artist and album, and sorting.
+- Persistent queue, favorites and local playlists; previous/next, volume, seek, shuffle and repeat.
+- On-demand download, bounded disk cache, prefetch upcoming tracks, cancellation and error/retry UX.
+- Linux media integration; settings, sign out and clear local data.
+
+## Not MVP
+True streaming by byte range, crossfade, gapless, EQ, lyrics, Last.fm, cross-device sync, other music sources and mobile releases. No music download scraping, recommendation service or social feed. (Opt-in/configurable cover art lookup from open music catalogs for tracks without embedded artwork is cached locally on disk.)
+
+## Future: discovery and import
+Keep external discovery separate from the local library filter. A dedicated
+search experience may query supported sources (SoundCloud, Telegram bots,
+YouTube) and offer import only where the source permits it. No external
+search tab until a real source and import flow are available.
+
+## Quality
+Fast startup from local metadata; playback not blocked by indexing; understandable offline/loading/error states; large libraries use virtualized lists. Never claim missing metadata or artwork as known. No fake playback or fabricated catalog in release builds.
