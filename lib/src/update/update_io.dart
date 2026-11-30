@@ -13,11 +13,7 @@ const _android = MethodChannel('dev.sone.sone/updates');
 UpdateController createNativeUpdateController() {
   final github = GitHubUpdateClient();
   return UpdateController(
-    installedVersion: () async {
-      final info = await PackageInfo.fromPlatform();
-      if (info.version.isEmpty || info.buildNumber.isEmpty) return info.version;
-      return '${info.version}+${info.buildNumber}';
-    },
+    installedVersion: () async => (await PackageInfo.fromPlatform()).version,
     latestRelease: github.latest,
     openReleasePage: (page) =>
         launchUrl(page, mode: LaunchMode.externalApplication),

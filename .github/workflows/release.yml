@@ -43,18 +43,18 @@ jobs:
         include:
           - platform: Linux
             runner: ubuntu-24.04
-            asset: sone-linux-x64.tar.gz
+            asset_suffix: -linux-x64.tar.gz
           - platform: Android
             runner: ubuntu-24.04
-            asset: sone-android.apk
+            asset_suffix: -android.apk
           - platform: Windows
             runner: windows-2022
-            asset: sone-windows-x64.zip
+            asset_suffix: -windows-x64.zip
           - platform: macOS
             runner: macos-15
-            asset: sone-macos-universal.zip
+            asset_suffix: -macos-universal.zip
     env:
-      ASSET: ${{ matrix.asset }}
+      ASSET: sone-${{ github.ref_name }}${{ matrix.asset_suffix }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -113,6 +113,8 @@ jobs:
           "${ANDROID_HOME}/build-tools/36.0.0/apksigner" verify \
             --print-certs build/app/outputs/flutter-apk/app-release.apk
           cp build/app/outputs/flutter-apk/app-release.apk "dist/$ASSET"
+          # Older Sone builds only look for the unversioned filename.
+          cp build/app/outputs/flutter-apk/app-release.apk dist/sone-android.apk
       - name: Remove Android signing files
         if: always() && matrix.platform == 'Android'
         run: rm -f android/ci-release-key.jks android/key.properties
@@ -144,7 +146,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-${{ matrix.platform }}
-          path: dist/${{ matrix.asset }}
+          path: dist/
           compression-level: 0
           if-no-files-found: error
 
@@ -164,7 +166,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --title "$GITHUB_REF_NAME" --notes-file dist/release-notes.md \
-            dist/sone-linux-x64.tar.gz dist/sone-android.apk \
-            dist/sone-windows-x64.zip dist/sone-macos-universal.zip
+          tag="$GITHUB_REF_NAME"
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "$tag" --notes-file dist/release-notes.md \
+            "dist/sone-$tag-linux-x64.tar.gz" "dist/sone-$tag-android.apk" \
+            "dist/sone-$tag-windows-x64.zip" "dist/sone-$tag-macos-universal.zip" \
+            dist/sone-android.apk

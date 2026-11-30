@@ -107,6 +107,9 @@ API-данные и случайный ключ шифрования базы TD
 [релизный workflow](../.github/workflows/release.yml): проверки и сборки Linux x64,
 Android, Windows x64 и macOS Universal. GitHub Release публикуется после успеха
 всех сборок; описание берётся из раздела версии в [CHANGELOG.md](../CHANGELOG.md).
+Файлы релиза содержат тег: `sone-v1.2.3-linux-x64.tar.gz`,
+`sone-v1.2.3-android.apk` и т. д. Дополнительно публикуется `sone-android.apk`
+для сборок, которые ищут старое имя; апдейтер принимает оба варианта.
 
 Встроенная проверка обращается к `0x0FACED/sone` без токена. Перед публичным
 выпуском проверь, что репозиторий и стабильный GitHub Release доступны без
@@ -130,7 +133,8 @@ Android, Windows x64 и macOS Universal. GitHub Release публикуется �
 1. Перед публичным выпуском проверь запуск на чистых целевых системах и
    [условия распространения библиотек и Telegram API](ARCHITECTURE.md#risk-register).
 2. Обнови `version` в `pubspec.yaml`, например `1.0.0+1`. Увеличивай номер сборки
-   после `+` с каждым выпуском.
+   после `+` с каждым выпуском: он уходит в Android `versionCode`, но в интерфейсе
+   показывается только `MAJOR.MINOR.PATCH`.
 3. Перенеси записи из `## [Unreleased]` в `## [1.0.0] - YYYY-MM-DD` с фактической
    датой, оставив `[Unreleased]` сверху. Используй непустые группы `Added`,
    `Changed`, `Deprecated`, `Removed`, `Fixed`, `Security`; добавь ссылку на

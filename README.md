@@ -72,10 +72,10 @@ Open [Releases](../../releases) and pick a build from **Assets**:
 
 | Platform | How to run |
 | --- | --- |
-| **Linux x64** | Extract `sone-linux-x64.tar.gz` as a whole and run `sone`. Check the [system requirements](docs/DEVELOPMENT.md). |
-| **Android 7.0+** | Open `sone-android.apk` on the phone. Android may ask for permission to install from this source. |
-| **Windows x64** | Extract `sone-windows-x64.zip` and run `sone.exe`. Requires the [Visual C++ Redistributable x64](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist). |
-| **macOS, Apple Silicon and Intel** | Extract `sone-macos-universal.zip` and open `sone.app`. The build is not notarized, so macOS may block the first launch. |
+| **Linux x64** | Extract `sone-vX.Y.Z-linux-x64.tar.gz` as a whole and run `sone`. Check the [system requirements](docs/DEVELOPMENT.md). |
+| **Android 7.0+** | Open `sone-vX.Y.Z-android.apk` on the phone. Android may ask for permission to install from this source. |
+| **Windows x64** | Extract `sone-vX.Y.Z-windows-x64.zip` and run `sone.exe`. Requires the [Visual C++ Redistributable x64](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist). |
+| **macOS, Apple Silicon and Intel** | Extract `sone-vX.Y.Z-macos-universal.zip` and open `sone.app`. The build is not notarized, so macOS may block the first launch. |
 
 If **Releases** is empty, no build has been published yet. There are no iOS or
 browser builds.

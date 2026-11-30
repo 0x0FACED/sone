@@ -560,7 +560,7 @@ final class ShellController extends ChangeNotifier {
 
   void _rebuildLibrary({required bool notify}) {
     if (demo) {
-      if (notify) _refreshVisible();
+      _refreshVisible();
       return;
     }
     final local = _localLibrary;

@@ -382,7 +382,7 @@ final class RemoteArtworkStore {
       final request = await client
           .getUrl(uri)
           .timeout(const Duration(seconds: 4));
-      request.headers.set(HttpHeaders.userAgentHeader, 'Sone/1.0.0');
+      request.headers.set(HttpHeaders.userAgentHeader, 'Sone/1.0.1');
       request.headers.set(HttpHeaders.acceptHeader, 'application/json,image/*');
       final response = await request.close().timeout(
         const Duration(seconds: 5),

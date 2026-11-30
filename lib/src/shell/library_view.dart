@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -569,8 +570,11 @@ class _LibraryViewState extends State<LibraryView> {
     return LayoutBuilder(
       builder: (context, constraints) {
         final short = constraints.maxHeight < 470;
-        final gutter = compact ? SoneSpace.md : SoneSpace.lg;
-        final width = constraints.maxWidth - gutter * 2;
+        // One page inset per breakpoint. Headings, search and grid cards share
+        // it; the track highlight band backs off by the row content inset so
+        // artwork still lines up with the heading.
+        final pageInset = compact ? SoneSpace.lg : SoneSpace.xl;
+        final width = constraints.maxWidth - pageInset * 2;
         final scaler = MediaQuery.textScalerOf(context);
         final scale = scaler.scale(14);
         final artistColumn = !compact && width >= 460 && scale <= 21;
@@ -585,8 +589,9 @@ class _LibraryViewState extends State<LibraryView> {
           compact ? 62.0 : 56.0,
           titleHeight + artistHeight + SoneSpace.lg,
         );
-        final inset = EdgeInsets.symmetric(horizontal: gutter);
-        final headerInset = gutter + _rowInset;
+        final inset = EdgeInsets.symmetric(horizontal: pageInset - _rowInset);
+        final gridInset = EdgeInsets.symmetric(horizontal: pageInset);
+        final headerInset = pageInset;
         final showFloatingSearch =
             section == LibrarySection.library &&
             mode != CollectionMode.playlists &&
@@ -627,11 +632,9 @@ class _LibraryViewState extends State<LibraryView> {
                     child: Padding(
                       padding: EdgeInsets.fromLTRB(
                         headerInset,
-                        short
-                            ? SoneSpace.md
-                            : (compact ? SoneSpace.lg : SoneSpace.xl),
+                        pageInset,
                         headerInset,
-                        short ? SoneSpace.md : SoneSpace.lg,
+                        SoneSpace.lg,
                       ),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
@@ -766,7 +769,7 @@ class _LibraryViewState extends State<LibraryView> {
                       model: model,
                       compact: compact,
                       width: width,
-                      inset: inset,
+                      inset: gridInset,
                       bottomPadding: compact && model.current != null
                           ? 92.0
                           : SoneSpace.lg,
@@ -909,7 +912,7 @@ class _LibraryViewState extends State<LibraryView> {
                       albums: mode == CollectionMode.albums,
                       width: width,
                       compact: compact,
-                      inset: inset,
+                      inset: gridInset,
                       bottomPadding: compact && model.current != null
                           ? 92.0
                           : SoneSpace.lg,
@@ -1373,13 +1376,45 @@ class _LibraryTrackRowState extends State<LibraryTrackRow> {
 
   bool _hover = false;
   bool _focus = false;
+  bool _pressed = false;
+  double _pressTravel = 0;
   DateTime? _lastTapAt;
   final _rowFocus = FocusNode(debugLabel: 'Library track');
+
+  static const _pressDuration = Duration(milliseconds: 90);
+
+  bool get _rowEnabled =>
+      !widget.selectionMode || widget.onToggleSelection != null;
 
   @override
   void didUpdateWidget(covariant LibraryTrackRow oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.selectionMode != widget.selectionMode) _lastTapAt = null;
+    if (oldWidget.selectionMode != widget.selectionMode) {
+      _lastTapAt = null;
+      _pressed = false;
+      _pressTravel = 0;
+    }
+  }
+
+  // InkWell reports a press only after the 100 ms tap deadline while a
+  // scrollable competes in the gesture arena, so row feedback tracks the raw
+  // pointer and paints one immediate tint instead. The InkWell keeps gestures
+  // and focus; its delayed splash and highlight colors are disabled.
+  void _handlePressDown(PointerDownEvent _) {
+    if (!_rowEnabled) return;
+    _pressTravel = 0;
+    _setPressed(true);
+  }
+
+  void _handlePressMove(PointerMoveEvent event) {
+    if (!_pressed) return;
+    _pressTravel += event.delta.distance;
+    if (_pressTravel > kTouchSlop) _setPressed(false);
+  }
+
+  void _setPressed(bool value) {
+    if (!mounted || _pressed == value) return;
+    setState(() => _pressed = value);
   }
 
   @override
@@ -1643,15 +1678,24 @@ class _LibraryTrackRowState extends State<LibraryTrackRow> {
           const SingleActivator(LogicalKeyboardKey.f10, shift: true): () =>
               _showActions(context),
         },
-        child: InkWell(
-          focusNode: _rowFocus,
-          onTap: widget.selectionMode && !canSelect ? null : _handleTap,
-          onLongPress: !widget.selectionMode && widget.onStartSelection != null
-              ? _startSelection
-              : null,
-          focusColor: SonePalette.hoverRowFocus,
-          hoverColor: Colors.transparent,
-          child: rowContent,
+        child: Listener(
+          onPointerDown: _handlePressDown,
+          onPointerMove: _handlePressMove,
+          onPointerUp: (_) => _setPressed(false),
+          onPointerCancel: (_) => _setPressed(false),
+          child: InkWell(
+            focusNode: _rowFocus,
+            onTap: widget.selectionMode && !canSelect ? null : _handleTap,
+            onLongPress:
+                !widget.selectionMode && widget.onStartSelection != null
+                ? _startSelection
+                : null,
+            focusColor: SonePalette.hoverRowFocus,
+            hoverColor: Colors.transparent,
+            highlightColor: Colors.transparent,
+            splashFactory: NoSplash.splashFactory,
+            child: rowContent,
+          ),
         ),
       ),
     );
@@ -1665,6 +1709,16 @@ class _LibraryTrackRowState extends State<LibraryTrackRow> {
       child: Stack(
         fit: StackFit.expand,
         children: [
+          IgnorePointer(
+            child: AnimatedContainer(
+              key: const ValueKey('library-row-press'),
+              duration: MediaQuery.disableAnimationsOf(context)
+                  ? Duration.zero
+                  : _pressDuration,
+              curve: Curves.easeOut,
+              color: _pressed ? SonePalette.pressedRow : Colors.transparent,
+            ),
+          ),
           inkRow,
           if (widget.current)
             const PositionedDirectional(

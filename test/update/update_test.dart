@@ -21,12 +21,12 @@ Map<String, Object?> _metadata({String tag = 'v1.10.0'}) => {
 };
 
 Map<String, Object?> _asset(String tag) => {
-  'name': androidUpdateFilename,
+  'name': androidUpdateFilename(tag),
   'state': 'uploaded',
   'size': _apk.length,
   'digest': 'sha256:$_digest',
   'browser_download_url':
-      '$_repo/releases/download/$tag/$androidUpdateFilename',
+      '$_repo/releases/download/$tag/${androidUpdateFilename(tag)}',
 };
 
 void main() {
@@ -39,7 +39,43 @@ void main() {
       expect(release.androidApk?.size, _apk.length);
       expect(
         release.androidApk?.url.toString(),
-        '$_repo/releases/download/v1.10.0/sone-android.apk',
+        '$_repo/releases/download/v1.10.0/sone-v1.10.0-android.apk',
+      );
+    });
+
+    test('accepts the unversioned asset published by older releases', () {
+      final legacyTag = 'v1.10.0';
+      final legacy = {
+        'name': legacyAndroidUpdateFilename,
+        'state': 'uploaded',
+        'size': _apk.length,
+        'digest': 'sha256:$_digest',
+        'browser_download_url':
+            '$_repo/releases/download/$legacyTag/$legacyAndroidUpdateFilename',
+      };
+      final release = parseGitHubRelease(_metadata()..['assets'] = [legacy])!;
+      expect(
+        release.androidApk?.url.toString(),
+        '$_repo/releases/download/$legacyTag/$legacyAndroidUpdateFilename',
+      );
+    });
+
+    test('prefers the versioned asset over the compatibility alias', () {
+      final tag = 'v1.10.0';
+      final legacy = {
+        'name': legacyAndroidUpdateFilename,
+        'state': 'uploaded',
+        'size': _apk.length,
+        'digest': 'sha256:$_digest',
+        'browser_download_url':
+            '$_repo/releases/download/$tag/$legacyAndroidUpdateFilename',
+      };
+      final release = parseGitHubRelease(
+        _metadata()..['assets'] = [legacy, _asset(tag)],
+      )!;
+      expect(
+        release.androidApk?.url.toString(),
+        '$_repo/releases/download/$tag/sone-$tag-android.apk',
       );
     });
 

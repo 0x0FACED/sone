@@ -168,7 +168,6 @@ final class PlaylistCollectionSliver extends StatelessWidget {
                     child: _PlaylistGridCard(
                       model: model,
                       playlistId: id,
-                      size: tileWidth - SoneSpace.lg,
                       onTap: () => onOpen(id),
                     ),
                   ),
@@ -288,13 +287,11 @@ final class _PlaylistGridCard extends StatelessWidget {
   const _PlaylistGridCard({
     required this.model,
     required this.playlistId,
-    required this.size,
     required this.onTap,
   });
 
   final ShellController model;
   final String playlistId;
-  final double size;
   final VoidCallback onTap;
 
   @override
@@ -312,7 +309,12 @@ final class _PlaylistGridCard extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            PlaylistArtwork(tracks: tracks, size: math.max(80, size)),
+            LayoutBuilder(
+              builder: (context, constraints) => PlaylistArtwork(
+                tracks: tracks,
+                size: math.max(80, constraints.maxWidth),
+              ),
+            ),
             const SizedBox(height: SoneSpace.md),
             Text(
               name,

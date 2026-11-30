@@ -16,6 +16,7 @@ abstract final class SonePalette {
   static final hoverRowFocus = accent.withValues(alpha: 0.16);
   static final artworkOverlay = background.withValues(alpha: 0.76);
   static final controlFocus = accent.withValues(alpha: 0.20);
+  static final pressedRow = foreground.withValues(alpha: 0.08);
 }
 
 abstract final class SoneSpace {

@@ -1,4 +1,11 @@
-const androidUpdateFilename = 'sone-android.apk';
+/// Release assets carry the tag so downloads stay distinguishable:
+/// `sone-v1.0.1-android.apk`.
+String androidUpdateFilename(String tag) => 'sone-$tag-android.apk';
+
+/// Assets published before versioned filenames; still accepted so the latest
+/// APK remains installable and old clients can reach the compatibility alias.
+const legacyAndroidUpdateFilename = 'sone-android.apk';
+
 const maxAndroidUpdateBytes = 512 * 1024 * 1024;
 
 const _owner = '0x0FACED';
@@ -90,29 +97,41 @@ GitHubRelease? parseGitHubRelease(Object? value) {
   if (published is! String ||
       DateTime.tryParse(published) == null ||
       version == null ||
+      tag is! String ||
       !_isExpectedGitHubUrl(value['html_url'], tagPath)) {
     throw const FormatException('Invalid Sone release.');
   }
   return GitHubRelease._(
     version,
     Uri.parse('$_github/$_owner/$_repo/$tagPath'),
-    _androidAsset(
-      value['assets'],
-      'releases/download/$tag/$androidUpdateFilename',
-    ),
+    _androidAsset(value['assets'], tag),
   );
 }
 
-AndroidReleaseAsset? _androidAsset(Object? assets, String path) {
+AndroidReleaseAsset? _androidAsset(Object? assets, String tag) {
   if (assets is! List<Object?>) return null;
-  Map<String, Object?>? apk;
-  for (final item in assets) {
-    if (item is Map<String, Object?> && item['name'] == androidUpdateFilename) {
-      if (apk != null) return null;
-      apk = item;
-    }
+  for (final name in [
+    androidUpdateFilename(tag),
+    legacyAndroidUpdateFilename,
+  ]) {
+    final matches = [
+      for (final item in assets)
+        if (item is Map<String, Object?> && item['name'] == name) item,
+    ];
+    if (matches.isEmpty) continue;
+    if (matches.length != 1) return null;
+    return _verifiedAndroidAsset(matches.single, tag, name);
   }
-  if (apk == null || apk['state'] != 'uploaded') return null;
+  return null;
+}
+
+AndroidReleaseAsset? _verifiedAndroidAsset(
+  Map<String, Object?> apk,
+  String tag,
+  String name,
+) {
+  final path = 'releases/download/$tag/$name';
+  if (apk['state'] != 'uploaded') return null;
   final size = apk['size'];
   final digest = apk['digest'];
   if (size is! int ||
