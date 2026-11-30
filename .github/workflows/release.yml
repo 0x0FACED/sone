@@ -129,7 +129,16 @@ jobs:
         run: |
           flutter build macos --release --no-pub
           app=build/macos/Build/Products/Release/sone.app
-          lipo -verify_arch arm64 x86_64 "$app/Contents/MacOS/sone"
+          archs=$(lipo -archs "$app/Contents/MacOS/sone")
+          echo "macOS architectures: $archs"
+          case " $archs " in
+            *" arm64 "*) ;;
+            *) echo "Missing arm64 in: $archs" >&2; exit 1 ;;
+          esac
+          case " $archs " in
+            *" x86_64 "*) ;;
+            *) echo "Missing x86_64 in: $archs" >&2; exit 1 ;;
+          esac
           mkdir -p dist
           ditto -c -k --sequesterRsrc --keepParent "$app" "dist/$ASSET"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
