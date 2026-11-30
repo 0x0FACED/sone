@@ -104,17 +104,32 @@ abstract interface class AudioEngine {
   void cancelPending();
 }
 
+/// System audio focus, when required by the platform. Interruption events only
+/// pause playback; a new play command is always required to resume.
+abstract interface class PlaybackFocus {
+  Stream<void> get interruptions;
+  Future<bool> request(bool Function() canStart);
+  Future<void> abandon();
+}
+
 final class PlaybackController {
   /// By default completion stops unless an explicit repeat mode is selected.
-  PlaybackController(this._engine, {bool advanceOnEnd = false})
-    : _advanceOnEnd = advanceOnEnd {
+  PlaybackController(
+    this._engine, {
+    bool advanceOnEnd = false,
+    PlaybackFocus? focus,
+  }) : _advanceOnEnd = advanceOnEnd,
+       _focus = focus {
     _events = _engine.events.listen(_onAudioEvent);
+    _interruptions = focus?.interruptions.listen((_) => pause().ignore());
   }
 
   final AudioEngine _engine;
   final bool _advanceOnEnd;
+  final PlaybackFocus? _focus;
   Random? _random;
   late final StreamSubscription<AudioEvent> _events;
+  late final StreamSubscription<void>? _interruptions;
   final _changes = StreamController<PlaybackSnapshot>.broadcast();
   final _seeked = StreamController<Duration>.broadcast(sync: true);
 
@@ -128,6 +143,8 @@ final class PlaybackController {
   int _session = 0;
   bool _opened = false;
   bool _disposed = false;
+  bool _hasFocus = false;
+  int _pauseGeneration = 0;
   PlaybackStatus _intent = PlaybackStatus.stopped;
   Future<void> _tail = Future<void>.value();
   Future<void>? _loading;
@@ -186,6 +203,33 @@ final class PlaybackController {
     if (_disposed || !_isUpcoming(index)) return;
     _queue.removeAt(_index + 1 + index);
     _publish(upcoming: _upcoming());
+  }
+
+  /// Drops tracks from a disconnected source, including playback history.
+  Future<void> removeTracksWhere(bool Function(Track) remove) async {
+    if (_disposed) return;
+    final oldLength = _queue.length;
+    var count = 0;
+    var selected = -1;
+    for (var i = 0; i < oldLength; i++) {
+      final entry = _queue[i];
+      if (remove(entry.track)) continue;
+      if (i == _index) selected = count;
+      if (i != count) _queue[count] = entry;
+      count++;
+    }
+    if (count == oldLength) return;
+    _queue.length = count;
+    if (selected != -1) {
+      _index = selected;
+      _publish(upcoming: _upcoming());
+    } else {
+      await _select(
+        count == 0 ? -1 : 0,
+        PlaybackStatus.stopped,
+        queueChanged: true,
+      );
+    }
   }
 
   Future<void> playUpcoming(int index) async {
@@ -256,13 +300,44 @@ final class PlaybackController {
       await (_loading ?? _select(_index, _intent));
       return;
     }
-    await _transport(PlaybackStatus.playing);
+    _intent = PlaybackStatus.playing;
+    final session = _session;
+    final generation = _pauseGeneration;
+    await _serialize(() async {
+      if (state.status == PlaybackStatus.playing) return;
+      try {
+        await _start(session, generation);
+      } catch (_) {
+        if (!_isCurrent(session)) return;
+        const error = PlaybackException('Could not control audio playback.');
+        _finish(error: error);
+        throw error;
+      }
+    });
   }
 
   Future<void> pause() async {
-    if (_disposed || _intent == PlaybackStatus.stopped) return;
+    if (_disposed || _intent != PlaybackStatus.playing) return;
     _intent = PlaybackStatus.paused;
-    if (_opened) await _transport(PlaybackStatus.paused);
+    _pauseGeneration++;
+    final session = _session;
+    await _serialize(() async {
+      try {
+        if (_isCurrent(session) &&
+            _opened &&
+            state.status == PlaybackStatus.playing) {
+          await _engine.pause();
+          if (_isCurrent(session)) _publish(status: PlaybackStatus.paused);
+        }
+      } catch (_) {
+        if (!_isCurrent(session)) return;
+        const error = PlaybackException('Could not control audio playback.');
+        _finish(error: error);
+        throw error;
+      } finally {
+        await _releaseFocus();
+      }
+    });
   }
 
   Future<void> toggle() => _intent == PlaybackStatus.playing ? pause() : play();
@@ -315,8 +390,15 @@ final class PlaybackController {
 
   Future<void> _dispose() async {
     try {
+      await _interruptions?.cancel();
       await _events.cancel();
-      await _serialize(_engine.dispose);
+      await _serialize(() async {
+        try {
+          await _engine.dispose();
+        } finally {
+          await _releaseFocus();
+        }
+      });
     } catch (_) {
       throw const PlaybackException('Could not close the audio player.');
     } finally {
@@ -361,14 +443,21 @@ final class PlaybackController {
     );
 
     final stopped = _serialize(() async {
-      if (!_isCurrent(session)) return;
       try {
+        if (!_isCurrent(session)) return;
         await _engine.stop();
       } catch (_) {
         if (!_isCurrent(session)) return;
         const error = PlaybackException('Could not stop audio playback.');
         _finish(error: error, unload: false);
         throw error;
+      } finally {
+        // Keep focus through an uninterrupted track change. Route loss or
+        // interruption can still cancel playback while the new file loads.
+        if (intent != PlaybackStatus.playing ||
+            _intent != PlaybackStatus.playing) {
+          await _releaseFocus();
+        }
       }
     });
     if (!loading || selected == null) return stopped;
@@ -411,12 +500,7 @@ final class PlaybackController {
             canSeek: progress.canSeek,
             isLoading: shouldPlay,
           );
-          if (shouldPlay) {
-            await _engine.play();
-            if (_isCurrent(session)) {
-              _publish(status: PlaybackStatus.playing, isLoading: false);
-            }
-          }
+          if (shouldPlay) await _start(session, _pauseGeneration);
         } catch (failure) {
           if (!_isCurrent(session)) return;
           final error = failure is PlaybackException
@@ -436,27 +520,60 @@ final class PlaybackController {
     }
   }
 
-  Future<void> _transport(PlaybackStatus target) {
-    final session = _session;
-    _intent = target;
-    return _serialize(() async {
-      if (!_isCurrent(session) || _intent != target || state.status == target) {
+  bool _canStart(int session, int generation) =>
+      _isCurrent(session) &&
+      _intent == PlaybackStatus.playing &&
+      _pauseGeneration == generation;
+
+  Future<void> _start(int session, int generation) async {
+    if (!_canStart(session, generation)) return;
+    final focus = _focus;
+    if (focus != null && !_hasFocus) {
+      try {
+        _hasFocus = await focus.request(() => _canStart(session, generation));
+      } catch (_) {
+        // A platform failure is not permission to start audio.
+        _hasFocus = false;
+      }
+      if (!_canStart(session, generation)) {
+        await _releaseFocus();
         return;
       }
-      try {
-        if (target == PlaybackStatus.playing) {
-          await _engine.play();
-        } else {
-          await _engine.pause();
-        }
-      } catch (_) {
-        if (!_isCurrent(session)) return;
-        const error = PlaybackException('Could not control audio playback.');
-        _finish(error: error);
-        throw error;
+      if (!_hasFocus) {
+        _intent = PlaybackStatus.paused;
+        _publish(
+          isLoading: false,
+          error: const PlaybackException('Could not get audio focus.'),
+        );
+        return;
       }
-      if (_isCurrent(session)) _publish(status: target);
-    });
+    }
+
+    await _engine.play();
+    if (_canStart(session, generation)) {
+      _publish(
+        status: PlaybackStatus.playing,
+        isLoading: false,
+        clearError: true,
+      );
+    } else if (_isCurrent(session)) {
+      // The play command was already dispatched when pause arrived.
+      await _engine.pause();
+    }
+  }
+
+  Future<void> _releaseFocus() async {
+    if (!_hasFocus) return;
+    _hasFocus = false;
+    try {
+      await _focus!.abandon();
+    } catch (_) {
+      if (!_disposed) {
+        _publish(
+          error: const PlaybackException('Could not release audio focus.'),
+        );
+      }
+    }
   }
 
   Future<void> _seek(Duration offset, {required bool relative}) async {
@@ -534,18 +651,20 @@ final class PlaybackController {
       canSeek: false,
       error: error,
     );
-    if (!unload) return;
+    if (!unload && !_hasFocus) return;
     unawaited(
       _serialize(() async {
-        if (!_isCurrent(session)) return;
         try {
-          await _engine.stop();
+          if (!_isCurrent(session)) return;
+          if (unload) await _engine.stop();
         } catch (_) {
           if (_isCurrent(session)) {
             _publish(
               error: const PlaybackException('Could not stop audio playback.'),
             );
           }
+        } finally {
+          await _releaseFocus();
         }
       }),
     );
@@ -584,10 +703,13 @@ final class PlaybackController {
     bool? isLoading,
     bool? canSeek,
     PlaybackException? error,
+    bool clearError = false,
   }) {
     final previous = _state;
     track = replaceTrack ? track : previous.track;
-    final problem = replaceTrack ? error : error ?? previous.error;
+    final problem = replaceTrack || clearError
+        ? error
+        : error ?? previous.error;
     status ??= previous.status;
     duration ??= previous.duration;
     position = _bound(position ?? previous.position, duration);

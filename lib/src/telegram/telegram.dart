@@ -178,7 +178,7 @@ final class TelegramClient {
     }
   }
 
-  Future<void> authorize(ReadAuthInput readInput) async {
+  Future<void> authorize(ReadAuthAction readInput) async {
     _checkOpen();
     if (_authorizing) {
       throw const TelegramFailure('Telegram sign-in is already running.');
@@ -212,8 +212,11 @@ final class TelegramClient {
 
   Future<void> _authorize(
     StreamIterator<td.AuthorizationState> states,
-    ReadAuthInput readInput,
+    ReadAuthAction readInput,
   ) async {
+    // TDLib resends email verification only while setting up the address.
+    // For a preconfigured login email its internal address is empty.
+    var verifyingNewEmail = false;
     while (await states.moveNext().timeout(const Duration(seconds: 30))) {
       _checkOpen();
       final state = states.current;
@@ -221,22 +224,17 @@ final class TelegramClient {
         case td.AuthorizationStateWaitTdlibParameters():
           await _request('Opening the Telegram session database', _parameters);
         case td.AuthorizationStateWaitPhoneNumber():
-          await _credential(
-            readInput,
-            AuthInput.phone,
-            'Submitting the Telegram phone number',
-            (value) =>
-                td.SetAuthenticationPhoneNumber(phoneNumber: value.trim()),
-            const {'PHONE_NUMBER_INVALID'},
-          );
-        case td.AuthorizationStateWaitCode():
-          await _credential(
+          await _readPhoneNumber(readInput);
+        case td.AuthorizationStateWaitCode(:final codeInfo):
+          final action = await _credential(
             readInput,
             AuthInput.code,
             'Checking the Telegram login code',
             (value) => td.CheckAuthenticationCode(code: value.trim()),
             const {'PHONE_CODE_INVALID', 'PHONE_CODE_EMPTY', 'CODE_INVALID'},
+            delivery: _phoneCodeDelivery(codeInfo),
           );
+          if (action is ChangeAuthPhoneNumber) verifyingNewEmail = false;
         case td.AuthorizationStateWaitPassword():
           await _credential(
             readInput,
@@ -246,7 +244,7 @@ final class TelegramClient {
             const {'PASSWORD_HASH_INVALID'},
           );
         case td.AuthorizationStateWaitEmailAddress():
-          await _credential(
+          final action = await _credential(
             readInput,
             AuthInput.email,
             'Submitting the Telegram email address',
@@ -254,8 +252,9 @@ final class TelegramClient {
                 td.SetAuthenticationEmailAddress(emailAddress: value.trim()),
             const {'EMAIL_INVALID', 'EMAIL_ADDRESS_INVALID'},
           );
-        case td.AuthorizationStateWaitEmailCode():
-          await _credential(
+          verifyingNewEmail = action is SubmitAuthValue;
+        case td.AuthorizationStateWaitEmailCode(:final codeInfo):
+          final action = await _credential(
             readInput,
             AuthInput.emailCode,
             'Checking the Telegram email code',
@@ -267,7 +266,15 @@ final class TelegramClient {
               'EMAIL_CODE_INVALID',
               'EMAIL_VERIFICATION_CODE_INVALID',
             },
+            delivery: AuthCodeDelivery(
+              channel: AuthCodeChannel.email,
+              destination: codeInfo.emailAddressPattern.isEmpty
+                  ? null
+                  : codeInfo.emailAddressPattern,
+              nextChannel: verifyingNewEmail ? AuthCodeChannel.email : null,
+            ),
           );
+          if (action is! ResendAuthCode) verifyingNewEmail = false;
         case td.AuthorizationStateReady():
           return;
         case td.AuthorizationStateWaitOtherDeviceConfirmation():
@@ -303,32 +310,155 @@ final class TelegramClient {
     );
   }
 
-  Future<void> _credential(
-    ReadAuthInput readInput,
+  Future<AuthAction> _readPhoneNumber(ReadAuthAction readInput) => _credential(
+    readInput,
+    AuthInput.phone,
+    'Submitting the Telegram phone number',
+    (value) => td.SetAuthenticationPhoneNumber(phoneNumber: value.trim()),
+    const {'PHONE_NUMBER_INVALID'},
+  );
+
+  static AuthCodeDelivery _phoneCodeDelivery(td.AuthenticationCodeInfo info) {
+    final next = info.nextType;
+    final type = info.type;
+    return AuthCodeDelivery(
+      channel: _codeChannel(type),
+      destination: type is td.AuthenticationCodeTypeFragment
+          ? _fragmentLink(type.url)
+          : null,
+      codeLength: type is td.AuthenticationCodeTypeMissedCall
+          ? type.length
+          : null,
+      nextChannel: next == null ? null : _codeChannel(next),
+      resendAt: next != null && info.timeout > 0
+          ? DateTime.now().add(Duration(seconds: info.timeout))
+          : null,
+    );
+  }
+
+  static AuthCodeChannel _codeChannel(td.AuthenticationCodeType type) =>
+      switch (type) {
+        td.AuthenticationCodeTypeTelegramMessage() => AuthCodeChannel.telegram,
+        td.AuthenticationCodeTypeSms() ||
+        td.AuthenticationCodeTypeSmsWord() ||
+        td.AuthenticationCodeTypeSmsPhrase() => AuthCodeChannel.sms,
+        td.AuthenticationCodeTypeCall() => AuthCodeChannel.voiceCall,
+        td.AuthenticationCodeTypeFlashCall() => AuthCodeChannel.flashCall,
+        td.AuthenticationCodeTypeMissedCall() => AuthCodeChannel.missedCall,
+        td.AuthenticationCodeTypeFragment() => AuthCodeChannel.fragment,
+        td.AuthenticationCodeTypeFirebaseAndroid() ||
+        td.AuthenticationCodeTypeFirebaseIos() => AuthCodeChannel.firebaseSms,
+        td.UndecodedAuthenticationCodeType() => AuthCodeChannel.unknown,
+      };
+
+  static String? _fragmentLink(String value) {
+    final uri = Uri.tryParse(value);
+    return uri != null &&
+            uri.scheme == 'https' &&
+            uri.host == 'fragment.com' &&
+            uri.userInfo.isEmpty &&
+            !uri.hasPort
+        ? uri.toString()
+        : null;
+  }
+
+  Future<AuthAction> _credential(
+    ReadAuthAction readInput,
     AuthInput input,
     String operation,
     td.TdFunction<td.Ok> Function(String value) request,
-    Set<String> retryOn,
-  ) async {
+    Set<String> retryOn, {
+    AuthCodeDelivery? delivery,
+  }) async {
     int? rejectedCode;
-    for (var attempt = 1; ; attempt++) {
-      final String value;
+    AuthResendFailure? resendFailure;
+    var attempts = 0;
+    while (true) {
+      final prompt = AuthPrompt(
+        input: input,
+        rejected: rejectedCode != null,
+        errorCode: rejectedCode,
+        delivery: delivery,
+        resendFailure: resendFailure,
+      );
+      final AuthAction action;
       try {
-        value = await readInput((
-          input: input,
-          rejected: rejectedCode != null,
-          errorCode: rejectedCode,
-        ));
+        action = await readInput(prompt);
       } catch (_) {
         throw const TelegramFailure('Telegram sign-in input ended.');
       }
-      try {
-        await _request(operation, request(value), retryOn: retryOn);
-        return;
-      } on TelegramFailure catch (failure) {
-        if (!failure._retryable || attempt >= 3) rethrow;
-        rejectedCode = failure.code;
+      _checkOpen();
+      switch (action) {
+        case ChangeAuthPhoneNumber():
+          if (!prompt.canChangePhoneNumber) continue;
+          // TDLib allows replacing the number in a pending sign-in. Do not
+          // restart the client: it may restore the old challenge from disk.
+          await _readPhoneNumber(readInput);
+          return action;
+        case ResendAuthCode():
+          if (!prompt.canResend) {
+            resendFailure ??= AuthResendFailure.unavailable;
+            continue;
+          }
+          try {
+            await _request(
+              'Resending the Telegram login code',
+              const td.ResendAuthenticationCode(),
+            );
+            // TDLib publishes a fresh authorization state, even for the
+            // same delivery method. Don't assume what it actually chose.
+            return action;
+          } on TelegramFailure catch (failure) {
+            // A timed-out request can still complete inside TDLib. Close the
+            // session instead of accepting input for an uncertain challenge.
+            if (failure._timedOut || _shutdown.isCompleted) rethrow;
+            resendFailure = switch (failure.code) {
+              420 || 429 => AuthResendFailure.rateLimited,
+              _ => AuthResendFailure.failed,
+            };
+          }
+        case SubmitAuthValue(:final value):
+          try {
+            attempts++;
+            await _request(operation, request(value), retryOn: retryOn);
+            return action;
+          } on TelegramFailure catch (failure) {
+            if (!failure._retryable || attempts >= 3) rethrow;
+            rejectedCode = failure.code;
+          }
       }
+    }
+  }
+
+  Future<void> signOut() async {
+    final states = StreamIterator(_transport.authorizationStates);
+    try {
+      // Subscribe before requesting logout so a fast Closed update cannot
+      // race past us. A successful LogOut response alone isn't enough.
+      final first = states.moveNext();
+      first.ignore();
+      const timeout = Duration(seconds: 30);
+      await _request(
+        'Signing out of Telegram',
+        const td.LogOut(),
+        timeout: timeout,
+      );
+      await (() async {
+        if (await first) {
+          do {
+            if (states.current is td.AuthorizationStateClosed) return;
+          } while (await states.moveNext());
+        }
+        throw const TelegramFailure(
+          'Telegram ended before confirming sign-out.',
+        );
+      })().timeout(
+        timeout,
+        onTimeout: () =>
+            throw const TelegramFailure('Telegram did not confirm sign-out.'),
+      );
+    } finally {
+      await states.cancel();
     }
   }
 

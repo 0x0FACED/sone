@@ -27,10 +27,11 @@ final class LinuxMusicSession extends MusicSession {
   _Run? _run;
   _Sync? _index;
   Future<void>? _closing;
+  Future<void>? _signingOut;
   bool _closed = false;
   ({Profile? profile, SessionProblem problem})? _blocked;
 
-  SessionStage _stage = SessionStage.starting;
+  SessionStage _stage = SessionStage.disconnected;
   SessionProblem? _problem;
   AuthPrompt? _prompt;
   int? _errorCode;
@@ -42,9 +43,7 @@ final class LinuxMusicSession extends MusicSession {
   @override
   SessionStage get stage => _stage;
   @override
-  AuthInput? get input => _prompt?.input;
-  @override
-  bool get rejected => _prompt?.rejected ?? false;
+  AuthPrompt? get prompt => _prompt;
   @override
   SessionProblem? get problem => _problem;
   @override
@@ -61,6 +60,7 @@ final class LinuxMusicSession extends MusicSession {
   @override
   Future<void> start({bool replaceCredentials = false}) {
     if (_closed) return Future.value();
+    if (_signingOut case final signingOut?) return signingOut;
     final previous = _run;
     if (previous != null &&
         !replaceCredentials &&
@@ -73,8 +73,14 @@ final class LinuxMusicSession extends MusicSession {
     run.started = Future.microtask(
       () => _initialize(run, stopped, replaceCredentials),
     );
+    _reset(SessionStage.starting);
+    notifyListeners();
+    return run.started;
+  }
+
+  void _reset(SessionStage stage) {
     _cancelIndex();
-    _stage = SessionStage.starting;
+    _stage = stage;
     _problem = null;
     _prompt = null;
     _errorCode = null;
@@ -82,8 +88,38 @@ final class LinuxMusicSession extends MusicSession {
     _tracks = [];
     _trackView = const [];
     _syncFailed = false;
+  }
+
+  @override
+  Future<void> signOut() {
+    if (_signingOut case final signingOut?) return signingOut;
+    if (_closed || _stage != SessionStage.ready) return Future.value();
+    final run = _run!;
+    final signingOut = _signingOut = Future.microtask(() => _signOut(run));
+    _reset(SessionStage.signingOut);
     notifyListeners();
-    return run.started;
+    return signingOut;
+  }
+
+  Future<void> _signOut(_Run run) async {
+    try {
+      try {
+        await run.telegram!.signOut();
+      } finally {
+        await _release(run);
+      }
+      if (!_isCurrent(run)) return;
+      _run = null;
+      _stage = SessionStage.disconnected;
+    } catch (error) {
+      if (!_isCurrent(run)) return;
+      _stage = SessionStage.failed;
+      _problem = SessionProblem.signOut;
+      _errorCode = error is TelegramFailure ? error.code : null;
+    } finally {
+      _signingOut = null;
+      if (!_closed) notifyListeners();
+    }
   }
 
   Future<void> _initialize(
@@ -100,7 +136,15 @@ final class LinuxMusicSession extends MusicSession {
       final profile = await _acquireProfile(run);
       _requireCurrent(run);
       final credentials = await profile.credentials(
-        (prompt) => _readInput(run, SessionStage.credentials, prompt),
+        (prompt) async {
+          final action = await _readAction(
+            run,
+            SessionStage.credentials,
+            prompt,
+          );
+          if (action is SubmitAuthValue) return action.value;
+          throw const _SessionUnavailable();
+        },
         replace: replaceCredentials,
         cancelled: run.cancelled.future,
       );
@@ -113,7 +157,7 @@ final class LinuxMusicSession extends MusicSession {
       notifyListeners();
       _requireCurrent(run);
       await telegram.authorize(
-        (prompt) => _readInput(run, SessionStage.authorizing, prompt),
+        (prompt) => _readAction(run, SessionStage.authorizing, prompt),
       );
       _requireCurrent(run);
       final account = run.account = await telegram.accountId();
@@ -172,9 +216,13 @@ final class LinuxMusicSession extends MusicSession {
     });
   }
 
-  Future<String> _readInput(_Run run, SessionStage stage, AuthPrompt prompt) {
+  Future<AuthAction> _readAction(
+    _Run run,
+    SessionStage stage,
+    AuthPrompt prompt,
+  ) {
     _requireCurrent(run);
-    final pending = run.pendingInput = Completer<String>();
+    final pending = run.pendingInput = Completer<AuthAction>();
     _stage = stage;
     _prompt = prompt;
     notifyListeners();
@@ -182,13 +230,27 @@ final class LinuxMusicSession extends MusicSession {
   }
 
   @override
-  void submit(String value) {
+  void submit(String value) => _respond(SubmitAuthValue(value));
+
+  @override
+  void resendCode() {
+    if (_prompt?.canResend == true) _respond(const ResendAuthCode());
+  }
+
+  @override
+  void changePhoneNumber() {
+    if (_prompt?.canChangePhoneNumber == true) {
+      _respond(const ChangeAuthPhoneNumber());
+    }
+  }
+
+  void _respond(AuthAction action) {
     final run = _run;
     final pending = run?.pendingInput;
     if (_closed || run == null || pending == null) return;
     run.pendingInput = null;
     _prompt = null;
-    pending.complete(value);
+    pending.complete(action);
     notifyListeners();
   }
 
@@ -196,7 +258,7 @@ final class LinuxMusicSession extends MusicSession {
   Future<List<SourceChat>> chats(String query) async {
     final run = _readyRun();
     final rows = await run.telegram!.chats(query: query);
-    _requireCurrent(run);
+    _requireReady(run);
     return rows;
   }
 
@@ -342,7 +404,7 @@ final class LinuxMusicSession extends MusicSession {
     final run = _readyRun();
     if (_trackAccounts[track] != run.account) throw const _SessionUnavailable();
     final path = await run.telegram!.download(track);
-    _requireCurrent(run);
+    _requireReady(run);
     return path;
   }
 
@@ -352,6 +414,12 @@ final class LinuxMusicSession extends MusicSession {
       throw const _SessionUnavailable();
     }
     return run;
+  }
+
+  void _requireReady(_Run run) {
+    if (!_isCurrent(run) || _stage != SessionStage.ready) {
+      throw const _SessionUnavailable();
+    }
   }
 
   bool _isCurrent(_Run run) => !_closed && identical(_run, run);
@@ -368,6 +436,7 @@ final class LinuxMusicSession extends MusicSession {
     _cancelIndex();
     _prompt = null;
     try {
+      await _signingOut;
       final run = _run;
       _run = null;
       if (run != null) await _stop(run);
@@ -427,7 +496,7 @@ final class LinuxMusicSession extends MusicSession {
 
 final class _Run {
   final cancelled = Completer<void>();
-  Completer<String>? pendingInput;
+  Completer<AuthAction>? pendingInput;
   late final Future<void> started;
   Future<void>? releasing;
   Profile? profile;

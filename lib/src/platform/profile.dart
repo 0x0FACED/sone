@@ -122,11 +122,9 @@ final class _Profile implements Profile {
     var rejected = false;
     late final int apiId;
     while (true) {
-      final value = await readInput((
-        input: AuthInput.apiId,
-        rejected: rejected,
-        errorCode: null,
-      ));
+      final value = await readInput(
+        AuthPrompt(input: AuthInput.apiId, rejected: rejected),
+      );
       final parsed = int.tryParse(value.trim(), radix: 10);
       if (parsed != null && parsed > 0 && parsed <= 0x7fffffff) {
         apiId = parsed;
@@ -137,11 +135,9 @@ final class _Profile implements Profile {
     rejected = false;
     late final String apiHash;
     while (true) {
-      final value = (await readInput((
-        input: AuthInput.apiHash,
-        rejected: rejected,
-        errorCode: null,
-      ))).trim();
+      final value = (await readInput(
+        AuthPrompt(input: AuthInput.apiHash, rejected: rejected),
+      )).trim();
       if (_hashPattern.hasMatch(value)) {
         apiHash = value;
         break;

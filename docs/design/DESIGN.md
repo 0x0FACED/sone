@@ -32,6 +32,13 @@ Default view is a dense virtualized track list: artwork 36–44 px, title and ar
 ## Player
 Bottom bar: artwork/title/artist left; previous, play/pause, next, shuffle/repeat and seek centrally; queue and volume right. Seek preview and keyboard controls; no position jumps from stale updates. Right panel shows artwork and queue; allow queue reorder and removal. Use meaningful buffering/download status rather than pretending audio is playing.
 
+The mini and full player keep artist text visible while preparing audio;
+the play control communicates loading. Long titles and artist names use the
+same single-line scroll and fade reset. Player covers crossfade inside a
+fixed square; reduced motion uses static labels and an immediate cover swap.
+On phones, album and artist detail sheets slide below the stationary wordmark
+and dismiss with the same downward gesture as playlists.
+
 ## Interaction
 Hover/focus/pressed/disabled/selected states; keyboard tab order and shortcuts that do not intercept text inputs. Visible focus, tooltips for icon-only actions, screen-reader labels, reduced-motion support. Use short subtle transitions, no layout shifts during artwork loading. Persist relevant UI preferences.
 

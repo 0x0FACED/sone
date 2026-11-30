@@ -240,6 +240,151 @@ void main() {
     expect(playback.state.status, PlaybackStatus.paused);
   });
 
+  group('platform audio focus', () {
+    late _FakeFocus focus;
+
+    setUp(() async {
+      await playback.dispose();
+      engine = _FakeAudio();
+      focus = _FakeFocus();
+      playback = PlaybackController(engine, advanceOnEnd: true, focus: focus);
+      addTearDown(focus.close);
+    });
+
+    test(
+      'denial leaves the selected queue and position ready to retry',
+      () async {
+        focus.granted = false;
+        await playback.setQueue([_firstFile, _secondFile]);
+        expect(focus.requests, 1);
+        expect(engine.playCount, 0);
+        expect(playback.state.status, PlaybackStatus.paused);
+        expect(playback.state.error, isA<PlaybackException>());
+        expect(playback.state.upcoming, [_second]);
+        await playback.seek(const Duration(seconds: 4));
+
+        focus.granted = true;
+        await playback.play();
+        expect(focus.requests, 2);
+        expect(engine.playCount, 1);
+        expect(playback.state.error, isNull);
+        expect(playback.state.position, const Duration(seconds: 4));
+        expect(playback.state.status, PlaybackStatus.playing);
+      },
+    );
+
+    test('pause while awaiting focus discards even a later grant', () async {
+      final result = focus.pending = Completer<bool>();
+      final requested = focus.requested = Completer<void>();
+      final selection = playback.setQueue([_firstFile, _secondFile]);
+      await requested.future;
+      expect(engine.playCount, 0);
+      final pause = playback.pause();
+      result.complete(true);
+      await Future.wait([selection, pause]);
+      expect(engine.playCount, 0);
+      expect(focus.releases, 1);
+      expect(playback.state.status, PlaybackStatus.paused);
+      expect(playback.state.isLoading, isFalse);
+      expect(playback.state.upcoming, [_second]);
+    });
+
+    test('a new play after interruption requests its own focus', () async {
+      final result = focus.pending = Completer<bool>();
+      final requested = focus.requested = Completer<void>();
+      final selection = playback.setQueue([_firstFile]);
+      await requested.future;
+      focus.interrupt();
+      final resume = playback.play();
+      result.complete(true);
+      await Future.wait([selection, resume]);
+      expect(focus.requests, 2);
+      expect(focus.releases, 1);
+      expect(engine.playCount, 1);
+      expect(playback.state.status, PlaybackStatus.playing);
+    });
+
+    test(
+      'interruption pauses an open track without changing position',
+      () async {
+        await playback.setQueue([_firstFile, _secondFile]);
+        await playback.seek(const Duration(seconds: 4));
+        final paused = playback.changes.firstWhere(
+          (state) => state.status == PlaybackStatus.paused,
+        );
+        focus.interrupt();
+        await paused;
+        expect(engine.playing, isFalse);
+        expect(playback.state.position, const Duration(seconds: 4));
+        expect(playback.state.upcoming, [_second]);
+        expect(focus.releases, 1);
+        expect(engine.playCount, 1);
+      },
+    );
+
+    test('route loss cancels auto-advance while the next file loads', () async {
+      final started = Completer<void>();
+      final download = Completer<String>();
+      await playback.setQueue([
+        _firstFile,
+        PlayableTrack(_second, () {
+          started.complete();
+          return download.future;
+        }),
+        _thirdFile,
+      ]);
+      engine.complete(engine.session!);
+      await started.future;
+      final ready = playback.changes.firstWhere(
+        (state) => state.track == _second && !state.isLoading,
+      );
+      focus.interrupt();
+      download.complete('/second');
+      await ready;
+      expect(playback.state.status, PlaybackStatus.paused);
+      expect(playback.state.upcoming, [_third]);
+      expect(engine.playCount, 1);
+      expect(focus.releases, 1);
+
+      await playback.play();
+      expect(engine.playCount, 2);
+      expect(focus.requests, 2);
+    });
+
+    test(
+      'an uninterrupted auto-advance retains focus until exhausted',
+      () async {
+        await playback.setQueue([_firstFile, _secondFile]);
+        final advanced = playback.changes.firstWhere(
+          (state) =>
+              state.track == _second && state.status == PlaybackStatus.playing,
+        );
+        engine.complete(engine.session!);
+        await advanced;
+        expect(focus.requests, 1);
+        expect(focus.releases, 0);
+        final released = focus.released = Completer<void>();
+        engine.complete(engine.session!);
+        await released.future;
+        expect(focus.releases, 1);
+        expect(playback.state.status, PlaybackStatus.stopped);
+      },
+    );
+
+    test(
+      'stop, restart, and dispose all release the appropriate focus',
+      () async {
+        await playback.setQueue([_firstFile]);
+        await playback.stop();
+        expect(focus.releases, 1);
+        await playback.play();
+        expect(focus.requests, 2);
+        await playback.dispose();
+        expect(focus.releases, 2);
+      },
+    );
+  });
+
   test(
     'seek bounds use engine duration and emit committed positions',
     () async {
@@ -391,6 +536,46 @@ void main() {
     expect(engine.loadedPath, isNull);
     expect(engine.playing, isFalse);
   });
+
+  test(
+    'dropping a source preserves current audio and removes its history and queue',
+    () async {
+      await playback.setQueue([
+        _firstFile,
+        _otherChatFile,
+        _secondFile,
+        _thirdFile,
+      ], index: 1);
+      await playback.seek(const Duration(seconds: 4));
+      final audioSession = engine.session;
+      await playback.removeTracksWhere(
+        (track) => track.chatId == _first.chatId,
+      );
+      expect(engine.session, audioSession);
+      expect(engine.playing, isTrue);
+      expect(playback.state.track, _otherChat);
+      expect(playback.state.position, const Duration(seconds: 4));
+      expect(playback.state.canPrevious, isFalse);
+      expect(playback.state.canNext, isFalse);
+      expect(playback.state.upcoming, isEmpty);
+    },
+  );
+
+  test(
+    'dropping the playing source stops it without auto-playing another source',
+    () async {
+      await playback.setQueue([_firstFile, _otherChatFile]);
+      await playback.removeTracksWhere(
+        (track) => track.chatId == _first.chatId,
+      );
+      expect(engine.playing, isFalse);
+      expect(engine.loadedPath, isNull);
+      expect(playback.state.track, _otherChat);
+      expect(playback.state.status, PlaybackStatus.stopped);
+      await playback.play();
+      expect(engine.loadedPath, '/other-chat');
+    },
+  );
 }
 
 const _first = Track(
@@ -426,6 +611,41 @@ final _secondFile = PlayableTrack(_second, () async => '/second');
 final _thirdFile = PlayableTrack(_third, () async => '/third');
 final _otherChatFile = PlayableTrack(_otherChat, () async => '/other-chat');
 
+final class _FakeFocus implements PlaybackFocus {
+  final _interruptions = StreamController<void>.broadcast(sync: true);
+  bool granted = true;
+  int requests = 0;
+  int releases = 0;
+  Completer<bool>? pending;
+  Completer<void>? requested;
+  Completer<void>? released;
+
+  @override
+  Stream<void> get interruptions => _interruptions.stream;
+
+  @override
+  Future<bool> request(bool Function() canStart) async {
+    requests++;
+    requested?.complete();
+    requested = null;
+    final result = pending;
+    pending = null;
+    if (result != null) return result.future;
+    return granted;
+  }
+
+  @override
+  Future<void> abandon() async {
+    releases++;
+    released?.complete();
+    released = null;
+  }
+
+  void interrupt() => _interruptions.add(null);
+
+  Future<void> close() => _interruptions.close();
+}
+
 final class _FakeAudio implements AudioEngine {
   static const _duration = Duration(seconds: 10);
   final _events = StreamController<AudioEvent>.broadcast(sync: true);
@@ -433,6 +653,7 @@ final class _FakeAudio implements AudioEngine {
   String? rejectPath;
   int? session;
   bool playing = false;
+  int playCount = 0;
   bool disposed = false;
   double volume = 1;
   Duration seekCorrection = Duration.zero;
@@ -453,6 +674,7 @@ final class _FakeAudio implements AudioEngine {
   @override
   Future<void> play() async {
     if (loadedPath == null || disposed) throw StateError('No open audio');
+    playCount++;
     playing = true;
   }
 

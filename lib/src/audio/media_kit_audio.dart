@@ -65,6 +65,9 @@ final class MediaKitAudioEngine implements AudioEngine {
     await _player.setProperty('autoload-files', 'no');
     await _player.setProperty('ytdl', 'no');
     await _player.setProperty('cache-on-disk', 'no');
+    if (Platform.isLinux) {
+      await _player.setProperty('audio-client-name', 'Sone');
+    }
     if (_volume != 1) await _player.setVolume(_volume * 100);
     await _player.observeProperty('seeking', _onSeekingChanged);
     await _player.observeProperty('idle-active', (value) async {

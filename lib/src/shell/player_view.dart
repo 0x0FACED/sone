@@ -59,6 +59,7 @@ final class DesktopPlayerBar extends StatelessWidget {
                           size: 48,
                           priority: true,
                           precacheHiRes: true,
+                          crossfade: true,
                         ),
                         Expanded(
                           child: _TrackLabels(track: track, playback: model),
@@ -148,6 +149,7 @@ final class NowPlayingPanel extends StatelessWidget {
                           album: track?.album ?? '',
                           radius: SoneRadius.control,
                           priority: true,
+                          crossfade: true,
                         ),
                         const SizedBox(height: SoneSpace.md),
                         Row(
@@ -237,9 +239,15 @@ final class MiniPlayer extends StatelessWidget {
                           size: 42,
                           priority: true,
                           precacheHiRes: true,
+                          crossfade: true,
                         ),
                         Expanded(
-                          child: _TrackLabels(track: track, playback: model),
+                          child: _TrackLabels(
+                            track: track,
+                            playback: model,
+                            marquee: true,
+                            fadeColor: SonePalette.elevated,
+                          ),
                         ),
                       ],
                     ),
@@ -340,6 +348,7 @@ final class _NowPlayingPageState extends State<NowPlayingPage> {
           album: track?.album ?? '',
           radius: SoneRadius.panel,
           priority: true,
+          crossfade: true,
         ),
         const SizedBox(height: SoneSpace.xl),
         Row(
@@ -497,27 +506,25 @@ final class _TrackLabels extends StatelessWidget {
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
     final track = this.track;
-    final loading = playback?.isLoading == true;
     final failed = playback?.hasPlaybackError == true;
-    final status = loading
-        ? l10n.loadingAudio
-        : failed
-        ? l10n.audioFailed
-        : null;
     final title = track == null
-        ? status ?? l10n.nothingPlaying
+        ? failed
+              ? l10n.audioFailed
+              : l10n.nothingPlaying
         : _displayTitle(l10n, track);
-    final subtitle = track == null
-        ? status == null
-              ? l10n.pickTrack
-              : null
-        : status ?? (track.artist.isEmpty ? l10n.unknownArtist : track.artist);
+    final artist = track == null
+        ? l10n.pickTrack
+        : track.artist.isEmpty
+        ? l10n.unknownArtist
+        : track.artist;
     final titleStyle = SoneType.title.copyWith(
       fontSize: titleSize,
+      color: track == null && failed
+          ? Theme.of(context).colorScheme.error
+          : null,
       height: 1.15,
     );
     final subtitleStyle = SoneType.metadata.copyWith(
-      color: failed && !loading ? Theme.of(context).colorScheme.error : null,
       fontSize: subtitleSize,
       height: 1.15,
     );
@@ -527,8 +534,9 @@ final class _TrackLabels extends StatelessWidget {
       spacing: SoneSpace.xs,
       children: [
         Semantics(
-          liveRegion: track == null && status != null,
-          child: marquee
+          container: track == null && failed,
+          liveRegion: track == null && failed,
+          child: marquee && (track != null || !failed)
               ? _MarqueeText(
                   text: title,
                   style: titleStyle,
@@ -536,27 +544,44 @@ final class _TrackLabels extends StatelessWidget {
                 )
               : Text(
                   title,
-                  maxLines: 1,
+                  maxLines: track == null && failed ? 2 : 1,
                   overflow: TextOverflow.ellipsis,
                   style: titleStyle,
                 ),
         ),
-        if (subtitle != null)
+        if (failed && track != null)
           Semantics(
-            liveRegion: status != null,
+            container: true,
+            liveRegion: true,
             child: Text(
-              subtitle,
-              maxLines: status == null ? 1 : 2,
+              l10n.audioFailed,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: subtitleStyle.copyWith(
+                color: Theme.of(context).colorScheme.error,
+              ),
+            ),
+          )
+        else if (!failed)
+          if (marquee)
+            _MarqueeText(
+              text: artist,
+              style: subtitleStyle,
+              fadeColor: fadeColor,
+            )
+          else
+            Text(
+              artist,
+              maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: subtitleStyle,
             ),
-          ),
       ],
     );
   }
 }
 
-/// Slowly scrolls overflowing single-line titles and pauses at the beginning.
+/// Scrolls overflowing labels, then fades out before returning to the start.
 final class _MarqueeText extends StatefulWidget {
   const _MarqueeText({
     required this.text,
@@ -577,18 +602,27 @@ class _MarqueeTextState extends State<_MarqueeText> {
   static const _endPause = Duration(milliseconds: 1200);
   static const _fadeDuration = Duration(milliseconds: 260);
   static const _pixelsPerSecond = 26.0;
+  static const _edgeFadeWidth = 18.0;
 
-  final _scrollController = ScrollController();
+  final _scrollController = ScrollController(keepScrollOffset: false);
   Timer? _timer;
+  double? _textWidth;
   double _overflow = 0;
-  double _opacity = 1;
+  bool _visible = true;
   bool _scheduled = false;
   int _cycleId = 0;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _textWidth = null;
+  }
 
   @override
   void didUpdateWidget(covariant _MarqueeText oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.text != widget.text || oldWidget.style != widget.style) {
+      _textWidth = null;
       _resetCycle();
     }
   }
@@ -605,20 +639,11 @@ class _MarqueeTextState extends State<_MarqueeText> {
     _cycleId++;
     _timer?.cancel();
     _scheduled = false;
-    if (_scrollController.hasClients && _scrollController.offset != 0) {
-      _scrollController.jumpTo(0);
-    }
-    if (_opacity != 1) {
-      _opacity = 1;
-    }
+    _visible = true;
   }
 
-  void _schedule(double overflow) {
-    if ((_overflow - overflow).abs() > 1) {
-      _overflow = overflow;
-      _resetCycle();
-    }
-    if (_overflow <= 1 || _scheduled) return;
+  void _schedule() {
+    if (_scheduled) return;
     _scheduled = true;
     final cycle = _cycleId;
     _timer?.cancel();
@@ -640,37 +665,55 @@ class _MarqueeTextState extends State<_MarqueeText> {
       if (!mounted || cycle != _cycleId) return;
       _timer = Timer(_endPause, () {
         if (!mounted || cycle != _cycleId) return;
-        setState(() => _opacity = 0);
-        _timer = Timer(_fadeDuration, () {
-          if (!mounted || cycle != _cycleId) return;
-          if (_scrollController.hasClients) _scrollController.jumpTo(0);
-          setState(() {
-            _opacity = 1;
-            _scheduled = false;
-          });
-          _schedule(_overflow);
-        });
+        setState(() => _visible = false);
       });
     });
+  }
+
+  void _restartAfterFade() {
+    if (_visible || !_scrollController.hasClients) return;
+    _scrollController.jumpTo(0);
+    setState(() {
+      _visible = true;
+      _scheduled = false;
+    });
+  }
+
+  double _measure(BuildContext context) {
+    var style = DefaultTextStyle.of(context).style.merge(widget.style);
+    if (MediaQuery.boldTextOf(context)) {
+      style = style.merge(const TextStyle(fontWeight: FontWeight.bold));
+    }
+    final painter = TextPainter(
+      text: TextSpan(text: widget.text, style: style),
+      maxLines: 1,
+      locale: Localizations.maybeLocaleOf(context),
+      textDirection: Directionality.of(context),
+      textScaler: MediaQuery.textScalerOf(context),
+    )..layout();
+    final width = painter.width;
+    painter.dispose();
+    return width;
   }
 
   @override
   Widget build(BuildContext context) {
     final disableAnimations = MediaQuery.disableAnimationsOf(context);
-    final scaler = MediaQuery.textScalerOf(context);
-    final direction = Directionality.of(context);
 
     return LayoutBuilder(
       builder: (context, constraints) {
-        final painter = TextPainter(
-          text: TextSpan(text: widget.text, style: widget.style),
-          maxLines: 1,
-          textDirection: direction,
-          textScaler: scaler,
-        )..layout();
-        final overflow = math.max(0.0, painter.width - constraints.maxWidth);
-        if (overflow <= 1.0 || disableAnimations) {
+        final overflow = disableAnimations
+            ? 0.0
+            : math.max(
+                0.0,
+                (_textWidth ??= _measure(context)) - constraints.maxWidth,
+              );
+        if ((_overflow - overflow).abs() > 1 ||
+            (_overflow > 1) != (overflow > 1)) {
+          _overflow = overflow;
           _resetCycle();
+        }
+        if (overflow <= 1) {
           return Text(
             widget.text,
             maxLines: 1,
@@ -679,47 +722,54 @@ class _MarqueeTextState extends State<_MarqueeText> {
           );
         }
 
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) _schedule(overflow);
-        });
-
-        return AnimatedOpacity(
-          opacity: _opacity,
-          duration: _fadeDuration,
-          child: Stack(
-            children: [
-              SingleChildScrollView(
-                controller: _scrollController,
-                scrollDirection: Axis.horizontal,
-                physics: const NeverScrollableScrollPhysics(),
-                child: Text(
-                  widget.text,
-                  maxLines: 1,
-                  softWrap: false,
-                  style: widget.style,
-                ),
-              ),
-              PositionedDirectional(
-                end: 0,
-                top: 0,
-                bottom: 0,
-                width: 18,
-                child: IgnorePointer(
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        begin: AlignmentDirectional.centerStart,
-                        end: AlignmentDirectional.centerEnd,
-                        colors: [
-                          widget.fadeColor.withValues(alpha: 0),
-                          widget.fadeColor,
-                        ],
+        _schedule();
+        return Semantics(
+          label: widget.text,
+          child: ExcludeSemantics(
+            child: AnimatedOpacity(
+              key: ValueKey(_cycleId),
+              opacity: _visible ? 1 : 0,
+              duration: _fadeDuration,
+              onEnd: _restartAfterFade,
+              child: Stack(
+                children: [
+                  SingleChildScrollView(
+                    controller: _scrollController,
+                    scrollDirection: Axis.horizontal,
+                    physics: const NeverScrollableScrollPhysics(),
+                    padding: const EdgeInsetsDirectional.only(
+                      end: _edgeFadeWidth,
+                    ),
+                    child: Text(
+                      widget.text,
+                      maxLines: 1,
+                      softWrap: false,
+                      style: widget.style,
+                    ),
+                  ),
+                  PositionedDirectional(
+                    end: 0,
+                    top: 0,
+                    bottom: 0,
+                    width: _edgeFadeWidth,
+                    child: IgnorePointer(
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(
+                            begin: AlignmentDirectional.centerStart,
+                            end: AlignmentDirectional.centerEnd,
+                            colors: [
+                              widget.fadeColor.withValues(alpha: 0),
+                              widget.fadeColor,
+                            ],
+                          ),
+                        ),
                       ),
                     ),
                   ),
-                ),
+                ],
               ),
-            ],
+            ),
           ),
         );
       },
@@ -1373,8 +1423,10 @@ final class _PlayPauseButtonState extends State<_PlayPauseButton> {
     final model = widget.model;
     final filled = widget.filled;
     final size = widget.size;
-    if (_showLoadingSpinner && model.isLoading && !model.hasPlaybackError) {
-      return SizedBox.square(
+    final loading = model.isLoading && !model.hasPlaybackError;
+    final Widget control;
+    if (_showLoadingSpinner && loading) {
+      control = SizedBox.square(
         dimension: size,
         child: DecoratedBox(
           decoration: BoxDecoration(
@@ -1394,24 +1446,30 @@ final class _PlayPauseButtonState extends State<_PlayPauseButton> {
           ),
         ),
       );
+    } else {
+      final showPause = model.isPlaying || loading;
+      control = SoneIconButton(
+        icon: model.hasPlaybackError
+            ? Icons.refresh_rounded
+            : showPause
+            ? Icons.pause_rounded
+            : Icons.play_arrow_rounded,
+        tooltip: model.hasPlaybackError
+            ? l10n.tryAgain
+            : showPause
+            ? l10n.pause
+            : l10n.play,
+        onPressed: model.current == null ? null : model.togglePlayback,
+        size: size,
+        filled: filled,
+        iconSize: filled ? (size >= 60 ? 34 : 24) : 28,
+      );
     }
-    final showPause =
-        model.isPlaying || (model.isLoading && !model.hasPlaybackError);
-    return SoneIconButton(
-      icon: model.hasPlaybackError
-          ? Icons.refresh_rounded
-          : showPause
-          ? Icons.pause_rounded
-          : Icons.play_arrow_rounded,
-      tooltip: model.hasPlaybackError
-          ? l10n.tryAgain
-          : showPause
-          ? l10n.pause
-          : l10n.play,
-      onPressed: model.current == null ? null : model.togglePlayback,
-      size: size,
-      filled: filled,
-      iconSize: filled ? (size >= 60 ? 34 : 24) : 28,
+    return Semantics(
+      container: loading,
+      liveRegion: loading,
+      label: loading ? l10n.loadingAudio : null,
+      child: control,
     );
   }
 }

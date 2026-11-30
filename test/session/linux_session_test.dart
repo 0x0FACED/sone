@@ -148,7 +148,7 @@ void main() {
   );
 
   test(
-    'a replacement account cannot use the old account catalog or search',
+    'sign-out waits for native close and isolates the next account',
     () async {
       final disk = Catalog.open(catalogPath);
       disk.selectChat(1, _firstChat);
@@ -158,6 +158,7 @@ void main() {
       disk.close();
       final search = Completer<td.Chats>();
       final searchRequested = Completer<void>();
+      final logoutRequested = Completer<void>();
       final first = _Profile(catalogPath);
       final second = _Profile(catalogPath);
       final oldWire = _Wire(
@@ -178,6 +179,9 @@ void main() {
             case td.SearchChatsOnServer():
               searchRequested.complete();
               return search.future;
+            case td.LogOut():
+              logoutRequested.complete();
+              return const td.Ok();
             default:
               fail(
                 'Unexpected old-account request ${request.getConstructor()}',
@@ -198,18 +202,96 @@ void main() {
       final oldTrack = session.tracks.single;
       final oldSearch = expectLater(
         session.chats('old'),
-        throwsA(isA<TelegramFailure>()),
+        throwsA(isA<Exception>()),
       );
       await searchRequested.future;
 
-      await session.start(replaceCredentials: true);
-      expect(first.closeCount, 1);
-      expect(oldWire.closeCount, 1);
-      expect(second.replacements, [true]);
-      expect(session.tracks.single.title, 'account two');
-      await expectLater(session.download(oldTrack), throwsA(isA<Exception>()));
+      final signingOut = session.signOut();
+      await logoutRequested.future;
+      expect(session.stage, SessionStage.signingOut);
+      expect(session.selectedChat, isNull);
+      expect(session.tracks, isEmpty);
       search.complete(const td.Chats(totalCount: 0, chatIds: []));
       await oldSearch;
+      expect(first.closeCount, 0);
+
+      oldWire._states.add(const td.AuthorizationStateClosed());
+      await signingOut;
+      expect(session.stage, SessionStage.disconnected);
+      expect(session.tracks, isEmpty);
+      expect(first.closeCount, 1);
+      expect(oldWire.closeCount, 1);
+      await session.start();
+      expect(second.replacements, [false]);
+      expect(session.tracks.single.title, 'account two');
+      await expectLater(session.download(oldTrack), throwsA(isA<Exception>()));
+    },
+  );
+
+  test('failed sign-out does not claim the account is disconnected', () async {
+    final wire = _Wire(
+      1,
+      request: (request) {
+        expect(request, isA<td.LogOut>());
+        throw td.TdException(
+          const td.TdError(code: 500, message: 'fixture logout failure'),
+          request,
+        );
+      },
+    );
+    final session = _session([_Profile(catalogPath)], [wire]);
+    addTearDown(session.close);
+    await session.start();
+    await session.signOut();
+    expect(session.stage, SessionStage.failed);
+    expect(session.problem, SessionProblem.signOut);
+    expect(session.errorCode, 500);
+  });
+
+  test(
+    'changing API data interrupts a pending login and prompts again',
+    () async {
+      final oldProfile = _Profile(catalogPath);
+      final newProfile = _Profile(catalogPath, prompt: true);
+      final oldClient = _Wire(
+        1,
+        initial: const td.AuthorizationStateWaitPhoneNumber(),
+        request: (request) =>
+            fail('Unexpected request ${request.getConstructor()}'),
+      );
+      final newClient = _Wire(
+        2,
+        request: (request) =>
+            fail('Unexpected request ${request.getConstructor()}'),
+      );
+      final session = _session(
+        [oldProfile, newProfile],
+        [oldClient, newClient],
+      );
+      addTearDown(session.close);
+      final phone = Completer<void>();
+      final newInputs = <AuthInput>[];
+      session.addListener(() {
+        switch (session.prompt?.input) {
+          case AuthInput.phone:
+            phone.complete();
+          case final AuthInput input
+              when session.stage == SessionStage.credentials:
+            newInputs.add(input);
+            session.submit('fixture');
+          default:
+            break;
+        }
+      });
+      final started = session.start();
+      await phone.future;
+      expect(oldProfile.replacements, [false]);
+      await session.start(replaceCredentials: true);
+      await started;
+      expect(newProfile.replacements, [true]);
+      expect(newInputs, [AuthInput.apiId, AuthInput.apiHash]);
+      expect(oldClient.closeCount, 1);
+      expect(session.stage, SessionStage.ready);
     },
   );
 
@@ -230,8 +312,9 @@ void main() {
       final observed = <AuthInput>[];
       final rejected = Completer<void>();
       session.addListener(() {
-        final input = session.input;
-        if (input == null) return;
+        final prompt = session.prompt;
+        if (prompt == null) return;
+        final input = prompt.input;
         observed.add(input);
         switch (input) {
           case AuthInput.apiId:
@@ -241,8 +324,8 @@ void main() {
             session.submit(_credentials.apiHash);
           case AuthInput.phone:
             expect(session.stage, SessionStage.authorizing);
-            if (session.rejected) {
-              expect(session.errorCode, 400);
+            if (prompt.rejected) {
+              expect(prompt.errorCode, 400);
               rejected.complete();
             } else {
               session.submit('fixture');
@@ -416,16 +499,8 @@ final class _Profile implements Profile {
   }) async {
     replacements.add(replace);
     if (prompt) {
-      await readInput((
-        input: AuthInput.apiId,
-        rejected: false,
-        errorCode: null,
-      ));
-      await readInput((
-        input: AuthInput.apiHash,
-        rejected: false,
-        errorCode: null,
-      ));
+      await readInput(const AuthPrompt(input: AuthInput.apiId));
+      await readInput(const AuthPrompt(input: AuthInput.apiHash));
     }
     return _credentials;
   }

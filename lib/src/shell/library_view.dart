@@ -11,6 +11,7 @@ import 'design.dart';
 import 'duplicates_sheet.dart';
 import 'model.dart';
 import 'playlist_view.dart';
+import 'player_view.dart';
 import 'shell_labels.dart';
 import 'track_editor_sheet.dart';
 
@@ -19,14 +20,30 @@ final class LibraryView extends StatefulWidget {
     required this.model,
     required this.compact,
     this.searchFocus,
+    this.titleActions,
     this.sourceControls,
+    this.underlayHeaderHeight,
     super.key,
-  });
+  }) : _group = null;
+
+  const LibraryView._group({
+    required this.model,
+    required LibrarySection section,
+    required String value,
+  }) : compact = true,
+       searchFocus = null,
+       titleActions = null,
+       sourceControls = null,
+       underlayHeaderHeight = null,
+       _group = (section, value);
 
   final ShellController model;
   final bool compact;
   final FocusNode? searchFocus;
+  final Widget? titleActions;
   final Widget? sourceControls;
+  final double Function()? underlayHeaderHeight;
+  final (LibrarySection, String)? _group;
 
   @override
   State<LibraryView> createState() => _LibraryViewState();
@@ -60,12 +77,22 @@ class _LibraryViewState extends State<LibraryView> {
   bool _deletingFiles = false;
   int _selectionGeneration = 0;
   (LibrarySection, String?, CollectionMode, String)? _selectionScope;
+  late final _detailScrollController = widget._group == null
+      ? null
+      : ScrollController();
+
+  LibrarySection get _section => widget._group?.$1 ?? widget.model.section;
+  String? get _sectionValue => widget._group?.$2 ?? widget.model.sectionValue;
+  List<ShellTrack> get _tracks => switch (widget._group) {
+    (final section, final value) => widget.model.tracksInGroup(section, value),
+    null => widget.model.visibleTracks,
+  };
 
   (LibrarySection, String?, CollectionMode, String) get _currentScope => (
-    widget.model.section,
-    widget.model.sectionValue,
-    widget.model.mode,
-    widget.model.query,
+    _section,
+    _sectionValue,
+    widget._group == null ? widget.model.mode : CollectionMode.tracks,
+    widget._group == null ? widget.model.query : '',
   );
 
   void _startSelection(ShellTrack track) {
@@ -209,8 +236,12 @@ class _LibraryViewState extends State<LibraryView> {
   @override
   void initState() {
     super.initState();
-    _attachFocusListener();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _measureSearchOffset());
+    if (widget._group == null) {
+      _attachFocusListener();
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _measureSearchOffset(),
+      );
+    }
   }
 
   @override
@@ -234,11 +265,12 @@ class _LibraryViewState extends State<LibraryView> {
         );
       }
     }
+    _scheduleArtworkPrewarm();
+    if (widget._group != null) return;
     if (oldWidget.searchFocus != widget.searchFocus) {
       _attachFocusListener();
     }
-    _scheduleArtworkPrewarm();
-    if (widget.model.section != LibrarySection.library) {
+    if (_section != LibrarySection.library) {
       _floatingSearch = false;
       _scrolledFromTop = false;
       _lastScrollPixels = 0;
@@ -274,7 +306,7 @@ class _LibraryViewState extends State<LibraryView> {
   }
 
   void _measureSearchOffset() {
-    if (!mounted || widget.model.section != LibrarySection.library) return;
+    if (!mounted || _section != LibrarySection.library) return;
     if (_lastScrollPixels > 1) return;
     final viewBox = context.findRenderObject() as RenderBox?;
     final searchBox =
@@ -296,7 +328,7 @@ class _LibraryViewState extends State<LibraryView> {
   void _updateFloatingSearch(double scrollPixels, {bool userDragged = false}) {
     if (!mounted) return;
     _lastScrollPixels = scrollPixels;
-    if (widget.model.section != LibrarySection.library) {
+    if (_section != LibrarySection.library) {
       if (_floatingSearch) setState(() => _floatingSearch = false);
       return;
     }
@@ -322,7 +354,7 @@ class _LibraryViewState extends State<LibraryView> {
   }
 
   void _scheduleArtworkPrewarm() {
-    final tracks = widget.model.visibleTracks;
+    final tracks = _tracks;
     final compact = widget.compact;
     final resolver = TrackArtworkScope.maybeOf(context);
     final dpr = MediaQuery.devicePixelRatioOf(context);
@@ -366,20 +398,36 @@ class _LibraryViewState extends State<LibraryView> {
     _prewarmEpoch++;
     _listenedFocus?.removeListener(_onSearchFocusChanged);
     _ownedSearchFocus?.dispose();
-    _searchText.dispose();
+    if (widget._group == null) _searchText.dispose();
     _selectionFocus.dispose();
+    _detailScrollController?.dispose();
     super.dispose();
   }
 
   void _openGroup(CollectionMode mode, _TrackGroup group) {
     final model = widget.model;
+    final section = mode == CollectionMode.albums
+        ? LibrarySection.album
+        : LibrarySection.artist;
+    if (widget.compact) {
+      unawaited(
+        openSoneSheetRoute<void>(
+          context,
+          (_) => ListenableBuilder(
+            listenable: model,
+            builder: (_, _) => LibraryView._group(
+              model: model,
+              section: section,
+              value: group.key,
+            ),
+          ),
+          underlayHeaderHeight: widget.underlayHeaderHeight?.call(),
+        ),
+      );
+      return;
+    }
     _returnTo = (section: model.section, value: model.sectionValue, mode: mode);
-    model.setScope(
-      mode == CollectionMode.albums
-          ? LibrarySection.album
-          : LibrarySection.artist,
-      group.key,
-    );
+    model.setScope(section, group.key);
   }
 
   void _openPlaylist(String playlistId) {
@@ -397,6 +445,10 @@ class _LibraryViewState extends State<LibraryView> {
   }
 
   void _closeGroup() {
+    if (widget._group != null) {
+      unawaited(Navigator.of(context).maybePop());
+      return;
+    }
     final model = widget.model;
     final fallback = switch (model.section) {
       LibrarySection.album => CollectionMode.albums,
@@ -436,60 +488,82 @@ class _LibraryViewState extends State<LibraryView> {
 
   @override
   Widget build(BuildContext context) {
+    final scrollController = _detailScrollController;
+    final content = _buildContent(context);
     return PopScope(
       canPop: !_selectionMode,
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop && _selectionMode) _cancelSelection();
       },
-      child: Focus(
-        focusNode: _selectionFocus,
-        skipTraversal: true,
-        onKeyEvent: (_, event) {
-          if (_selectionMode &&
-              event is KeyDownEvent &&
-              event.logicalKey == LogicalKeyboardKey.escape) {
-            _cancelSelection();
-            return KeyEventResult.handled;
-          }
-          return KeyEventResult.ignored;
-        },
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            if (_selectionMode)
-              _LibrarySelectionBar(
-                count: _selectedTracks.length,
-                compact: widget.compact,
-                deleting: _deletingFiles,
-                onRemove: _deletionPending || _selectedTracks.isEmpty
-                    ? null
-                    : _removeSelectedTracks,
-                onDelete: _deletionPending || _selectedTracks.isEmpty
-                    ? null
-                    : () => unawaited(_deleteSelectedTracks()),
-                onCancel: _deletingFiles ? null : _cancelSelection,
-              ),
-            Expanded(child: _buildList(context)),
-          ],
-        ),
-      ),
+      child: scrollController == null
+          ? content
+          : SoneSwipeDismissSheet(
+              scrollController: scrollController,
+              overlay: widget.model.current == null
+                  ? null
+                  : Positioned(
+                      left: SoneSpace.md,
+                      right: SoneSpace.md,
+                      bottom: SoneSpace.sm,
+                      child: MiniPlayer(
+                        model: widget.model,
+                        onOpen: () =>
+                            openNowPlayingSheet(context, widget.model),
+                      ),
+                    ),
+              child: content,
+            ),
     );
   }
+
+  Widget _buildContent(BuildContext context) => Focus(
+    focusNode: _selectionFocus,
+    skipTraversal: true,
+    onKeyEvent: (_, event) {
+      if (_selectionMode &&
+          event is KeyDownEvent &&
+          event.logicalKey == LogicalKeyboardKey.escape) {
+        _cancelSelection();
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    },
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (_selectionMode)
+          _LibrarySelectionBar(
+            count: _selectedTracks.length,
+            compact: widget.compact,
+            deleting: _deletingFiles,
+            onRemove: _deletionPending || _selectedTracks.isEmpty
+                ? null
+                : _removeSelectedTracks,
+            onDelete: _deletionPending || _selectedTracks.isEmpty
+                ? null
+                : () => unawaited(_deleteSelectedTracks()),
+            onCancel: _deletingFiles ? null : _cancelSelection,
+          ),
+        Expanded(child: _buildList(context)),
+      ],
+    ),
+  );
 
   Widget _buildList(BuildContext context) {
     final l10n = AppLocalizations.of(context);
     final model = widget.model;
     final compact = widget.compact;
-    final section = model.section;
-    final title = sectionTitle(l10n, section, model.sectionValue, model);
-    final isPlaylistDetail =
-        section == LibrarySection.playlist && model.sectionValue != null;
+    final section = _section;
+    final sectionValue = _sectionValue;
+    final title = sectionTitle(l10n, section, sectionValue, model);
+    final playlistId = section == LibrarySection.playlist ? sectionValue : null;
     final drillDown =
         section == LibrarySection.album ||
         section == LibrarySection.artist ||
-        isPlaylistDetail;
+        playlistId != null;
     final mode = drillDown ? CollectionMode.tracks : model.mode;
-    final tracks = model.visibleTracks;
+    final tracks = _tracks;
+    final scrollController = _detailScrollController;
     if (!drillDown) _returnTo = null;
 
     return LayoutBuilder(
@@ -539,7 +613,13 @@ class _LibraryViewState extends State<LibraryView> {
                 return false;
               },
               child: CustomScrollView(
-                key: ValueKey((section, model.sectionValue)),
+                key: ValueKey((section, sectionValue)),
+                controller: scrollController,
+                physics: scrollController == null
+                    ? null
+                    : const ClampingScrollPhysics(
+                        parent: AlwaysScrollableScrollPhysics(),
+                      ),
                 primary: false,
                 cacheExtent: 900,
                 slivers: [
@@ -556,11 +636,10 @@ class _LibraryViewState extends State<LibraryView> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          ?widget.sourceControls,
-                          if (isPlaylistDetail)
+                          if (playlistId != null)
                             PlaylistDetailHeader(
                               model: model,
-                              playlistId: model.sectionValue!,
+                              playlistId: playlistId,
                               tracks: tracks,
                               compact: compact,
                               onBack: _closeGroup,
@@ -575,7 +654,9 @@ class _LibraryViewState extends State<LibraryView> {
                                   size: 17,
                                 ),
                                 label: Text(
-                                  section == LibrarySection.album
+                                  scrollController != null
+                                      ? l10n.back
+                                      : section == LibrarySection.album
                                       ? l10n.backToAlbums
                                       : l10n.backToArtists,
                                 ),
@@ -591,16 +672,24 @@ class _LibraryViewState extends State<LibraryView> {
                               ),
                               const SizedBox(height: SoneSpace.sm),
                             ],
-                            Semantics(
-                              header: true,
-                              child: Text(
-                                title,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: compact
-                                    ? _compactHeadline
-                                    : SoneType.headline,
-                              ),
+                            Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Flexible(
+                                  child: Semantics(
+                                    header: true,
+                                    child: Text(
+                                      title,
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: compact
+                                          ? _compactHeadline
+                                          : SoneType.headline,
+                                    ),
+                                  ),
+                                ),
+                                ?widget.titleActions,
+                              ],
                             ),
                             const SizedBox(height: SoneSpace.sm),
                             Text(
@@ -609,6 +698,7 @@ class _LibraryViewState extends State<LibraryView> {
                                   : l10n.trackCount(tracks.length),
                               style: SoneType.metadata,
                             ),
+                            ?widget.sourceControls,
                             if (section == LibrarySection.library &&
                                 mode != CollectionMode.playlists) ...[
                               SizedBox(
@@ -685,7 +775,7 @@ class _LibraryViewState extends State<LibraryView> {
                   else if (tracks.isEmpty)
                     SliverFillRemaining(
                       hasScrollBody: false,
-                      child: isPlaylistDetail && model.canManagePlaylists
+                      child: playlistId != null && model.canManagePlaylists
                           ? Padding(
                               padding: const EdgeInsets.all(SoneSpace.xl),
                               child: Center(
@@ -708,7 +798,7 @@ class _LibraryViewState extends State<LibraryView> {
                                         showPlaylistTrackPicker(
                                           context,
                                           model,
-                                          model.sectionValue!,
+                                          playlistId,
                                         ),
                                       ),
                                       icon: const Icon(Icons.add_rounded),
@@ -793,7 +883,7 @@ class _LibraryViewState extends State<LibraryView> {
                             ),
                             onStartSelection:
                                 !_deletionPending &&
-                                    !isPlaylistDetail &&
+                                    playlistId == null &&
                                     model.canRemoveLocalTrack(track)
                                 ? () => _startSelection(track)
                                 : null,
@@ -802,9 +892,13 @@ class _LibraryViewState extends State<LibraryView> {
                                     model.canRemoveLocalTrack(track)
                                 ? () => _toggleSelection(track)
                                 : null,
-                            playlistId: isPlaylistDetail
-                                ? model.sectionValue
-                                : null,
+                            playlistId: playlistId,
+                            onPlay: scrollController == null
+                                ? null
+                                : () => model.playTrack(
+                                    track,
+                                    groupTracks: tracks,
+                                  ),
                           );
                         },
                       ),
@@ -1401,10 +1495,7 @@ class _LibraryTrackRowState extends State<LibraryTrackRow> {
             Icons.playlist_add_rounded,
             l10n.addToPlaylist,
           ),
-        if ((widget.playlistId != null ||
-                (model.section == LibrarySection.playlist &&
-                    model.sectionValue != null)) &&
-            model.canManagePlaylists)
+        if (widget.playlistId != null && model.canManagePlaylists)
           item(
             _TrackAction.removePlaylist,
             Icons.remove_circle_outline_rounded,
@@ -1433,7 +1524,7 @@ class _LibraryTrackRowState extends State<LibraryTrackRow> {
       case _TrackAction.playlist:
         await showAddTrackToPlaylistSheet(context, model, track);
       case _TrackAction.removePlaylist:
-        final playlistId = widget.playlistId ?? model.sectionValue;
+        final playlistId = widget.playlistId;
         if (playlistId != null) {
           model.removeFromPlaylist(playlistId, track);
         }

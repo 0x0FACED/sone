@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'dart:ui' show PointerDeviceKind;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sone/l10n/generated/app_localizations.dart';
@@ -15,6 +16,7 @@ import 'package:sone/src/playback.dart';
 import 'package:sone/src/session/session.dart';
 import 'package:sone/src/shell/components.dart';
 import 'package:sone/src/shell/duplicates_sheet.dart';
+import 'package:sone/src/shell/library_view.dart';
 import 'package:sone/src/shell/model.dart';
 import 'package:sone/src/shell/player_view.dart';
 import 'package:sone/src/shell/playlist_view.dart';
@@ -70,7 +72,15 @@ void main() {
       expect(session.startCalls, 0);
       expect(find.text('Local Breeze'), findsOneWidget);
       expect(find.text('Downloads'), findsOneWidget);
-      expect(find.text('Connect Telegram'), findsOneWidget);
+      expect(find.text('Connect Telegram'), findsNothing);
+      expect(find.text('Add folder'), findsNothing);
+      expect(find.byTooltip('Rescan local folders'), findsOneWidget);
+
+      await tester.tap(find.text('Favorites'));
+      await tester.pumpAndSettle();
+      expect(find.text('Connect Telegram'), findsNothing);
+      expect(find.text('Add folder'), findsNothing);
+      expect(find.byTooltip('Rescan local folders'), findsNothing);
 
       // Selecting the local folder source scopes tracks to it.
       await tester.tap(find.text('Downloads'));
@@ -115,7 +125,11 @@ void main() {
       expect(playback.state.status, PlaybackStatus.playing);
       expect(engine.openedPaths, [audioFile.path]);
 
-      // Clicking "Connect Telegram" starts the optional Telegram flow in a dialog.
+      // Telegram setup is available from Settings, not the library.
+      await tester.tap(find.text('Settings'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Connect Telegram'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('Connect Telegram'));
       await tester.pumpAndSettle();
       expect(session.startCalls, 1);
@@ -124,11 +138,8 @@ void main() {
       await tester.tap(find.byTooltip('Close'));
       await tester.pumpAndSettle();
 
-      // Sidebar Settings item opens basic settings including language switching.
-      await tester.tap(find.text('Settings'));
-      await tester.pumpAndSettle();
+      // Settings still exposes folders and language switching.
       expect(find.text('Local folders'), findsOneWidget);
-      expect(find.text('Playback'), findsNothing);
       expect(find.text('Language'), findsOneWidget);
 
       await tester.ensureVisible(find.text('Русский'));
@@ -147,7 +158,6 @@ void main() {
       await tester.ensureVisible(find.text('About'));
       await tester.pumpAndSettle();
       expect(find.text('Version'), findsOneWidget);
-      expect(find.text('1.0.0'), findsOneWidget);
 
       expect(playback.state.status, PlaybackStatus.playing);
       expect(playback.state.track?.title, 'Local Breeze');
@@ -437,27 +447,21 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Bottom navigation shows Library, Favorites, Search and Settings (not Recent/Collections),
-      // and header places icon-only Add folder & Rescan controls inline with Sone.
+      // The compact layout keeps navigation below and scan beside the library title.
       expect(find.text('Settings'), findsOneWidget);
       expect(find.text('Search'), findsOneWidget);
       expect(find.text('Recent'), findsNothing);
       expect(find.text('Collections'), findsNothing);
       expect(find.byTooltip('About'), findsNothing);
-      expect(find.text('Add folder'), findsNothing);
-
-      final soneCenterY = tester.getCenter(find.text('Sone')).dy;
-      final addFolderBtn = find.byTooltip('Add folder');
+      expect(find.byTooltip('Add folder'), findsNothing);
       final rescanBtn = find.byTooltip('Rescan local folders');
-      expect(addFolderBtn, findsOneWidget);
       expect(rescanBtn, findsOneWidget);
       expect(
-        (tester.getCenter(addFolderBtn).dy - soneCenterY).abs(),
-        lessThan(8),
+        tester.getCenter(rescanBtn).dy,
+        tester.getCenter(find.text('My Music')).dy,
       );
-      expect((tester.getCenter(rescanBtn).dy - soneCenterY).abs(), lessThan(8));
 
-      // Scrolling down floats the search field while keeping header controls inline.
+      // Scrolling down floats the search field.
       expect(
         find.byWidgetPredicate(
           (widget) => widget is SoneSearchField && widget.floating,
@@ -466,7 +470,6 @@ void main() {
       );
       await tester.drag(find.byType(CustomScrollView), const Offset(0, -420));
       await tester.pumpAndSettle();
-      expect(addFolderBtn, findsOneWidget);
       final floatingSearch = find.byWidgetPredicate(
         (widget) => widget is SoneSearchField && widget.floating,
       );
@@ -592,7 +595,6 @@ void main() {
       await tester.ensureVisible(find.text('About'));
       await tester.pumpAndSettle();
       expect(find.text('Version'), findsOneWidget);
-      expect(find.text('1.0.0'), findsOneWidget);
 
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pumpAndSettle();
@@ -799,6 +801,237 @@ void main() {
       await tester.runAsync(() => localLibrary.close());
     },
   );
+
+  testWidgets(
+    'phone album and artist sheets preserve origin and anchor the wordmark',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      tester.view.padding = const FakeViewPadding(top: 24);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPadding);
+
+      final dir = Directory.systemTemp.createTempSync('sone_group_sheets_');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final music = Directory('${dir.path}/Music')..createSync();
+      const first = 'A Signal';
+      const second = 'B Echo';
+      const album = 'City Routes';
+      const artist = 'Transit';
+      for (final title in [
+        first,
+        second,
+        for (var i = 0; i < 16; i++) 'Extra track $i',
+      ]) {
+        File('${music.path}/$title.mp3').writeAsStringSync(title);
+      }
+      final local = (await tester.runAsync(() async {
+        final library = LocalLibraryController.openSync(
+          databasePath: '${dir.path}/local.sqlite',
+          defaultFolders: [
+            LocalFolder(path: music.path, label: 'Music', addedAtMs: 0),
+          ],
+          readMetadata: (path) async {
+            final title = path.split('/').last.split('.').first;
+            return AudioMetadata(
+              title: title,
+              artist: artist,
+              album: title == first || title == second ? album : 'Side Routes',
+              duration: const Duration(minutes: 2),
+            );
+          },
+        );
+        await library.setRemoteArtworkEnabled(false);
+        await library.rescan();
+        return library;
+      }))!;
+      final playback = PlaybackController(_FakeAudioEngine());
+      const captureKey = ValueKey('group-sheet-brand-capture');
+      await tester.pumpWidget(
+        RepaintBoundary(
+          key: captureKey,
+          child: SoneApp(playback: playback, localLibrary: local),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final model = tester.widget<LibraryView>(find.byType(LibraryView)).model;
+      final sheet = find.byType(SoneSwipeDismissSheet);
+      final detailList = find.descendant(
+        of: sheet,
+        matching: find.byType(CustomScrollView),
+      );
+      final mark = find.byType(SoneMark, skipOffstage: false);
+      final wordmark = find.text('Sone', skipOffstage: false);
+      (Offset, Offset) brand() =>
+          (tester.getTopLeft(mark), tester.getTopLeft(wordmark));
+      final initialBrand = brand();
+      Future<List<int>> paintedBrand() async {
+        final region = tester
+            .getRect(mark)
+            .expandToInclude(tester.getRect(wordmark));
+        final boundary = tester.renderObject<RenderRepaintBoundary>(
+          find.byKey(captureKey),
+        );
+        return (await tester.runAsync(() async {
+          final image = await boundary.toImage();
+          try {
+            final pixels = (await image.toByteData())!;
+            return [
+              for (var y = region.top.floor(); y < region.bottom.ceil(); y++)
+                for (var x = region.left.floor(); x < region.right.ceil(); x++)
+                  pixels.getUint32((y * image.width + x) * 4),
+            ];
+          } finally {
+            image.dispose();
+          }
+        }))!;
+      }
+
+      final initialPaint = await paintedBrand();
+      Offset handle() =>
+          tester.getTopLeft(sheet) +
+          Offset(tester.getSize(sheet).width / 2, 10);
+
+      // The collection is reached through the actual inline library search.
+      final search = find.byType(TextField);
+      await tester.enterText(search, 'Signal');
+      await tester.testTextInput.receiveAction(TextInputAction.search);
+      await tester.pumpAndSettle();
+      expect(model.query, 'Signal');
+      await tester.tap(find.text('Albums'));
+      await tester.pumpAndSettle();
+      expect(model.mode, CollectionMode.albums);
+      expect(model.visibleTracks.map((track) => track.title), [first]);
+      final underlay = tester.element(find.byType(CustomScrollView));
+      final headerBottom = tester.getTopLeft(find.byType(CustomScrollView)).dy;
+      final albumTile = find.byKey(const ValueKey('$artist\u0000$album'));
+      expect(albumTile, findsOneWidget);
+      final albumLabel = find.descendant(
+        of: albumTile,
+        matching: find.text(album),
+      );
+      await tester.ensureVisible(albumLabel);
+      await tester.pumpAndSettle();
+      await tester.tap(albumLabel);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 16));
+      final enteringY = tester.getTopLeft(detailList).dy;
+      await tester.pump(const Duration(milliseconds: 100));
+      final halfwayY = tester.getTopLeft(detailList).dy;
+      expect(brand(), initialBrand);
+      await tester.pumpAndSettle();
+      final restingY = tester.getTopLeft(detailList).dy;
+      expect(enteringY, greaterThan(halfwayY));
+      expect(halfwayY, greaterThan(restingY));
+      expect(model.section, LibrarySection.library);
+      expect(model.mode, CollectionMode.albums);
+      expect(tester.getTopLeft(sheet).dy, headerBottom);
+      expect(brand(), initialBrand);
+      expect(await paintedBrand(), initialPaint);
+
+      // Detail playback uses the complete album in catalog order, not the
+      // underlay's filtered list (which contains only the first track).
+      await tester.tap(find.descendant(of: sheet, matching: find.text(first)));
+      await tester.pumpAndSettle();
+      expect(playback.state.upcoming.map((track) => track.title), [second]);
+
+      await tester.drag(detailList, const Offset(0, 65));
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(detailList).dy, restingY);
+
+      // Local selection consumes the first dismissal and the sheet snaps back.
+      await tester.longPress(
+        find.descendant(of: sheet, matching: find.text(second)),
+      );
+      await tester.pumpAndSettle();
+      final selection = find.byKey(const ValueKey('local-library-selection'));
+      expect(selection, findsOneWidget);
+      await tester.dragFrom(handle(), const Offset(0, 260));
+      await tester.pumpAndSettle();
+      expect(selection, findsNothing);
+      expect(tester.getTopLeft(detailList).dy, restingY);
+
+      // The album fits entirely on screen but still accepts a top-edge drag.
+      await tester.drag(detailList, const Offset(0, 280));
+      await tester.pumpAndSettle();
+      expect(sheet, findsNothing);
+      expect(tester.element(find.byType(CustomScrollView)), same(underlay));
+      expect(brand(), initialBrand);
+      expect(tester.widget<TextField>(search).controller!.text, 'Signal');
+      expect(model.mode, CollectionMode.albums);
+      await tester.tap(albumTile);
+      await tester.pumpAndSettle();
+      await tester.tap(find.descendant(of: sheet, matching: find.text('Back')));
+      await tester.pumpAndSettle();
+      expect(sheet, findsNothing);
+
+      // Enter a source via the sidebar, then narrow the workspace to phone.
+      tester.view.physicalSize = const Size(1280, 844);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Music'));
+      await tester.pumpAndSettle();
+      tester.view.physicalSize = const Size(390, 844);
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('Add folder'), findsOneWidget);
+      expect(brand(), initialBrand);
+      final source = local.folders.single.sourceKey;
+      await tester.tap(find.text('Artists'));
+      await tester.pumpAndSettle();
+      final sourceUnderlay = tester.element(find.byType(CustomScrollView));
+      final sourceHeaderBottom = tester
+          .getTopLeft(find.byType(CustomScrollView))
+          .dy;
+      final artistTile = find.byKey(const ValueKey(artist));
+      await tester.tap(artistTile);
+      await tester.pumpAndSettle();
+      expect(brand(), initialBrand);
+      expect(tester.getTopLeft(sheet).dy, sourceHeaderBottom);
+      expect(await paintedBrand(), initialPaint);
+      expect(model.sectionValue, source);
+      await tester.drag(detailList, const Offset(0, -350));
+      await tester.pumpAndSettle();
+      await tester.drag(detailList, const Offset(0, 80));
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<CustomScrollView>(detailList).controller!.offset,
+        greaterThan(0),
+      );
+      final artistRestingY = tester.getTopLeft(detailList).dy;
+      final swipe = await tester.startGesture(handle());
+      await swipe.moveBy(const Offset(0, 40));
+      await tester.pump(const Duration(milliseconds: 30));
+      await swipe.moveBy(const Offset(0, 70));
+      await tester.pump();
+      expect(tester.getTopLeft(detailList).dy, greaterThan(artistRestingY));
+      expect(await paintedBrand(), initialPaint);
+      await swipe.moveBy(const Offset(0, 170));
+      await swipe.up();
+      await tester.pumpAndSettle();
+      expect(sheet, findsNothing);
+      expect(
+        tester.element(find.byType(CustomScrollView)),
+        same(sourceUnderlay),
+      );
+      expect(brand(), initialBrand);
+      expect(model.section, LibrarySection.source);
+      expect(model.sectionValue, source);
+      expect(model.mode, CollectionMode.artists);
+
+      await tester.tap(artistTile);
+      await tester.pumpAndSettle();
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(sheet, findsNothing);
+      expect(artistTile, findsOneWidget);
+      expect(brand(), initialBrand);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
+      await tester.runAsync(() => local.close());
+    },
+  );
 }
 
 final class _DelayedSeekAudioEngine extends _FakeAudioEngine {
@@ -883,14 +1116,12 @@ final class _FakeAudioEngine implements AudioEngine {
 final class _StubSession extends MusicSession {
   int startCalls = 0;
   SessionStage _stage = SessionStage.starting;
-  AuthInput? _input;
+  AuthPrompt? _prompt;
 
   @override
   SessionStage get stage => _stage;
   @override
-  AuthInput? get input => _input;
-  @override
-  bool get rejected => false;
+  AuthPrompt? get prompt => _prompt;
   @override
   SessionProblem? get problem => null;
   @override
@@ -908,12 +1139,21 @@ final class _StubSession extends MusicSession {
   Future<void> start({bool replaceCredentials = false}) async {
     startCalls++;
     _stage = SessionStage.credentials;
-    _input = AuthInput.apiId;
+    _prompt = const AuthPrompt(input: AuthInput.apiId);
     notifyListeners();
   }
 
   @override
   void submit(String value) {}
+
+  @override
+  void changePhoneNumber() => throw UnimplementedError();
+
+  @override
+  Future<void> signOut() => throw UnimplementedError();
+
+  @override
+  void resendCode() {}
 
   @override
   Future<List<SourceChat>> chats(String query) async => const [];

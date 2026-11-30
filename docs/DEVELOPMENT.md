@@ -22,6 +22,11 @@ flutter run -d linux
 GNOME Keyring. В Debian/Ubuntu `libsqlite3.so` предоставляет `libsqlite3-dev`,
 а `secret-tool` — `libsecret-tools`.
 
+Для паузы при отключении активного аудиовыхода нужен `pactl` с поддержкой JSON
+(Arch: `libpulse`, Debian/Ubuntu: `pulseaudio-utils`) или, для нативного
+PipeWire, `pw-dump` из PipeWire 0.3.52+. Без этих инструментов плеер работает,
+но автоматически не реагирует на отключение выхода.
+
 ## Деморежим и переводы
 
 Для просмотра интерфейса с демонстрационной музыкой, без Telegram и доступа к
@@ -54,6 +59,13 @@ flutter build linux --release --target lib/linux_spike.dart
 Для проверки аудио без аккаунта выполни `dart run lib/linux_spike.dart --local FIRST SECOND`,
 передав пути к двум локальным аудиофайлам. Не запускай диагностику одновременно
 с плеером в одной сессии D-Bus: они используют одно имя MPRIS `sone`.
+
+### Медиаклавиши Linux
+
+`playerctl -p sone play-pause` отправляет команду прямо Sone. Без `-p sone`
+выбор зависит от окружения и может попасть в браузер. Для приоритета Sone
+укажи `-p sone` в привязке медиаклавиши (например, в Hyprland); приложение
+не меняет глобальные привязки и не забирает клавиши у других плееров.
 
 ## Проверка на реальном аккаунте
 
@@ -95,6 +107,12 @@ API-данные и случайный ключ шифрования базы TD
 [релизный workflow](../.github/workflows/release.yml): проверки и сборки Linux x64,
 Android, Windows x64 и macOS Universal. GitHub Release публикуется после успеха
 всех сборок; описание берётся из раздела версии в [CHANGELOG.md](../CHANGELOG.md).
+
+Встроенная проверка обращается к `0x0FACED/sone` без токена. Перед публичным
+выпуском проверь, что репозиторий и стабильный GitHub Release доступны без
+входа в аккаунт. Приватный репозиторий не годится как канал обновлений.
+Для Android нужен такой же ключ, каким подписана уже установленная сборка:
+локальный APK с отладочной подписью нельзя обновить релизным APK поверх.
 
 Перед первым тегом добавь в **Settings → Secrets and variables → Actions**
 `ANDROID_KEYSTORE_BASE64` (файл keystore в Base64), `ANDROID_KEYSTORE_PASSWORD`,

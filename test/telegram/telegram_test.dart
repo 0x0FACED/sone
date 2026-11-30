@@ -90,16 +90,22 @@ void main() {
       ];
       await telegram.authorize((prompt) async {
         prompts.add(prompt);
-        return entries[prompts.length - 1];
+        return SubmitAuthValue(entries[prompts.length - 1]);
       });
-      expect(prompts, [
-        (input: AuthInput.phone, rejected: false, errorCode: null),
-        (input: AuthInput.email, rejected: false, errorCode: null),
-        (input: AuthInput.emailCode, rejected: false, errorCode: null),
-        (input: AuthInput.code, rejected: false, errorCode: null),
-        (input: AuthInput.code, rejected: true, errorCode: 400),
-        (input: AuthInput.password, rejected: false, errorCode: null),
+      expect(prompts.map((prompt) => prompt.input), [
+        AuthInput.phone,
+        AuthInput.email,
+        AuthInput.emailCode,
+        AuthInput.code,
+        AuthInput.code,
+        AuthInput.password,
       ]);
+      expect(prompts[2].delivery?.channel, AuthCodeChannel.email);
+      expect(prompts[2].canResend, isTrue);
+      expect(prompts[3].delivery?.channel, AuthCodeChannel.telegram);
+      expect(prompts[3].canResend, isFalse);
+      expect(prompts[4].rejected, isTrue);
+      expect(prompts[4].errorCode, 400);
     },
   );
 
@@ -117,7 +123,7 @@ void main() {
       await expectLater(
         telegram.authorize((_) async {
           prompts++;
-          return 'fixture-secret';
+          return const SubmitAuthValue('fixture-secret');
         }),
         throwsA(
           isA<TelegramFailure>()
@@ -139,7 +145,7 @@ void main() {
       final wire = _Transport(const td.AuthorizationStateWaitPhoneNumber());
       final telegram = TelegramClient.withTransport(wire, _parameters);
       final prompted = Completer<void>();
-      final input = Completer<String>();
+      final input = Completer<AuthAction>();
       var requests = 0;
       wire.onRequest = (_) {
         requests++;
@@ -154,10 +160,160 @@ void main() {
       );
       await prompted.future;
       await Future.wait([telegram.close(), telegram.close(), result]);
-      input.complete('fixture-secret');
+      input.complete(const SubmitAuthValue('fixture-secret'));
       await Future<void>.delayed(Duration.zero);
       expect(requests, 0);
       expect(wire.closeCount, 1);
+    },
+  );
+
+  test(
+    'another number replaces a pending challenge without submitting a code',
+    () async {
+      final wire = _Transport(_appCodeWithSmsFallback);
+      final telegram = TelegramClient.withTransport(wire, _parameters);
+      addTearDown(telegram.close);
+      wire.onRequest = (request) {
+        switch (request) {
+          case td.SetAuthenticationPhoneNumber():
+            expect(request.phoneNumber, '+12222222222');
+            wire.states.add(
+              const td.AuthorizationStateWaitCode(
+                codeInfo: td.AuthenticationCodeInfo(
+                  phoneNumber: '+12222222222',
+                  type: td.AuthenticationCodeTypeSms(length: 6),
+                  timeout: 0,
+                ),
+              ),
+            );
+          case td.CheckAuthenticationCode():
+            expect(request.code, '222222');
+            wire.states.add(const td.AuthorizationStateReady());
+          default:
+            fail('Unexpected request ${request.getConstructor()}');
+        }
+        return const td.Ok();
+      };
+      await telegram.authorize((prompt) async {
+        if (prompt.input == AuthInput.phone) {
+          return const SubmitAuthValue(' +12222222222 ');
+        }
+        return switch (prompt.delivery?.channel) {
+          AuthCodeChannel.telegram => const ChangeAuthPhoneNumber(),
+          AuthCodeChannel.sms => const SubmitAuthValue('222222'),
+          _ => fail('Unexpected prompt ${prompt.input}'),
+        };
+      });
+    },
+  );
+
+  test(
+    'resend waits for eligibility and uses the new Telegram challenge',
+    () async {
+      final wire = _Transport(_appCodeWithSmsFallback);
+      final telegram = TelegramClient.withTransport(wire, _parameters);
+      addTearDown(telegram.close);
+      var resends = 0;
+      wire.onRequest = (request) {
+        switch (request) {
+          case td.ResendAuthenticationCode():
+            expect(++resends, 1);
+            wire.states.add(
+              const td.AuthorizationStateWaitCode(
+                codeInfo: td.AuthenticationCodeInfo(
+                  phoneNumber: '+10000000000',
+                  type: td.AuthenticationCodeTypeSms(length: 6),
+                  nextType: td.AuthenticationCodeTypeCall(length: 6),
+                  timeout: 90,
+                ),
+              ),
+            );
+          case td.CheckAuthenticationCode():
+            expect(request.code, '222222');
+            wire.states.add(const td.AuthorizationStateReady());
+          default:
+            fail('Unexpected request ${request.getConstructor()}');
+        }
+        return const td.Ok();
+      };
+
+      await telegram.authorize((prompt) async {
+        switch (prompt.delivery!.channel) {
+          case AuthCodeChannel.telegram:
+            expect(prompt.delivery?.nextChannel, AuthCodeChannel.sms);
+            expect(prompt.canResend, isTrue);
+            return const ResendAuthCode();
+          case AuthCodeChannel.sms:
+            expect(prompt.delivery?.nextChannel, AuthCodeChannel.voiceCall);
+            expect(prompt.canResend, isFalse);
+            if (prompt.resendFailure == null) return const ResendAuthCode();
+            expect(prompt.resendFailure, AuthResendFailure.unavailable);
+            return const SubmitAuthValue('222222');
+          default:
+            fail('Unexpected delivery method');
+        }
+      });
+      expect(resends, 1);
+    },
+  );
+
+  test('rate-limited resend leaves the existing code usable', () async {
+    final wire = _Transport(_appCodeWithSmsFallback);
+    final telegram = TelegramClient.withTransport(wire, _parameters);
+    addTearDown(telegram.close);
+    wire.onRequest = (request) {
+      switch (request) {
+        case td.ResendAuthenticationCode():
+          throw td.TdException(
+            const td.TdError(code: 429, message: 'Fixture rate limit'),
+            request,
+          );
+        case td.CheckAuthenticationCode():
+          expect(request.code, '11111');
+          wire.states.add(const td.AuthorizationStateReady());
+        default:
+          fail('Unexpected request ${request.getConstructor()}');
+      }
+      return const td.Ok();
+    };
+
+    await telegram.authorize((prompt) async {
+      if (prompt.resendFailure == null) return const ResendAuthCode();
+      expect(prompt.resendFailure, AuthResendFailure.rateLimited);
+      expect(prompt.canResend, isFalse);
+      expect(prompt.rejected, isFalse);
+      expect(prompt.delivery?.channel, AuthCodeChannel.telegram);
+      return const SubmitAuthValue('11111');
+    });
+  });
+
+  test(
+    'configured login email is shown without offering setup resend',
+    () async {
+      final wire = _Transport(
+        const td.AuthorizationStateWaitEmailCode(
+          allowAppleId: false,
+          allowGoogleId: false,
+          codeInfo: td.EmailAddressAuthenticationCodeInfo(
+            emailAddressPattern: 'm***@example.test',
+            length: 6,
+          ),
+        ),
+      );
+      final telegram = TelegramClient.withTransport(wire, _parameters);
+      addTearDown(telegram.close);
+      wire.onRequest = (request) {
+        expect(request, isA<td.CheckAuthenticationEmailCode>());
+        wire.states.add(const td.AuthorizationStateReady());
+        return const td.Ok();
+      };
+
+      await telegram.authorize((prompt) async {
+        expect(prompt.delivery?.channel, AuthCodeChannel.email);
+        expect(prompt.delivery?.destination, 'm***@example.test');
+        expect(prompt.canResend, isFalse);
+        return const SubmitAuthValue('111111');
+      });
     },
   );
 
@@ -466,6 +622,15 @@ final class _Transport implements TelegramTransport {
     await states.close();
   }
 }
+
+const _appCodeWithSmsFallback = td.AuthorizationStateWaitCode(
+  codeInfo: td.AuthenticationCodeInfo(
+    phoneNumber: '+10000000000',
+    type: td.AuthenticationCodeTypeTelegramMessage(length: 5),
+    nextType: td.AuthenticationCodeTypeSms(length: 5),
+    timeout: 0,
+  ),
+);
 
 const _chatId = -123;
 const _track = Track(

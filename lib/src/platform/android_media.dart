@@ -3,30 +3,44 @@ import 'dart:io';
 import 'dart:isolate';
 
 import 'package:audio_service/audio_service.dart';
+import 'package:audio_service_platform_interface/audio_service_platform_interface.dart';
+import 'package:audio_service_platform_interface/method_channel_audio_service.dart';
 import 'package:flutter/foundation.dart' show Uint8List;
 
 import '../library.dart';
 import '../local/audio_metadata.dart';
 import '../local/local_library.dart' show RemoteArtworkResolver;
 import '../playback.dart';
+import 'android_audio_focus.dart';
 
 typedef AndroidArtworkResolver = Future<Uint8List?> Function(Track track);
 
 /// Bridges Android's foreground media session to Sone's PlaybackController.
 final class AndroidMediaService {
-  AndroidMediaService._(this._handler);
+  AndroidMediaService._(this._handler, this._focus);
 
   final _SoneAudioHandler _handler;
+  final AndroidAudioFocus _focus;
   Future<void>? _closing;
 
   static Future<AndroidMediaService> start(
     PlaybackController playback, {
+    required AndroidAudioFocus focus,
     AndroidArtworkResolver? resolveArtwork,
     RemoteArtworkResolver? artworkNotifier,
   }) async {
-    final handler = await AudioService.init(
-      builder: () =>
-          _SoneAudioHandler(playback, resolveArtwork, artworkNotifier),
+    // AudioService captures its platform instance at initialization. Install
+    // the Android transport that acknowledges our foreground promotion.
+    final platform = _ForegroundAudioServicePlatform();
+    AudioServicePlatform.instance = platform;
+    _SoneAudioHandler? initialized;
+    final starting = AudioService.init<_SoneAudioHandler>(
+      builder: () => initialized = _SoneAudioHandler(
+        playback,
+        resolveArtwork,
+        artworkNotifier,
+        platform,
+      ),
       config: const AudioServiceConfig(
         androidNotificationChannelId: 'dev.sone.sone.playback',
         androidNotificationChannelName: 'Sone',
@@ -38,10 +52,55 @@ final class AndroidMediaService {
         artDownscaleHeight: 512,
       ),
     );
-    return AndroidMediaService._(handler);
+    focus.bindForeground(
+      promote: () async => (await starting).promoteForeground(),
+      release: () => initialized?.releaseForeground(),
+    );
+    try {
+      return AndroidMediaService._(await starting, focus);
+    } catch (_) {
+      focus.unbindForeground();
+      rethrow;
+    }
   }
 
-  Future<void> close() => _closing ??= _handler.shutdown();
+  Future<void> close() => _closing ??= _close();
+
+  Future<void> _close() {
+    _focus.unbindForeground();
+    return _handler.shutdown();
+  }
+}
+
+final class _ForegroundAudioServicePlatform extends MethodChannelAudioService {
+  Completer<void>? _foregroundAck;
+
+  Future<void> promote(void Function() publish) {
+    final ack = _foregroundAck = Completer<void>();
+    publish();
+    return ack.future;
+  }
+
+  @override
+  Future<void> setState(SetStateRequest request) async {
+    final ack = _foregroundAck;
+    if (ack == null ||
+        request.state.processingState !=
+            AudioProcessingStateMessage.buffering ||
+        !request.state.playing) {
+      await super.setState(request);
+      return;
+    }
+    _foregroundAck = null;
+    try {
+      // The pinned service replies only after startForeground completes.
+      await super.setState(request);
+      ack.complete();
+    } catch (error, stackTrace) {
+      ack.completeError(error, stackTrace);
+      rethrow;
+    }
+  }
 }
 
 final class _SoneAudioHandler extends BaseAudioHandler with SeekHandler {
@@ -49,10 +108,11 @@ final class _SoneAudioHandler extends BaseAudioHandler with SeekHandler {
     this._playback,
     this._resolveArtwork,
     this._artworkNotifier,
+    this._platform,
   ) {
     _lastArtworkRevision = _artworkNotifier?.artworkRevision ?? 0;
     _artworkNotifier?.addListener(_onArtworkNotifierChanged);
-    _changes = _playback.changes.listen(_sync);
+    _changes = _playback.changes.listen((_) => _sync(_playback.state));
     _seeks = _playback.seeked.listen(
       (_) => _sync(_playback.state, force: true),
     );
@@ -62,14 +122,15 @@ final class _SoneAudioHandler extends BaseAudioHandler with SeekHandler {
   final PlaybackController _playback;
   final AndroidArtworkResolver? _resolveArtwork;
   final RemoteArtworkResolver? _artworkNotifier;
+  final _ForegroundAudioServicePlatform _platform;
   late final StreamSubscription<PlaybackSnapshot> _changes;
   late final StreamSubscription<Duration> _seeks;
   Track? _lastTrack;
   String _lastTitle = '';
   String _lastArtist = '';
   Duration _lastDuration = Duration.zero;
-  PlaybackStatus? _lastStatus;
-  bool? _lastLoading;
+  bool? _lastPlaying;
+  AudioProcessingState? _lastProcessingState;
   bool? _lastCanNext;
   bool? _lastCanPrevious;
   bool? _lastCanSeek;
@@ -79,6 +140,21 @@ final class _SoneAudioHandler extends BaseAudioHandler with SeekHandler {
   File? _lastArtFile;
   int _lastArtworkRevision = 0;
   int _artGeneration = 0;
+  bool _focusActive = false;
+  bool _startingPlayback = false;
+
+  Future<void> promoteForeground() {
+    _focusActive = true;
+    _startingPlayback = true;
+    return _platform.promote(() => _sync(_playback.state, promote: true));
+  }
+
+  void releaseForeground() {
+    if (!_focusActive) return;
+    _focusActive = false;
+    _startingPlayback = false;
+    _sync(_playback.state);
+  }
 
   void _onArtworkNotifierChanged() {
     final notifier = _artworkNotifier;
@@ -93,14 +169,12 @@ final class _SoneAudioHandler extends BaseAudioHandler with SeekHandler {
     unawaited(_publishArtwork(current, ++_artGeneration));
   }
 
-  void _sync(PlaybackSnapshot state, {bool force = false}) {
+  void _sync(
+    PlaybackSnapshot state, {
+    bool force = false,
+    bool promote = false,
+  }) {
     final track = state.track;
-    final playing = state.status == PlaybackStatus.playing;
-    final processingState = state.isLoading
-        ? AudioProcessingState.loading
-        : track == null
-        ? AudioProcessingState.idle
-        : AudioProcessingState.ready;
 
     final trackChanged = !identical(track, _lastTrack);
     final metadataChanged =
@@ -126,11 +200,26 @@ final class _SoneAudioHandler extends BaseAudioHandler with SeekHandler {
       );
     }
 
+    final audible = state.status == PlaybackStatus.playing;
+    if (audible) _startingPlayback = false;
+    if (_startingPlayback && !promote) return;
+
+    // AudioService models intent separately from processing. During
+    // promotion Android sees buffering, not playing, and time is stationary.
+    final playing = audible || promote || (_focusActive && state.isLoading);
+    final processingState = promote
+        ? AudioProcessingState.buffering
+        : state.isLoading
+        ? AudioProcessingState.loading
+        : state.status == PlaybackStatus.stopped
+        ? AudioProcessingState.idle
+        : AudioProcessingState.ready;
     final stateChanged =
         force ||
+        promote ||
         trackChanged ||
-        _lastStatus != state.status ||
-        _lastLoading != state.isLoading ||
+        _lastPlaying != playing ||
+        _lastProcessingState != processingState ||
         _lastCanNext != state.canNext ||
         _lastCanPrevious != state.canPrevious ||
         _lastCanSeek != state.canSeek ||
@@ -138,8 +227,8 @@ final class _SoneAudioHandler extends BaseAudioHandler with SeekHandler {
         _lastShuffle != state.shuffle;
     if (!stateChanged) return;
 
-    _lastStatus = state.status;
-    _lastLoading = state.isLoading;
+    _lastPlaying = playing;
+    _lastProcessingState = processingState;
     _lastCanNext = state.canNext;
     _lastCanPrevious = state.canPrevious;
     _lastCanSeek = state.canSeek;
@@ -174,7 +263,7 @@ final class _SoneAudioHandler extends BaseAudioHandler with SeekHandler {
         playing: playing,
         updatePosition: state.position,
         bufferedPosition: state.position,
-        speed: playing ? 1.0 : 0.0,
+        speed: audible ? 1.0 : 0.0,
         repeatMode: switch (state.repeat) {
           RepeatMode.off => AudioServiceRepeatMode.none,
           RepeatMode.one => AudioServiceRepeatMode.one,
@@ -241,9 +330,34 @@ final class _SoneAudioHandler extends BaseAudioHandler with SeekHandler {
   Future<void> pause() => _playback.pause();
 
   @override
-  Future<void> stop() async {
-    await _playback.stop();
-    await super.stop();
+  Future<void> click([MediaButton button = MediaButton.media]) =>
+      switch (button) {
+        MediaButton.media => _playback.toggle(),
+        MediaButton.next => skipToNext(),
+        MediaButton.previous => skipToPrevious(),
+      };
+
+  @override
+  Future<void> stop() => _playback.stop();
+
+  @override
+  Future<void> onTaskRemoved() async {
+    final state = _playback.state;
+    if (state.status != PlaybackStatus.playing && !state.isLoading) {
+      await _playback.pause();
+      // Leave the selected track and position intact if the app reopens.
+      _stopAdvertising();
+    }
+  }
+
+  void _stopAdvertising() {
+    playbackState.add(
+      playbackState.value.copyWith(
+        processingState: AudioProcessingState.idle,
+        playing: false,
+        speed: 0.0,
+      ),
+    );
   }
 
   @override
@@ -285,6 +399,6 @@ final class _SoneAudioHandler extends BaseAudioHandler with SeekHandler {
     }
     await _changes.cancel();
     await _seeks.cancel();
-    await super.stop();
+    _stopAdvertising();
   }
 }

@@ -26,6 +26,7 @@ class MainActivity : AudioServiceActivity() {
     private var pendingImageResult: MethodChannel.Result? = null
     private var refreshRate: FlutterRefreshRate? = null
     private var audioDeletion: AndroidAudioDeletion? = null
+    private var updateChannel: MethodChannel? = null
 
     override fun onFlutterSurfaceViewCreated(flutterSurfaceView: FlutterSurfaceView) {
         super.onFlutterSurfaceViewCreated(flutterSurfaceView)
@@ -44,6 +45,8 @@ class MainActivity : AudioServiceActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        updateChannel?.setMethodCallHandler(null)
+        updateChannel = null
         refreshRate?.dispose()
         refreshRate = null
         audioDeletion?.close()
@@ -61,6 +64,7 @@ class MainActivity : AudioServiceActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        updateChannel = AndroidUpdateInstaller.register(this, flutterEngine.dartExecutor.binaryMessenger)
         audioDeletion?.close()
         audioDeletion = AndroidAudioDeletion(this)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)

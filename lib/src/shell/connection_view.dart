@@ -10,11 +10,15 @@ import 'design.dart';
 
 Future<void> showTelegramConnectDialog(
   BuildContext context,
-  MusicSession session,
-) {
-  if (session.stage != SessionStage.ready) {
-    unawaited(session.start());
+  MusicSession session, {
+  bool replaceCredentials = false,
+}) {
+  if (session.stage == SessionStage.ready ||
+      session.stage == SessionStage.signingOut ||
+      (replaceCredentials && session.problem == SessionProblem.signOut)) {
+    return Future<void>.value();
   }
+  unawaited(session.start(replaceCredentials: replaceCredentials));
   return showDialog<void>(
     context: context,
     builder: (context) => _TelegramConnectDialog(session: session),
@@ -44,8 +48,12 @@ final class _TelegramConnectDialogState extends State<_TelegramConnectDialog> {
     if (_popped || widget.session.stage != SessionStage.ready) return;
     _popped = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && ModalRoute.of(context)?.isCurrent == true) {
+      if (!mounted) return;
+      if (widget.session.stage == SessionStage.ready &&
+          ModalRoute.of(context)?.isCurrent == true) {
         Navigator.of(context).pop();
+      } else {
+        _popped = false;
       }
     });
   }
@@ -70,7 +78,7 @@ final class _TelegramConnectDialogState extends State<_TelegramConnectDialog> {
         insetPadding: const EdgeInsets.all(SoneSpace.lg),
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 440),
-          child: Padding(
+          child: SingleChildScrollView(
             padding: const EdgeInsets.all(SoneSpace.xl),
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -113,15 +121,23 @@ final class _SessionBodyWidget extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
-    final input = session.input;
+    final prompt = session.prompt;
     return switch (session.stage) {
       SessionStage.ready => const SizedBox.shrink(),
+      SessionStage.disconnected => Align(
+        alignment: AlignmentDirectional.centerStart,
+        child: FilledButton(
+          onPressed: () => unawaited(session.start()),
+          child: Text(l10n.connectTelegram),
+        ),
+      ),
+      SessionStage.signingOut => _Waiting(label: l10n.telegramSigningOut),
       SessionStage.failed => _ConnectionFailure(session: session),
       SessionStage.credentials ||
-      SessionStage.authorizing when input != null => _AuthEntry(
-        key: ValueKey((session, input)),
+      SessionStage.authorizing when prompt != null => _AuthEntry(
+        key: ValueKey((session, prompt.input)),
         session: session,
-        input: input,
+        prompt: prompt,
       ),
       _ => _Waiting(label: l10n.checkingTelegram),
     };
@@ -185,17 +201,54 @@ final class SessionGate extends StatelessWidget {
 }
 
 final class _AuthEntry extends StatefulWidget {
-  const _AuthEntry({required this.session, required this.input, super.key});
+  const _AuthEntry({required this.session, required this.prompt, super.key});
 
   final MusicSession session;
-  final AuthInput input;
+  final AuthPrompt prompt;
 
   @override
   State<_AuthEntry> createState() => _AuthEntryState();
 }
 
 final class _AuthEntryState extends State<_AuthEntry> {
+  static final _resendButtonStyle = TextButton.styleFrom(
+    disabledForegroundColor: SonePalette.muted,
+  );
+
   final _controller = TextEditingController();
+  Timer? _resendTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncResendTimer();
+  }
+
+  @override
+  void didUpdateWidget(covariant _AuthEntry oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.prompt.delivery != widget.prompt.delivery) {
+      _syncResendTimer();
+    }
+  }
+
+  void _syncResendTimer() {
+    _resendTimer?.cancel();
+    _resendTimer = null;
+    final delivery = widget.prompt.delivery;
+    if (delivery == null ||
+        delivery.nextChannel == null ||
+        delivery.resendSeconds <= 0) {
+      return;
+    }
+    _resendTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (delivery.resendSeconds <= 0) {
+        timer.cancel();
+        _resendTimer = null;
+      }
+      setState(() {});
+    });
+  }
 
   void _submit() {
     final value = _controller.text;
@@ -206,6 +259,7 @@ final class _AuthEntryState extends State<_AuthEntry> {
 
   @override
   void dispose() {
+    _resendTimer?.cancel();
     _controller.dispose();
     super.dispose();
   }
@@ -213,7 +267,9 @@ final class _AuthEntryState extends State<_AuthEntry> {
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
-    final input = widget.input;
+    final prompt = widget.prompt;
+    final input = prompt.input;
+    final delivery = prompt.delivery;
     final enteringCredentials =
         input == AuthInput.apiId || input == AuthInput.apiHash;
     final session = widget.session;
@@ -227,6 +283,8 @@ final class _AuthEntryState extends State<_AuthEntry> {
       AuthInput.emailCode => l10n.telegramEmailCode,
     };
     final keyboard = switch (input) {
+      AuthInput.code when delivery?.channel == AuthCodeChannel.sms =>
+        TextInputType.text,
       AuthInput.apiId ||
       AuthInput.code ||
       AuthInput.emailCode => TextInputType.number,
@@ -242,7 +300,14 @@ final class _AuthEntryState extends State<_AuthEntry> {
       AuthInput.emailCode => true,
       _ => false,
     };
-    final code = session.errorCode;
+    final nextChannel = delivery?.nextChannel;
+    final resendSeconds = delivery?.resendSeconds ?? 0;
+    final resendError = switch (prompt.resendFailure) {
+      AuthResendFailure.unavailable => l10n.telegramCodeResendUnavailable,
+      AuthResendFailure.rateLimited => l10n.telegramCodeResendRateLimited,
+      AuthResendFailure.failed => l10n.telegramCodeResendFailed,
+      null => null,
+    };
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -255,6 +320,16 @@ final class _AuthEntryState extends State<_AuthEntry> {
             style: SoneType.metadata,
           ),
         ],
+        if (delivery != null)
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: SoneSpace.xs,
+            children: [
+              Text(_deliveryGuidance(l10n, delivery), style: SoneType.body),
+              if (delivery.destination case final destination?)
+                SelectableText(destination, style: SoneType.metadata),
+            ],
+          ),
         TextField(
           controller: _controller,
           autofocus: true,
@@ -269,7 +344,7 @@ final class _AuthEntryState extends State<_AuthEntry> {
           decoration: InputDecoration(
             labelText: label,
             contentPadding: const EdgeInsets.all(SoneSpace.md),
-            errorText: !session.rejected
+            errorText: !prompt.rejected
                 ? null
                 : enteringCredentials
                 ? l10n.invalidCredentials
@@ -277,22 +352,110 @@ final class _AuthEntryState extends State<_AuthEntry> {
             errorMaxLines: 3,
           ),
         ),
-        if (session.rejected && code != null)
+        if (prompt.errorCode case final code? when prompt.rejected)
           Text(l10n.telegramErrorCode(code), style: SoneType.caption),
-        Align(
-          alignment: AlignmentDirectional.centerEnd,
-          child: ValueListenableBuilder<TextEditingValue>(
-            valueListenable: _controller,
-            builder: (context, value, _) => FilledButton(
-              onPressed: value.text.isEmpty ? null : _submit,
-              child: Text(l10n.continueAction),
+        Wrap(
+          alignment: WrapAlignment.end,
+          spacing: SoneSpace.sm,
+          runSpacing: SoneSpace.xs,
+          children: [
+            if (prompt.canChangePhoneNumber)
+              TextButton(
+                onPressed: session.changePhoneNumber,
+                child: Text(l10n.telegramChangePhoneNumber),
+              ),
+            ValueListenableBuilder<TextEditingValue>(
+              valueListenable: _controller,
+              builder: (context, value, _) => FilledButton(
+                onPressed: value.text.isEmpty ? null : _submit,
+                child: Text(l10n.continueAction),
+              ),
+            ),
+          ],
+        ),
+        if (resendError != null)
+          Semantics(
+            liveRegion: true,
+            child: Text(
+              resendError,
+              style: SoneType.caption.copyWith(
+                color: Theme.of(context).colorScheme.error,
+              ),
             ),
           ),
-        ),
+        if (nextChannel != null &&
+            prompt.resendFailure != AuthResendFailure.rateLimited)
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            spacing: SoneSpace.xs,
+            children: [
+              Text(
+                l10n.telegramCodeNextDelivery(_channelName(l10n, nextChannel)),
+                style: SoneType.caption,
+              ),
+              TextButton(
+                style: _resendButtonStyle,
+                onPressed: prompt.canResend ? session.resendCode : null,
+                child: Text(
+                  resendSeconds > 0
+                      ? l10n.telegramCodeResendIn(resendSeconds)
+                      : l10n.telegramCodeResend,
+                  style: const TextStyle(fontFeatures: tabularFigures),
+                ),
+              ),
+            ],
+          )
+        else if (delivery != null && nextChannel == null)
+          Text(l10n.telegramCodeNoResend, style: SoneType.caption),
+        if (session.stage == SessionStage.authorizing)
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(l10n.telegramApiCredentialsReuse, style: SoneType.caption),
+              TextButton(
+                onPressed: () {
+                  if (session.stage == SessionStage.authorizing &&
+                      session.prompt != null) {
+                    unawaited(session.start(replaceCredentials: true));
+                  }
+                },
+                child: Text(l10n.changeApiCredentials),
+              ),
+            ],
+          ),
       ],
     );
   }
 }
+
+String _deliveryGuidance(AppLocalizations l10n, AuthCodeDelivery delivery) =>
+    switch (delivery.channel) {
+      AuthCodeChannel.telegram => l10n.telegramCodeViaApp,
+      AuthCodeChannel.sms => l10n.telegramCodeViaSms,
+      AuthCodeChannel.firebaseSms => l10n.telegramCodeViaFirebaseSms,
+      AuthCodeChannel.voiceCall => l10n.telegramCodeViaVoiceCall,
+      AuthCodeChannel.flashCall => l10n.telegramCodeViaFlashCall,
+      AuthCodeChannel.missedCall => switch (delivery.codeLength) {
+        final digits? => l10n.telegramCodeViaMissedCallDigits(digits),
+        null => l10n.telegramCodeViaMissedCall,
+      },
+      AuthCodeChannel.fragment => l10n.telegramCodeViaFragment,
+      AuthCodeChannel.email => l10n.telegramCodeViaEmail,
+      AuthCodeChannel.unknown => l10n.telegramCodeViaUnknown,
+    };
+
+String _channelName(AppLocalizations l10n, AuthCodeChannel channel) =>
+    switch (channel) {
+      AuthCodeChannel.telegram => l10n.telegramCodeChannelApp,
+      AuthCodeChannel.sms ||
+      AuthCodeChannel.firebaseSms => l10n.telegramCodeChannelSms,
+      AuthCodeChannel.voiceCall => l10n.telegramCodeChannelVoiceCall,
+      AuthCodeChannel.flashCall => l10n.telegramCodeChannelFlashCall,
+      AuthCodeChannel.missedCall => l10n.telegramCodeChannelMissedCall,
+      AuthCodeChannel.fragment => l10n.telegramCodeChannelFragment,
+      AuthCodeChannel.email => l10n.telegramCodeChannelEmail,
+      AuthCodeChannel.unknown => l10n.telegramCodeChannelUnknown,
+    };
 
 final class _ConnectionFailure extends StatelessWidget {
   const _ConnectionFailure({required this.session});
@@ -310,6 +473,7 @@ final class _ConnectionFailure extends StatelessWidget {
       SessionProblem.authorizationUnsupported => l10n.unsupportedAuthorization,
       SessionProblem.catalog => l10n.catalogFailed,
       SessionProblem.credentials => l10n.invalidCredentials,
+      SessionProblem.signOut => l10n.telegramSignOutFailed,
     };
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -325,13 +489,22 @@ final class _ConnectionFailure extends StatelessWidget {
           children: [
             FilledButton(
               onPressed: () => unawaited(session.start()),
-              child: Text(l10n.tryAgain),
+              child: Text(
+                problem == SessionProblem.signOut
+                    ? l10n.telegramReconnect
+                    : l10n.tryAgain,
+              ),
             ),
             if (problem != SessionProblem.profile &&
-                problem != SessionProblem.catalog)
+                problem != SessionProblem.catalog &&
+                problem != SessionProblem.signOut)
               TextButton(
-                onPressed: () =>
-                    unawaited(session.start(replaceCredentials: true)),
+                onPressed: () {
+                  if (session.stage == SessionStage.failed &&
+                      session.problem != SessionProblem.signOut) {
+                    unawaited(session.start(replaceCredentials: true));
+                  }
+                },
                 child: Text(l10n.changeApiCredentials),
               ),
           ],

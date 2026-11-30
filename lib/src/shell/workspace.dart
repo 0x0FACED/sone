@@ -8,6 +8,7 @@ import '../../l10n/generated/app_localizations.dart';
 import '../local/local_library.dart';
 import '../playback.dart';
 import '../session/session.dart';
+import '../update/update_controller.dart';
 import 'artwork.dart';
 import 'components.dart';
 import 'connection_view.dart';
@@ -27,7 +28,9 @@ final class SoneApp extends StatefulWidget {
     this.localLibrary,
     this.session,
     this.autoStartSession = false,
+    this.updates,
     this.publishMediaControls,
+    this.closeAudioRouteMonitor,
     this.demo = false,
     super.key,
   }) : assert(
@@ -38,7 +41,9 @@ final class SoneApp extends StatefulWidget {
   final LocalLibraryController? localLibrary;
   final MusicSession? session;
   final bool autoStartSession;
+  final UpdateController? updates;
   final Future<Future<void> Function()> Function()? publishMediaControls;
+  final Future<void> Function()? closeAudioRouteMonitor;
   final bool demo;
 
   @override
@@ -98,6 +103,8 @@ final class _SoneAppState extends State<SoneApp> {
     }),
     _release(() => widget.localLibrary?.close()),
     _release(() => widget.session?.close()),
+    _release(() async => widget.updates?.dispose()),
+    _release(() => widget.closeAudioRouteMonitor?.call()),
     _release(() => widget.playback?.dispose()),
   ]);
 
@@ -162,6 +169,7 @@ final class _SoneAppState extends State<SoneApp> {
       model: model,
       localLibrary: widget.localLibrary,
       session: widget.session,
+      updates: widget.updates,
       mediaControlsFailed: _mediaControlsFailed,
     );
   }
@@ -172,11 +180,13 @@ final class _Workspace extends StatefulWidget {
     required this.model,
     required this.localLibrary,
     required this.session,
+    required this.updates,
     required this.mediaControlsFailed,
   });
   final ShellController model;
   final LocalLibraryController? localLibrary;
   final MusicSession? session;
+  final UpdateController? updates;
   final bool mediaControlsFailed;
 
   @override
@@ -190,6 +200,7 @@ final class _WorkspaceState extends State<_Workspace> {
 
   ShellController get _model => widget.model;
   final _scaffold = GlobalKey<ScaffoldState>();
+  final _phoneHeader = GlobalKey();
   final _searchFocus = FocusNode(debugLabel: 'Sone search');
   bool _showPanel = true;
   bool _drawerOpen = false;
@@ -199,6 +210,8 @@ final class _WorkspaceState extends State<_Workspace> {
     _searchFocus.dispose();
     super.dispose();
   }
+
+  double _phoneHeaderHeight() => _phoneHeader.currentContext!.size!.height;
 
   void _switchTo(LibrarySection section, [String? value]) {
     if (section != LibrarySection.library) _searchFocus.unfocus();
@@ -263,18 +276,6 @@ final class _WorkspaceState extends State<_Workspace> {
                             style: SoneType.metadata,
                           ),
                         ),
-                      if ((widget.localLibrary != null ||
-                              widget.session != null) &&
-                          _model.section != LibrarySection.library &&
-                          _model.section != LibrarySection.source &&
-                          _model.section != LibrarySection.search &&
-                          _model.section != LibrarySection.settings)
-                        _SourceControls(
-                          model: _model,
-                          localLibrary: widget.localLibrary,
-                          session: widget.session,
-                          compact: phone,
-                        ),
                       Expanded(
                         child: switch (_model.section) {
                           LibrarySection.settings => SettingsView(
@@ -282,12 +283,26 @@ final class _WorkspaceState extends State<_Workspace> {
                             compact: phone,
                             localLibrary: widget.localLibrary,
                             session: widget.session,
+                            updates: widget.updates,
                           ),
                           LibrarySection.search => SearchView(compact: phone),
                           _ => LibraryView(
                             model: _model,
                             compact: phone,
                             searchFocus: _searchFocus,
+                            underlayHeaderHeight: phone
+                                ? _phoneHeaderHeight
+                                : null,
+                            titleActions:
+                                _model.section == LibrarySection.library &&
+                                    (widget.localLibrary != null ||
+                                        widget.session != null)
+                                ? _LibraryRefresh(
+                                    localLibrary: widget.localLibrary,
+                                    session: widget.session,
+                                    compact: phone,
+                                  )
+                                : null,
                             sourceControls:
                                 (widget.localLibrary != null ||
                                         widget.session != null) &&
@@ -297,7 +312,6 @@ final class _WorkspaceState extends State<_Workspace> {
                                     model: _model,
                                     localLibrary: widget.localLibrary,
                                     session: widget.session,
-                                    embedded: true,
                                     compact: phone,
                                   )
                                 : null,
@@ -425,6 +439,7 @@ final class _WorkspaceState extends State<_Workspace> {
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
       Padding(
+        key: _phoneHeader,
         padding: const EdgeInsets.fromLTRB(
           SoneSpace.lg,
           SoneSpace.md,
@@ -443,46 +458,48 @@ final class _WorkspaceState extends State<_Workspace> {
             final tg = widget.session;
             final selectedChat = tg?.selectedChat;
             final telegramReady = tg != null && tg.stage == SessionStage.ready;
-            final showLibraryActions =
-                _model.section == LibrarySection.library ||
-                _model.section == LibrarySection.source;
-            return Row(
-              children: [
-                const _Wordmark(compact: true),
-                const Spacer(),
-                if (showLibraryActions && local != null) ...[
-                  SoneIconButton(
-                    icon: Icons.create_new_folder_outlined,
-                    tooltip: l10n.addFolder,
-                    onPressed: () => showAddLocalFolderDialog(context, local),
-                    size: 40,
-                    iconSize: 20,
-                  ),
-                  if (local.folders.isNotEmpty)
+            final showLibraryActions = _model.section == LibrarySection.source;
+            const actionSize = 40.0;
+            return ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: actionSize),
+              child: Row(
+                children: [
+                  const _Wordmark(compact: true),
+                  const Spacer(),
+                  if (showLibraryActions && local != null) ...[
                     SoneIconButton(
-                      icon: Icons.refresh_rounded,
-                      tooltip: l10n.rescanFolders,
-                      onPressed: local.scanning ? null : local.rescan,
-                      size: 40,
+                      icon: Icons.create_new_folder_outlined,
+                      tooltip: l10n.addFolder,
+                      onPressed: () => showAddLocalFolderDialog(context, local),
+                      size: actionSize,
                       iconSize: 20,
                     ),
+                    if (local.folders.isNotEmpty)
+                      SoneIconButton(
+                        icon: Icons.refresh_rounded,
+                        tooltip: l10n.rescanFolders,
+                        onPressed: local.scanning ? null : local.rescan,
+                        size: actionSize,
+                        iconSize: 20,
+                      ),
+                  ],
+                  if (showLibraryActions &&
+                      telegramReady &&
+                      selectedChat != null &&
+                      !tg.syncFailed)
+                    SoneIconButton(
+                      icon: Icons.sync_rounded,
+                      tooltip: l10n.syncLibrary,
+                      onPressed: tg.syncing ? null : tg.sync,
+                      size: actionSize,
+                      iconSize: 20,
+                    ),
+                  if (_model.demo) ...[
+                    const SizedBox(width: SoneSpace.xs),
+                    const _DemoLabel(),
+                  ],
                 ],
-                if (showLibraryActions &&
-                    telegramReady &&
-                    selectedChat != null &&
-                    !tg.syncFailed)
-                  SoneIconButton(
-                    icon: Icons.sync_rounded,
-                    tooltip: l10n.syncLibrary,
-                    onPressed: tg.syncing ? null : tg.sync,
-                    size: 40,
-                    iconSize: 20,
-                  ),
-                if (_model.demo) ...[
-                  const SizedBox(width: SoneSpace.xs),
-                  const _DemoLabel(),
-                ],
-              ],
+              ),
             );
           },
         ),
@@ -572,19 +589,64 @@ final class _UnsupportedPlatform extends StatelessWidget {
   );
 }
 
+final class _LibraryRefresh extends StatelessWidget {
+  const _LibraryRefresh({
+    required this.localLibrary,
+    required this.session,
+    required this.compact,
+  });
+
+  final LocalLibraryController? localLibrary;
+  final MusicSession? session;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final local = localLibrary;
+    final tg = session;
+    final l10n = AppLocalizations.of(context);
+    final size = compact ? 44.0 : 32.0;
+    return ListenableBuilder(
+      listenable: Listenable.merge([?local, ?tg]),
+      builder: (context, _) => Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (local != null && local.folders.isNotEmpty)
+            SoneIconButton(
+              icon: Icons.refresh_rounded,
+              tooltip: l10n.rescanFolders,
+              onPressed: local.scanning ? null : local.rescan,
+              size: size,
+              iconSize: 18,
+            ),
+          if (tg != null &&
+              tg.stage == SessionStage.ready &&
+              tg.selectedChat != null &&
+              !tg.syncFailed)
+            SoneIconButton(
+              icon: Icons.sync_rounded,
+              tooltip: l10n.syncLibrary,
+              onPressed: tg.syncing ? null : tg.sync,
+              size: size,
+              iconSize: 18,
+            ),
+        ],
+      ),
+    );
+  }
+}
+
 final class _SourceControls extends StatelessWidget {
   const _SourceControls({
     required this.model,
     required this.localLibrary,
     required this.session,
-    this.embedded = false,
     this.compact = false,
   });
 
   final ShellController model;
   final LocalLibraryController? localLibrary;
   final MusicSession? session;
-  final bool embedded;
   final bool compact;
 
   @override
@@ -609,7 +671,8 @@ final class _SourceControls extends StatelessWidget {
         local != null && (local.scanning || local.error != null);
     final hasTelegramNotice =
         tg != null && telegramReady && (tg.syncing || tg.syncFailed);
-    final showDesktopActions = !compact;
+    final showDesktopActions =
+        !compact && model.section == LibrarySection.source;
 
     final actions = <Widget>[
       if (showDesktopActions && local != null) ...[
@@ -651,28 +714,20 @@ final class _SourceControls extends StatelessWidget {
             ),
         ] else
           TextButton.icon(
-            onPressed: () => showTelegramConnectDialog(context, tg),
+            onPressed: tg.stage == SessionStage.signingOut
+                ? null
+                : () => showTelegramConnectDialog(context, tg),
             icon: const Icon(Icons.chat_bubble_outline_rounded, size: 18),
             label: Text(l10n.connectTelegram),
           ),
     ];
 
-    if (actions.isEmpty &&
-        model.hasSources &&
-        !hasLocalNotice &&
-        !hasTelegramNotice) {
+    if (actions.isEmpty && !hasLocalNotice && !hasTelegramNotice) {
       return const SizedBox.shrink();
     }
 
     return Padding(
-      padding: embedded
-          ? const EdgeInsets.only(bottom: SoneSpace.md)
-          : const EdgeInsets.fromLTRB(
-              SoneSpace.xl,
-              SoneSpace.md,
-              SoneSpace.xl,
-              0,
-            ),
+      padding: const EdgeInsets.only(top: SoneSpace.sm),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -683,8 +738,6 @@ final class _SourceControls extends StatelessWidget {
               crossAxisAlignment: WrapCrossAlignment.center,
               children: actions,
             ),
-          if (!model.hasSources)
-            Text(l10n.noSourceSelected, style: SoneType.metadata),
           if (local != null) LocalSyncNotice(localLibrary: local),
           if (tg != null && telegramReady) SyncNotice(session: tg),
         ],

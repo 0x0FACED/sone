@@ -95,6 +95,19 @@ previously saved pages. The downloader resolves each message via its source
 identity and hands off a complete local file. The shell observes playback
 snapshots and has no independent real queue or playback clock.
 
+The code prompt carries Telegram's delivery method and resend deadline, not
+the phone number or verification code. Submitting and resending are serialized
+through the same pending prompt. After a successful resend the adapter waits
+for TDLib to publish the new authorization state.
+
+Changing the phone number sends a new authorization request on the same TDLib
+client, without reopening a database that may restore the old challenge.
+API credentials may be replaced explicitly before signing in; this keeps the
+profile encryption key. After sign-out, Sone waits for TDLib to report `Closed`
+before releasing the profile. The next sign-in reuses the keyring entry, loads
+only the signed-in account's catalog, and does not restore Telegram entries
+from the previous playback queue.
+
 Scope: one selected Telegram source, background scans from the start (no
 resumable cursor), session-local favorites and recent history. Queue edits,
 shuffle and repeat are shared with MPRIS; no bounded cache or live change
@@ -107,6 +120,43 @@ Android, Windows and macOS; the Telegram session remains Linux-only.
 
 The [release workflow](DEVELOPMENT.md#ci-и-выпуск-релизов) targets these four
 platforms and builds the default app, not the diagnostic entrypoint.
+
+### Audio focus, output loss and media keys
+
+Android uses [`audio_session`](https://pub.dev/packages/audio_session/versions/0.2.4)
+for music audio focus and `AUDIO_BECOMING_NOISY`.
+[`audio_service`](https://pub.dev/packages/audio_service/versions/0.18.19)
+publishes the media session. Both packages are MIT. On Android 15+
+a background media command publishes an intent to play as **buffering** with
+speed zero and waits for the foreground service to acknowledge it before
+requesting focus. Only a granted request can start the engine; paused
+playback does not keep a foreground service active. Focus and output loss
+pause the same controller without automatic resume.
+
+On Linux, Sone observes the output carrying its mpv stream through `pactl`
+events or a native `pw-dump` monitor. It pauses only when that output or its
+active port disappears, not when another device disconnects or when the
+stream moves between healthy outputs. MPRIS advertises the controller
+state; the compositor or keyboard daemon chooses which player receives
+global media keys.
+
+### GitHub release updates
+
+The application-owned update controller checks once when Settings opens,
+with a manual recheck action. It reads installed package metadata through
+[`package_info_plus`](https://pub.dev/packages/package_info_plus/versions/8.3.1)
+and uses [`url_launcher`](https://pub.dev/packages/url_launcher/versions/6.3.2)
+for validated GitHub release links (both BSD-3-Clause). It compares stable
+release tags; a build number alone does not make a new GitHub release.
+
+Portable desktop bundles are replaced manually. On Android an explicit
+download writes a bounded private partial file and verifies the GitHub
+asset size and SHA-256 using [`crypto`](https://pub.dev/packages/crypto/versions/3.0.8)
+(BSD-3-Clause). The native host checks the package, version and signer
+before offering the verified APK to the system installer. The digest
+checks transfer integrity against GitHub metadata; the installed signer
+is the independent continuity check. There are no embedded GitHub credentials
+or silent installs.
 
 ### Local catalog scans
 

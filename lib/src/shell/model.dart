@@ -112,6 +112,7 @@ final class ShellController extends ChangeNotifier {
   final _playlists = <String, Set<_TrackId>>{};
   final position = ValueNotifier(Duration.zero);
   List<ShellTrack> _visible = const [];
+  final _groupTracks = <(LibrarySection, String), List<ShellTrack>>{};
   List<ShellTrack> _upcoming = const [];
   ShellTrack? _current;
   _TrackId? _selectedId;
@@ -141,6 +142,19 @@ final class ShellController extends ChangeNotifier {
   String get query => _query;
   List<ShellTrack> get visibleTracks => _visible;
   List<ShellTrack> get allTracks => List.unmodifiable(_tracks);
+
+  List<ShellTrack> tracksInGroup(
+    LibrarySection section,
+    String value,
+  ) => _groupTracks.putIfAbsent((section, value), () {
+    final filtered = switch (section) {
+      LibrarySection.album => _tracks.where((track) => track.albumKey == value),
+      LibrarySection.artist => _tracks.where((track) => track.artist == value),
+      _ => throw ArgumentError.value(section, 'section', 'Not a track group'),
+    };
+    return List.unmodifiable(filtered);
+  });
+
   List<ShellTrack> get upcoming => _upcoming;
   List<String> get sources => _sources;
   SourceChat? get selectedChat => _source;
@@ -464,12 +478,14 @@ final class ShellController extends ChangeNotifier {
   void addToPlaylist(String playlist, ShellTrack track) =>
       addTracksToPlaylist(playlist, [track]);
 
-  void playTrack(ShellTrack track) {
-    _activePlaylistId = _section == LibrarySection.playlist
+  void playTrack(ShellTrack track, {List<ShellTrack>? groupTracks}) {
+    _activePlaylistId =
+        groupTracks == null && _section == LibrarySection.playlist
         ? _sectionValue
         : null;
-    final place = _visible.indexWhere((entry) => entry.id == track.id);
-    final entries = place < 0 ? [track] : _visible;
+    final tracks = groupTracks ?? _visible;
+    final place = tracks.indexWhere((entry) => entry.id == track.id);
+    final entries = place < 0 ? [track] : tracks;
     _run(
       _playback.setQueue(entries.map(_playable), index: place < 0 ? 0 : place),
     );
@@ -587,10 +603,7 @@ final class ShellController extends ChangeNotifier {
 
     if (sessionReset) {
       _favorites.removeWhere((_, track) => !track._track.isLocal);
-      if (_current != null && !_current!._track.isLocal) {
-        _selectedId = null;
-        _run(_playback.setQueue(const []));
-      }
+      _run(_playback.removeTracksWhere((track) => !track.isLocal));
     }
 
     _localFolders = nextFolders;
@@ -630,6 +643,7 @@ final class ShellController extends ChangeNotifier {
       for (final track in _localCatalog) _project(track),
       for (final track in _telegramCatalog) _project(track),
     ];
+    _groupTracks.clear();
     _refreshVisible();
     if (sessionReset) _readPlayback(_playback.state);
     if (notify) notifyListeners();
@@ -657,7 +671,6 @@ final class ShellController extends ChangeNotifier {
 
   void _readPlayback(PlaybackSnapshot state, {bool initial = false}) {
     if (!initial &&
-        _localLibrary == null &&
         _session != null &&
         !_sessionReady &&
         !identical(state, _playback.state)) {
@@ -700,15 +713,22 @@ final class ShellController extends ChangeNotifier {
 
   void _refreshVisible() {
     final value = _sectionValue;
+    if (value != null &&
+        (_section == LibrarySection.album ||
+            _section == LibrarySection.artist)) {
+      _visible = tracksInGroup(_section, value);
+      return;
+    }
     final filtered = switch (_section) {
       LibrarySection.library => _matchingTracks(_query),
       LibrarySection.favorites => _favorites.values,
       LibrarySection.source => _tracks.where((track) => track.source == value),
       LibrarySection.playlist =>
         value == null ? const <ShellTrack>[] : playlistTracks(value),
-      LibrarySection.album => _tracks.where((track) => track.albumKey == value),
-      LibrarySection.artist => _tracks.where((track) => track.artist == value),
-      LibrarySection.search || LibrarySection.settings => const <ShellTrack>[],
+      LibrarySection.album ||
+      LibrarySection.artist ||
+      LibrarySection.search ||
+      LibrarySection.settings => const <ShellTrack>[],
     };
     _visible = List.unmodifiable(filtered);
   }

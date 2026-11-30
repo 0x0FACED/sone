@@ -323,6 +323,7 @@ final class TrackArtwork extends StatefulWidget {
     this.radius = SoneRadius.artwork,
     this.priority = false,
     this.precacheHiRes = false,
+    this.crossfade = false,
     super.key,
   });
 
@@ -336,6 +337,9 @@ final class TrackArtwork extends StatefulWidget {
   final bool priority;
   final bool precacheHiRes;
 
+  /// Animates cover changes in the player, unless reduced motion is enabled.
+  final bool crossfade;
+
   @override
   State<TrackArtwork> createState() => _TrackArtworkState();
 }
@@ -345,6 +349,8 @@ final class _CancelToken {
 }
 
 final class _TrackArtworkState extends State<TrackArtwork> {
+  static const _crossfadeDuration = Duration(milliseconds: 180);
+
   Uint8List? _bytes;
   String? _loadedKey;
   String? _precachedKey;
@@ -353,7 +359,7 @@ final class _TrackArtworkState extends State<TrackArtwork> {
   RemoteArtworkResolver? _resolver;
   bool _lastRemoteEnabled = false;
   int _lastArtworkRevision = 0;
-  int _remoteEpoch = 0;
+  int _artworkEpoch = 0;
 
   @override
   void didChangeDependencies() {
@@ -367,7 +373,7 @@ final class _TrackArtworkState extends State<TrackArtwork> {
     _resolver = resolver;
     _lastRemoteEnabled = enabled;
     _lastArtworkRevision = artworkRevision;
-    if (_loadedKey == null ||
+    if (_artworkEpoch == 0 ||
         resolverChanged ||
         artworkRevised ||
         (reenabled && _bytes == null)) {
@@ -396,7 +402,6 @@ final class _TrackArtworkState extends State<TrackArtwork> {
 
   @override
   void dispose() {
-    _remoteEpoch++;
     _cancelRemote();
     _releaseRequest();
     super.dispose();
@@ -428,11 +433,10 @@ final class _TrackArtworkState extends State<TrackArtwork> {
     }
   }
 
-  String _trackIdentity() =>
-      '${widget.localPath ?? ''}\u0000${widget.artist}\u0000${widget.album}\u0000${widget.title}';
-
   void _syncArtwork() {
-    final identity = _trackIdentity();
+    final epoch = ++_artworkEpoch;
+    _bytes = null;
+    _loadedKey = null;
     final path = widget.localPath;
     if (path != null) {
       final cached = _ArtworkCache.peek(path);
@@ -443,46 +447,36 @@ final class _TrackArtworkState extends State<TrackArtwork> {
           return;
         }
         // Embedded art absent: fall through to remote metadata lookup if eligible.
-        _bytes = null;
-        _loadedKey = identity;
-        _tryRemoteFallback(identity);
+        _tryRemoteFallback(epoch);
         return;
       }
       if (_resolver?.hasCustomArtwork(path) ?? false) {
-        _bytes = null;
-        _loadedKey = identity;
-        unawaited(_awaitCustomArtwork(identity, path, _resolver!));
+        unawaited(_awaitCustomArtwork(epoch, path, _resolver!));
         return;
       }
       if (_resolver?.isKnownNoEmbedded(path) ?? false) {
         _ArtworkCache.store(path, null);
-        _bytes = null;
-        _loadedKey = identity;
-        _tryRemoteFallback(identity);
+        _tryRemoteFallback(epoch);
         return;
       }
-      _bytes = null;
-      _loadedKey = identity;
       final request = _ArtworkCache.acquire(path, priority: widget.priority);
       _request = request;
       if (request != null) {
-        unawaited(_awaitLocalRequest(identity, path, request));
+        unawaited(_awaitLocalRequest(epoch, path, request));
       }
       return;
     }
 
-    _bytes = null;
-    _loadedKey = identity;
-    _tryRemoteFallback(identity);
+    _tryRemoteFallback(epoch);
   }
 
   Future<void> _awaitCustomArtwork(
-    String identity,
+    int epoch,
     String path,
     RemoteArtworkResolver resolver,
   ) async {
     final custom = await resolver.readCustomArtwork(path);
-    if (!mounted || _trackIdentity() != identity) return;
+    if (!mounted || epoch != _artworkEpoch) return;
     if (custom != null) {
       _ArtworkCache.store(path, custom);
       setState(() {
@@ -494,24 +488,24 @@ final class _TrackArtworkState extends State<TrackArtwork> {
     }
     if (resolver.isKnownNoEmbedded(path)) {
       _ArtworkCache.store(path, null);
-      _tryRemoteFallback(identity, notify: true);
+      _tryRemoteFallback(epoch, notify: true);
       return;
     }
     final request = _ArtworkCache.acquire(path, priority: widget.priority);
     _request = request;
     if (request != null) {
-      unawaited(_awaitLocalRequest(identity, path, request));
+      unawaited(_awaitLocalRequest(epoch, path, request));
     }
   }
 
   Future<void> _awaitLocalRequest(
-    String identity,
+    int epoch,
     String path,
     _ArtworkRequest request,
   ) async {
     final bytes = await request.completer.future;
+    if (!mounted || epoch != _artworkEpoch) return;
     _resolver?.markEmbeddedResult(path, hasEmbedded: bytes != null);
-    if (!mounted || _trackIdentity() != identity) return;
     _request = null;
     _ArtworkCache.release(request);
     if (bytes != null) {
@@ -523,10 +517,10 @@ final class _TrackArtworkState extends State<TrackArtwork> {
       return;
     }
     // Only query remote artwork when the track has no embedded cover.
-    _tryRemoteFallback(identity, notify: true);
+    _tryRemoteFallback(epoch, notify: true);
   }
 
-  void _tryRemoteFallback(String identity, {bool notify = false}) {
+  void _tryRemoteFallback(int epoch, {bool notify = false}) {
     final resolver = _resolver;
     if (resolver == null) return;
     final remoteKey = RemoteArtworkStore.buildCacheKey(
@@ -550,14 +544,12 @@ final class _TrackArtworkState extends State<TrackArtwork> {
       }
       return;
     }
-    final epoch = ++_remoteEpoch;
     final token = _CancelToken();
     _remoteToken = token;
-    unawaited(_awaitRemoteLookup(identity, fullKey, resolver, epoch, token));
+    unawaited(_awaitRemoteLookup(fullKey, resolver, epoch, token));
   }
 
   Future<void> _awaitRemoteLookup(
-    String identity,
     String fullKey,
     RemoteArtworkResolver resolver,
     int epoch,
@@ -570,12 +562,7 @@ final class _TrackArtworkState extends State<TrackArtwork> {
       priority: widget.priority,
       isCancelled: () => token.cancelled,
     );
-    if (!mounted ||
-        token.cancelled ||
-        epoch != _remoteEpoch ||
-        _trackIdentity() != identity) {
-      return;
-    }
+    if (!mounted || token.cancelled || epoch != _artworkEpoch) return;
     if (bytes != null) {
       _ArtworkCache.store(fullKey, bytes);
       setState(() {
@@ -588,7 +575,10 @@ final class _TrackArtworkState extends State<TrackArtwork> {
 
   @override
   Widget build(BuildContext context) {
+    final animate =
+        widget.crossfade && !MediaQuery.disableAnimationsOf(context);
     final placeholder = CustomPaint(
+      key: animate ? ValueKey(widget.artwork) : null,
       painter: _CoverPainter(widget.artwork),
       child: const SizedBox.expand(),
     );
@@ -602,22 +592,34 @@ final class _TrackArtworkState extends State<TrackArtwork> {
       final provider = _ArtworkCache.providerFor(cacheKey, bytes, cacheWidth);
       final fallback = _ArtworkCache.fallbackProviderFor(cacheKey, cacheWidth);
       visual = Image(
+        key: animate ? ValueKey(provider) : null,
         image: provider,
         fit: BoxFit.cover,
-        gaplessPlayback: true,
+        gaplessPlayback: !widget.crossfade,
         filterQuality: FilterQuality.medium,
         frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
-          if (wasSynchronouslyLoaded || frame != null) return child;
-          if (fallback != null) {
-            return Image(
+          if (wasSynchronouslyLoaded) return child;
+          final Widget shown;
+          if (frame != null) {
+            shown = child;
+          } else if (fallback != null) {
+            shown = Image(
               image: fallback,
               fit: BoxFit.cover,
               filterQuality: FilterQuality.medium,
               frameBuilder: (_, innerChild, innerFrame, innerSync) =>
                   innerSync || innerFrame != null ? innerChild : placeholder,
             );
+          } else {
+            shown = placeholder;
           }
-          return placeholder;
+          if (!animate) return shown;
+          // A slow decode can outlast the cover change. Fade its first frame
+          // in as well, rather than abruptly replacing the preview.
+          return AnimatedSwitcher(
+            duration: _crossfadeDuration,
+            child: KeyedSubtree(key: ValueKey(frame != null), child: shown),
+          );
         },
         errorBuilder: (context, error, stackTrace) => placeholder,
       );
@@ -629,7 +631,9 @@ final class _TrackArtworkState extends State<TrackArtwork> {
       child: ExcludeSemantics(
         child: ClipRRect(
           borderRadius: BorderRadius.circular(widget.radius),
-          child: visual,
+          child: animate
+              ? AnimatedSwitcher(duration: _crossfadeDuration, child: visual)
+              : visual,
         ),
       ),
     );

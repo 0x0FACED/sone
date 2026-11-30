@@ -6,12 +6,15 @@ import 'package:flutter/widgets.dart';
 
 import 'audio/media_kit_audio.dart';
 import 'local/local_library.dart';
+import 'platform/android_audio_focus.dart';
 import 'platform/android_media.dart';
 import 'platform/android_storage.dart';
+import 'platform/linux_audio_route.dart';
 import 'platform/mpris.dart';
 import 'playback.dart';
 import 'session/linux_session.dart';
 import 'shell/workspace.dart';
+import 'update/update_io.dart';
 
 const _androidStorageChannel = MethodChannel('dev.sone.sone/android_storage');
 
@@ -23,9 +26,11 @@ Future<bool> launchNativeApp() async {
       Platform.isMacOS;
   if (!supported) return false;
 
+  final androidFocus = Platform.isAndroid ? AndroidAudioFocus() : null;
   final playback = PlaybackController(
     MediaKitAudioEngine(deferInitialization: !Platform.isAndroid),
     advanceOnEnd: true,
+    focus: androidFocus,
   );
   final localLibrary = await LocalLibraryController.open(
     deleteSharedFiles: Platform.isAndroid ? requestAndroidAudioDeletion : null,
@@ -38,12 +43,15 @@ Future<bool> launchNativeApp() async {
 
   final linux = Platform.isLinux;
   final android = Platform.isAndroid;
+  final audioRoute = linux ? LinuxAudioRouteMonitor.start(playback) : null;
   runApp(
     SoneApp(
       playback: playback,
       localLibrary: localLibrary,
       session: linux ? LinuxMusicSession() : null,
       autoStartSession: linux && _hasSavedTelegramSession(),
+      updates: createNativeUpdateController(),
+      closeAudioRouteMonitor: audioRoute?.close,
       publishMediaControls: linux
           ? () async {
               final mpris = await MprisService.start(playback);
@@ -53,6 +61,7 @@ Future<bool> launchNativeApp() async {
           ? () async {
               final media = await AndroidMediaService.start(
                 playback,
+                focus: androidFocus!,
                 resolveArtwork: (track) =>
                     localLibrary.resolveTrackArtwork(track, priority: true),
                 artworkNotifier: localLibrary,

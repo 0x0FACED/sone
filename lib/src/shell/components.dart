@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -450,7 +451,14 @@ final class _SoneMarkPainter extends CustomPainter {
 
 /// Pushes a full-screen vertical slide sheet route with transparent backdrop so
 /// interactive drag-down dismissal reveals the screen underneath.
-Future<T?> openSoneSheetRoute<T>(BuildContext context, WidgetBuilder builder) {
+///
+/// [underlayHeaderHeight] leaves the top safe area and the measured underlay
+/// header outside the animation and scrim.
+Future<T?> openSoneSheetRoute<T>(
+  BuildContext context,
+  WidgetBuilder builder, {
+  double? underlayHeaderHeight,
+}) {
   return Navigator.of(context).push<T>(
     PageRouteBuilder<T>(
       opaque: false,
@@ -464,12 +472,22 @@ Future<T?> openSoneSheetRoute<T>(BuildContext context, WidgetBuilder builder) {
           curve: Curves.easeOutCubic,
           reverseCurve: Curves.easeInCubic,
         );
-        return SlideTransition(
+        final transition = SlideTransition(
           position: Tween<Offset>(
             begin: const Offset(0, 1),
             end: Offset.zero,
           ).animate(curve),
           child: child,
+        );
+        if (underlayHeaderHeight == null) return transition;
+        return SafeArea(
+          left: false,
+          right: false,
+          bottom: false,
+          child: Padding(
+            padding: EdgeInsets.only(top: underlayHeaderHeight),
+            child: ClipRect(child: transition),
+          ),
         );
       },
     ),
@@ -540,19 +558,53 @@ final class _SoneSwipeDismissSheetState extends State<SoneSwipeDismissSheet>
   }
 
   void _endSwipe(double velocityY) {
-    if (_dismissing) return;
+    if (_dismissing || _dragOffset == 0) return;
     final height = MediaQuery.sizeOf(context).height;
     final threshold = math.min(120.0, height * 0.18);
     if (_dragOffset > threshold || velocityY > 550) {
-      _dismissing = true;
-      Navigator.maybePop(context);
+      unawaited(_dismiss());
       return;
     }
+    _snapBack();
+  }
+
+  Future<void> _dismiss() async {
+    final route = ModalRoute.of(context);
+    _dismissing = true;
+    await Navigator.maybePop(context);
+    // A PopScope (such as active track selection) can consume the attempt.
+    if (!mounted || route?.isCurrent == false) return;
+    _dismissing = false;
+    _snapBack();
+  }
+
+  void _snapBack() {
     if (_dragOffset > 0) {
       _snapFrom = _dragOffset;
       _snapController.forward(from: 0);
     }
   }
+
+  Widget _swipeTarget({required Widget child, bool requireScrollTop = false}) =>
+      GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onVerticalDragStart: (_) => _beginSwipe(),
+        onVerticalDragUpdate: (details) {
+          final sc = widget.scrollController;
+          if (!requireScrollTop ||
+              !sc.hasClients ||
+              sc.offset <= 0.5 ||
+              _dragOffset > 0) {
+            _dragBy(details.delta.dy);
+          }
+        },
+        onVerticalDragEnd: (details) =>
+            _endSwipe(details.velocity.pixelsPerSecond.dy),
+        onVerticalDragCancel: () {
+          if (!_dismissing) _snapBack();
+        },
+        child: child,
+      );
 
   @override
   Widget build(BuildContext context) {
@@ -576,22 +628,11 @@ final class _SoneSwipeDismissSheetState extends State<SoneSwipeDismissSheet>
             child: Scaffold(
               backgroundColor: SonePalette.background,
               body: SafeArea(
-                child: GestureDetector(
-                  behavior: HitTestBehavior.translucent,
-                  onVerticalDragStart: (_) => _beginSwipe(),
-                  onVerticalDragUpdate: (details) {
-                    final sc = widget.scrollController;
-                    final atTop = !sc.hasClients || sc.offset <= 0.5;
-                    if (atTop || _dragOffset > 0) {
-                      _dragBy(details.delta.dy);
-                    }
-                  },
-                  onVerticalDragEnd: (details) =>
-                      _endSwipe(details.velocity.pixelsPerSecond.dy),
-                  onVerticalDragCancel: () => _endSwipe(0),
-                  child: Column(
-                    children: [
-                      Padding(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    _swipeTarget(
+                      child: Padding(
                         padding: EdgeInsets.fromLTRB(
                           SoneSpace.lg,
                           SoneSpace.sm,
@@ -625,7 +666,10 @@ final class _SoneSwipeDismissSheetState extends State<SoneSwipeDismissSheet>
                           ],
                         ),
                       ),
-                      Expanded(
+                    ),
+                    Expanded(
+                      child: _swipeTarget(
+                        requireScrollTop: true,
                         child: Stack(
                           fit: StackFit.expand,
                           children: [
@@ -652,8 +696,8 @@ final class _SoneSwipeDismissSheetState extends State<SoneSwipeDismissSheet>
                           ],
                         ),
                       ),
-                    ],
-                  ),
+                    ),
+                  ],
                 ),
               ),
             ),

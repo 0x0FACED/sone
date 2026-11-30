@@ -108,7 +108,9 @@ Future<void> _telegram(
     });
     try {
       if (terminal.closed) return;
-      await telegram.authorize(terminal.authInput);
+      await telegram.authorize(
+        (prompt) async => SubmitAuthValue(await terminal.authInput(prompt)),
+      );
       final accountId = await telegram.accountId();
       stdout.writeln('Telegram: вход выполнен.');
       final catalog = Catalog.open(profile.catalogPath);
