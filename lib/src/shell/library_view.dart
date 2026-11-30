@@ -53,6 +53,154 @@ class _LibraryViewState extends State<LibraryView> {
   bool? _prewarmCompact;
   Object? _prewarmResolver;
   double? _prewarmDpr;
+  final _selectionFocus = FocusNode(debugLabel: 'Local library selection');
+  final _selectedTracks = <String, ShellTrack>{};
+  bool _selectionMode = false;
+  bool _deletionPending = false;
+  bool _deletingFiles = false;
+  int _selectionGeneration = 0;
+  (LibrarySection, String?, CollectionMode, String)? _selectionScope;
+
+  (LibrarySection, String?, CollectionMode, String) get _currentScope => (
+    widget.model.section,
+    widget.model.sectionValue,
+    widget.model.mode,
+    widget.model.query,
+  );
+
+  void _startSelection(ShellTrack track) {
+    if (_deletionPending || !widget.model.canRemoveLocalTrack(track)) return;
+    setState(() {
+      _selectionMode = true;
+      _selectionScope = _currentScope;
+      _selectedTracks[track.localPath!] = track;
+    });
+    _selectionFocus.requestFocus();
+  }
+
+  void _toggleSelection(ShellTrack track) {
+    if (_deletionPending || !widget.model.canRemoveLocalTrack(track)) return;
+    final path = track.localPath!;
+    setState(() {
+      if (_selectedTracks.remove(path) == null) {
+        _selectedTracks[path] = track;
+      }
+    });
+  }
+
+  void _cancelSelection() {
+    setState(() {
+      _selectionGeneration++;
+      _selectionMode = false;
+      _selectionScope = null;
+      _selectedTracks.clear();
+    });
+  }
+
+  void _removeSelectedTracks() {
+    if (_deletionPending || _selectedTracks.isEmpty) return;
+    final paths = _selectedTracks.keys.toSet();
+    final message = AppLocalizations.of(
+      context,
+    ).localTracksRemoved(paths.length);
+    _cancelSelection();
+    widget.model.removeLocalTracks(paths);
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  Future<void> _deleteSelectedTracks() async {
+    if (_deletionPending || _selectedTracks.isEmpty) return;
+    final model = widget.model;
+    final paths = _selectedTracks.keys.toSet();
+    final generation = _selectionGeneration;
+    final l10n = AppLocalizations.of(context);
+    setState(() => _deletionPending = true);
+    var answered = false;
+    try {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        requestFocus: true,
+        builder: (dialogContext) {
+          void answer(bool value) {
+            if (answered) return;
+            answered = true;
+            Navigator.of(dialogContext).pop(value);
+          }
+
+          return AlertDialog(
+            key: const ValueKey('delete-local-files-confirmation'),
+            title: Text(l10n.deleteLocalFilesTitle(paths.length)),
+            content: Text(l10n.deleteLocalFilesWarning),
+            actions: [
+              TextButton(
+                key: const ValueKey('cancel-delete-local-files'),
+                autofocus: true,
+                style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
+                onPressed: () => answer(false),
+                child: Text(l10n.cancelAction),
+              ),
+              TextButton(
+                key: const ValueKey('confirm-delete-local-files'),
+                onPressed: () => answer(true),
+                style: TextButton.styleFrom(
+                  foregroundColor: Theme.of(dialogContext).colorScheme.error,
+                  minimumSize: const Size(48, 48),
+                ),
+                child: Text(l10n.deleteFromDevice),
+              ),
+            ],
+          );
+        },
+      );
+      if (!mounted ||
+          confirmed != true ||
+          !identical(model, widget.model) ||
+          !_selectionMode ||
+          generation != _selectionGeneration ||
+          !paths.every(_selectedTracks.containsKey)) {
+        return;
+      }
+      setState(() => _deletingFiles = true);
+      ({int deleted, int failed})? result;
+      try {
+        result = await model.deleteLocalFiles(paths);
+      } catch (_) {
+        // A failed operation must never be presented as successful deletion.
+      }
+      if (!mounted || !identical(model, widget.model)) return;
+      if (generation == _selectionGeneration && _selectionMode) {
+        setState(() {
+          _selectedTracks.removeWhere(
+            (_, track) => !model.canRemoveLocalTrack(track),
+          );
+        });
+        if (_selectedTracks.isEmpty) _cancelSelection();
+      }
+      final message = result == null
+          ? l10n.localFilesDeleteError
+          : [
+              if (result.deleted > 0) l10n.localFilesDeleted(result.deleted),
+              if (result.failed > 0) l10n.localFilesDeleteFailed(result.failed),
+            ].join(' ');
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(message),
+          duration: Duration(
+            seconds: result == null || result.failed > 0 ? 8 : 4,
+          ),
+        ),
+      );
+    } finally {
+      if (mounted) {
+        setState(() {
+          _deletionPending = false;
+          _deletingFiles = false;
+        });
+      }
+    }
+  }
 
   FocusNode get _searchFocus =>
       widget.searchFocus ??
@@ -74,6 +222,18 @@ class _LibraryViewState extends State<LibraryView> {
   @override
   void didUpdateWidget(covariant LibraryView oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (_selectionMode) {
+      if (oldWidget.model != widget.model || _selectionScope != _currentScope) {
+        _selectionGeneration++;
+        _selectionMode = false;
+        _selectionScope = null;
+        _selectedTracks.clear();
+      } else {
+        _selectedTracks.removeWhere(
+          (_, track) => !widget.model.canRemoveLocalTrack(track),
+        );
+      }
+    }
     if (oldWidget.searchFocus != widget.searchFocus) {
       _attachFocusListener();
     }
@@ -207,6 +367,7 @@ class _LibraryViewState extends State<LibraryView> {
     _listenedFocus?.removeListener(_onSearchFocusChanged);
     _ownedSearchFocus?.dispose();
     _searchText.dispose();
+    _selectionFocus.dispose();
     super.dispose();
   }
 
@@ -275,6 +436,47 @@ class _LibraryViewState extends State<LibraryView> {
 
   @override
   Widget build(BuildContext context) {
+    return PopScope(
+      canPop: !_selectionMode,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _selectionMode) _cancelSelection();
+      },
+      child: Focus(
+        focusNode: _selectionFocus,
+        skipTraversal: true,
+        onKeyEvent: (_, event) {
+          if (_selectionMode &&
+              event is KeyDownEvent &&
+              event.logicalKey == LogicalKeyboardKey.escape) {
+            _cancelSelection();
+            return KeyEventResult.handled;
+          }
+          return KeyEventResult.ignored;
+        },
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (_selectionMode)
+              _LibrarySelectionBar(
+                count: _selectedTracks.length,
+                compact: widget.compact,
+                deleting: _deletingFiles,
+                onRemove: _deletionPending || _selectedTracks.isEmpty
+                    ? null
+                    : _removeSelectedTracks,
+                onDelete: _deletionPending || _selectedTracks.isEmpty
+                    ? null
+                    : () => unawaited(_deleteSelectedTracks()),
+                onCancel: _deletingFiles ? null : _cancelSelection,
+              ),
+            Expanded(child: _buildList(context)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildList(BuildContext context) {
     final l10n = AppLocalizations.of(context);
     final model = widget.model;
     final compact = widget.compact;
@@ -585,6 +787,21 @@ class _LibraryViewState extends State<LibraryView> {
                             artistColumn: artistColumn,
                             timeColumn: timeColumn,
                             timeWidth: timeWidth,
+                            selectionMode: _selectionMode,
+                            checked: _selectedTracks.containsKey(
+                              track.localPath,
+                            ),
+                            onStartSelection:
+                                !_deletionPending &&
+                                    !isPlaylistDetail &&
+                                    model.canRemoveLocalTrack(track)
+                                ? () => _startSelection(track)
+                                : null,
+                            onToggleSelection:
+                                !_deletionPending &&
+                                    model.canRemoveLocalTrack(track)
+                                ? () => _toggleSelection(track)
+                                : null,
                             playlistId: isPlaylistDetail
                                 ? model.sectionValue
                                 : null,
@@ -695,6 +912,150 @@ class _LibraryViewState extends State<LibraryView> {
           ],
         );
       },
+    );
+  }
+}
+
+class _LibrarySelectionBar extends StatelessWidget {
+  const _LibrarySelectionBar({
+    required this.count,
+    required this.compact,
+    required this.deleting,
+    required this.onRemove,
+    required this.onDelete,
+    required this.onCancel,
+  });
+
+  final int count;
+  final bool compact, deleting;
+  final VoidCallback? onRemove, onDelete, onCancel;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final buttonStyle = TextButton.styleFrom(
+      minimumSize: const Size(48, 48),
+      padding: const EdgeInsets.symmetric(horizontal: SoneSpace.md),
+    );
+    return Material(
+      key: const ValueKey('local-library-selection'),
+      color: SonePalette.elevated,
+      child: SafeArea(
+        top: false,
+        bottom: false,
+        child: Padding(
+          padding: EdgeInsets.all(compact ? SoneSpace.md : SoneSpace.lg),
+          child: FocusTraversalGroup(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Semantics(
+                        liveRegion: true,
+                        child: Text(
+                          deleting
+                              ? l10n.deletingLocalFiles
+                              : l10n.localTracksSelected(count),
+                          style: SoneType.title,
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      key: const ValueKey('cancel-local-selection'),
+                      tooltip: l10n.cancelSelection,
+                      onPressed: onCancel,
+                      constraints: const BoxConstraints.tightFor(
+                        width: 48,
+                        height: 48,
+                      ),
+                      icon: const Icon(Icons.close_rounded),
+                    ),
+                  ],
+                ),
+                Text(l10n.localSelectionHint, style: SoneType.metadata),
+                const SizedBox(height: SoneSpace.sm),
+                LayoutBuilder(
+                  builder: (context, constraints) {
+                    final stack =
+                        constraints.maxWidth < 360 ||
+                        MediaQuery.textScalerOf(context).scale(14) > 21;
+                    final actionWidth = compact
+                        ? (stack
+                              ? constraints.maxWidth
+                              : (constraints.maxWidth - SoneSpace.sm) / 2)
+                        : null;
+                    return Wrap(
+                      spacing: SoneSpace.sm,
+                      runSpacing: SoneSpace.sm,
+                      children: [
+                        SizedBox(
+                          width: actionWidth,
+                          child: Tooltip(
+                            message: l10n.removeFromLibrary,
+                            child: FilledButton.icon(
+                              key: const ValueKey('remove-local-tracks'),
+                              onPressed: onRemove,
+                              style: buttonStyle,
+                              icon: const Icon(
+                                Icons.remove_circle_outline_rounded,
+                                size: 18,
+                              ),
+                              label: Text(
+                                compact
+                                    ? l10n.removeAction
+                                    : l10n.removeFromLibrary,
+                                textAlign: TextAlign.center,
+                              ),
+                            ),
+                          ),
+                        ),
+                        SizedBox(
+                          width: actionWidth,
+                          child: Tooltip(
+                            message: l10n.deleteFromDevice,
+                            child: OutlinedButton.icon(
+                              key: const ValueKey('delete-local-files'),
+                              onPressed: onDelete,
+                              style: buttonStyle.copyWith(
+                                foregroundColor:
+                                    WidgetStateProperty.resolveWith(
+                                      (states) =>
+                                          states.contains(WidgetState.disabled)
+                                          ? null
+                                          : Theme.of(context).colorScheme.error,
+                                    ),
+                              ),
+                              icon: deleting
+                                  ? const SizedBox.square(
+                                      dimension: 18,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                      ),
+                                    )
+                                  : const Icon(
+                                      Icons.delete_outline_rounded,
+                                      size: 18,
+                                    ),
+                              label: Text(
+                                compact
+                                    ? l10n.deleteFilesAction
+                                    : l10n.deleteFromDevice,
+                                textAlign: TextAlign.center,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    );
+                  },
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 }
@@ -880,6 +1241,10 @@ class LibraryTrackRow extends StatefulWidget {
     required this.timeWidth,
     this.playlistId,
     this.onPlay,
+    this.selectionMode = false,
+    this.checked = false,
+    this.onStartSelection,
+    this.onToggleSelection,
     super.key,
   });
 
@@ -889,6 +1254,8 @@ class LibraryTrackRow extends StatefulWidget {
   final double timeWidth;
   final String? playlistId;
   final VoidCallback? onPlay;
+  final bool selectionMode, checked;
+  final VoidCallback? onStartSelection, onToggleSelection;
 
   @override
   State<LibraryTrackRow> createState() => _LibraryTrackRowState();
@@ -902,6 +1269,7 @@ enum _TrackAction {
   playlist,
   removePlaylist,
   edit,
+  select,
 }
 
 class _LibraryTrackRowState extends State<LibraryTrackRow> {
@@ -912,12 +1280,35 @@ class _LibraryTrackRowState extends State<LibraryTrackRow> {
   bool _hover = false;
   bool _focus = false;
   DateTime? _lastTapAt;
+  final _rowFocus = FocusNode(debugLabel: 'Library track');
+
+  @override
+  void didUpdateWidget(covariant LibraryTrackRow oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.selectionMode != widget.selectionMode) _lastTapAt = null;
+  }
+
+  @override
+  void dispose() {
+    _rowFocus.dispose();
+    super.dispose();
+  }
+
+  void _startSelection() {
+    _lastTapAt = null;
+    widget.onStartSelection?.call();
+    _rowFocus.requestFocus();
+  }
 
   void _play() => widget.onPlay != null
       ? widget.onPlay!()
       : widget.model.playTrack(widget.track);
 
   void _playOrToggle() {
+    if (widget.selectionMode) {
+      widget.onToggleSelection?.call();
+      return;
+    }
     if (widget.current) {
       widget.model.togglePlayback();
     } else {
@@ -926,6 +1317,11 @@ class _LibraryTrackRowState extends State<LibraryTrackRow> {
   }
 
   void _handleTap() {
+    if (widget.selectionMode) {
+      _lastTapAt = null;
+      widget.onToggleSelection?.call();
+      return;
+    }
     if (widget.compact) {
       _playOrToggle();
       return;
@@ -946,6 +1342,7 @@ class _LibraryTrackRowState extends State<LibraryTrackRow> {
     BuildContext anchor, {
     Offset? globalPosition,
   }) async {
+    if (widget.selectionMode) return;
     final l10n = AppLocalizations.of(context);
     final model = widget.model;
     final track = widget.track;
@@ -1015,10 +1412,14 @@ class _LibraryTrackRowState extends State<LibraryTrackRow> {
           ),
         if (model.canEditTrack(track))
           item(_TrackAction.edit, Icons.edit_outlined, l10n.editTrack),
+        if (widget.onStartSelection != null)
+          item(_TrackAction.select, Icons.checklist_rounded, l10n.selectTracks),
       ],
     );
-    if (!mounted || action == null) return;
+    if (!mounted || action == null || widget.selectionMode) return;
     switch (action) {
+      case _TrackAction.select:
+        _startSelection();
       case _TrackAction.play:
         _playOrToggle();
       case _TrackAction.next:
@@ -1046,6 +1447,13 @@ class _LibraryTrackRowState extends State<LibraryTrackRow> {
     final compact = widget.compact;
     final cover = compact ? 44.0 : 40.0;
     final menuWidth = compact ? _compactMenuWidth : _menuWidth;
+    final canSelect = widget.onToggleSelection != null;
+    final selected = widget.selectionMode ? widget.checked : widget.selected;
+    final selectionLabel = widget.selectionMode && canSelect
+        ? (widget.checked
+              ? l10n.deselectLocalTrack(track.title)
+              : l10n.selectLocalTrack(track.title))
+        : null;
     const shape = BorderRadius.all(Radius.circular(SoneRadius.control));
     final foreground = widget.current
         ? SonePalette.accent
@@ -1054,13 +1462,12 @@ class _LibraryTrackRowState extends State<LibraryTrackRow> {
       track.title.isEmpty ? l10n.untitledTrack : track.title,
       maxLines: 1,
       overflow: TextOverflow.ellipsis,
-      style:
-          (widget.current || widget.selected ? SoneType.title : SoneType.body)
-              .copyWith(
-                color: foreground,
-                fontSize: compact ? 15 : 14,
-                height: 1.2,
-              ),
+      style: (widget.current || selected ? SoneType.title : SoneType.body)
+          .copyWith(
+            color: foreground,
+            fontSize: compact ? 15 : 14,
+            height: 1.2,
+          ),
     );
     final artist = Text(
       _artistName(l10n, track.artist),
@@ -1097,7 +1504,9 @@ class _LibraryTrackRowState extends State<LibraryTrackRow> {
         artist: widget.artistColumn ? artist : null,
         time: widget.timeColumn
             ? Text(
-                formatDuration(track.duration),
+                track.duration > Duration.zero
+                    ? formatDuration(track.duration)
+                    : '—',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: _timeStyle,
@@ -1108,8 +1517,14 @@ class _LibraryTrackRowState extends State<LibraryTrackRow> {
     );
 
     final inkRow = Semantics(
-      button: true,
-      selected: widget.selected,
+      button: !widget.selectionMode,
+      selected: selected,
+      checked: widget.selectionMode && canSelect ? widget.checked : null,
+      enabled: widget.selectionMode ? canSelect : null,
+      label: selectionLabel,
+      hint: !widget.selectionMode && widget.onStartSelection != null
+          ? l10n.selectLocalTrackHint
+          : null,
       value: widget.current
           ? (widget.model.isPlaying
                 ? l10n.currentlyPlaying
@@ -1117,37 +1532,41 @@ class _LibraryTrackRowState extends State<LibraryTrackRow> {
                 ? l10n.loadingAudio
                 : l10n.currentTrack)
           : null,
-      child: compact
-          ? InkWell(onTap: _handleTap, child: rowContent)
-          : CallbackShortcuts(
-              bindings: {
-                const SingleActivator(
-                  LogicalKeyboardKey.enter,
-                  includeRepeats: false,
-                ): _playOrToggle,
-                const SingleActivator(
-                  LogicalKeyboardKey.numpadEnter,
-                  includeRepeats: false,
-                ): _playOrToggle,
-                const SingleActivator(LogicalKeyboardKey.contextMenu): () =>
-                    _showActions(context),
-                const SingleActivator(
-                  LogicalKeyboardKey.f10,
-                  shift: true,
-                ): () =>
-                    _showActions(context),
-              },
-              child: InkWell(
-                onTap: _handleTap,
-                focusColor: SonePalette.hoverRowFocus,
-                hoverColor: Colors.transparent,
-                child: rowContent,
-              ),
-            ),
+      child: CallbackShortcuts(
+        bindings: {
+          if (widget.selectionMode)
+            const SingleActivator(
+              LogicalKeyboardKey.space,
+              includeRepeats: false,
+            ): _handleTap,
+          const SingleActivator(
+            LogicalKeyboardKey.enter,
+            includeRepeats: false,
+          ): _playOrToggle,
+          const SingleActivator(
+            LogicalKeyboardKey.numpadEnter,
+            includeRepeats: false,
+          ): _playOrToggle,
+          const SingleActivator(LogicalKeyboardKey.contextMenu): () =>
+              _showActions(context),
+          const SingleActivator(LogicalKeyboardKey.f10, shift: true): () =>
+              _showActions(context),
+        },
+        child: InkWell(
+          focusNode: _rowFocus,
+          onTap: widget.selectionMode && !canSelect ? null : _handleTap,
+          onLongPress: !widget.selectionMode && widget.onStartSelection != null
+              ? _startSelection
+              : null,
+          focusColor: SonePalette.hoverRowFocus,
+          hoverColor: Colors.transparent,
+          child: rowContent,
+        ),
+      ),
     );
 
     final surface = Material(
-      color: widget.selected
+      color: selected
           ? SonePalette.selected
           : (!compact && _hover ? SonePalette.hover : Colors.transparent),
       borderRadius: shape,
@@ -1166,7 +1585,7 @@ class _LibraryTrackRowState extends State<LibraryTrackRow> {
                 child: ColoredBox(color: SonePalette.accent),
               ),
             ),
-          if (!compact && (_hover || _focus))
+          if (!widget.selectionMode && !compact && (_hover || _focus))
             PositionedDirectional(
               start: _rowInset,
               top: 0,
@@ -1205,33 +1624,54 @@ class _LibraryTrackRowState extends State<LibraryTrackRow> {
                 ),
               ),
             ),
-          PositionedDirectional(
-            end: 0,
-            top: 0,
-            bottom: 0,
-            width: menuWidth,
-            child: Center(
-              child: Builder(
-                builder: (anchor) => SizedBox.square(
-                  dimension: menuWidth,
-                  child: IconButton(
-                    tooltip: l10n.trackActions,
-                    onPressed: () => _showActions(anchor),
-                    color: compact || _hover || _focus
-                        ? SonePalette.muted
-                        : SonePalette.dim,
-                    padding: EdgeInsets.zero,
-                    icon: Icon(
-                      compact
-                          ? Icons.more_vert_rounded
-                          : Icons.more_horiz_rounded,
-                      size: 19,
+          if (widget.selectionMode && canSelect)
+            PositionedDirectional(
+              end: 0,
+              top: 0,
+              bottom: 0,
+              width: menuWidth,
+              child: IgnorePointer(
+                child: ExcludeSemantics(
+                  child: Icon(
+                    widget.checked
+                        ? Icons.check_box_rounded
+                        : Icons.check_box_outline_blank_rounded,
+                    size: 22,
+                    color: widget.checked
+                        ? SonePalette.accent
+                        : SonePalette.muted,
+                  ),
+                ),
+              ),
+            )
+          else if (!widget.selectionMode)
+            PositionedDirectional(
+              end: 0,
+              top: 0,
+              bottom: 0,
+              width: menuWidth,
+              child: Center(
+                child: Builder(
+                  builder: (anchor) => SizedBox.square(
+                    dimension: menuWidth,
+                    child: IconButton(
+                      tooltip: l10n.trackActions,
+                      onPressed: () => _showActions(anchor),
+                      color: compact || _hover || _focus
+                          ? SonePalette.muted
+                          : SonePalette.dim,
+                      padding: EdgeInsets.zero,
+                      icon: Icon(
+                        compact
+                            ? Icons.more_vert_rounded
+                            : Icons.more_horiz_rounded,
+                        size: 19,
+                      ),
                     ),
                   ),
                 ),
               ),
             ),
-          ),
         ],
       ),
     );

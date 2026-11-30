@@ -1,9 +1,11 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sone/src/local/audio_metadata.dart';
 import 'package:sone/src/local/local_library.dart';
+import 'package:sqlite3/sqlite3.dart';
 
 void main() {
   late Directory tempDir;
@@ -127,6 +129,445 @@ void main() {
         ],
       );
       expect(reopened.folders, isEmpty);
+      await reopened.close();
+    },
+  );
+
+  test(
+    'removes catalog tracks without deleting files or user data and restores on explicit rescan',
+    () async {
+      final file = File('${musicDir.path}/song.mp3')
+        ..writeAsStringSync('audio');
+      final png = Uint8List.fromList([
+        0x89,
+        0x50,
+        0x4E,
+        0x47,
+        0x0D,
+        0x0A,
+        0x1A,
+        0x0A,
+        ...List<int>.filled(300, 0x11),
+      ]);
+      var reads = 0;
+      Future<AudioMetadata> parse(String _) async {
+        reads++;
+        return const AudioMetadata(
+          title: 'Song',
+          artist: 'Artist',
+          album: 'Album',
+          duration: Duration(seconds: 45),
+        );
+      }
+
+      final library = await LocalLibraryController.open(
+        databasePath: dbPath,
+        defaultFolders: [
+          LocalFolder(path: musicDir.path, label: 'Music', addedAtMs: 0),
+        ],
+        readMetadata: parse,
+      );
+      await library.rescan();
+      final original = library.tracks.single;
+      final playlist = library.createPlaylist(
+        'Favorites',
+        initialTrackKey: file.path,
+      )!;
+      await library.updateTrackMetadata(
+        path: file.path,
+        title: 'My Song',
+        artist: 'My Artist',
+        artworkBytes: png,
+      );
+      library.markEmbeddedResult(file.path, hasEmbedded: false);
+
+      library.removeTracks({file.path, '${musicDir.path}/not-indexed.mp3'});
+      expect(library.tracks, isEmpty);
+      expect(library.folders, hasLength(1));
+      expect(file.readAsStringSync(), 'audio');
+      expect(library.userPlaylists.single.trackKeys, [file.path]);
+      expect(library.hasCustomArtwork(file.path), isTrue);
+      expect(await library.readCustomArtwork(file.path), png);
+      expect(library.isKnownNoEmbedded(file.path), isTrue);
+      await library.rescan(restoreRemoved: false);
+      expect(library.tracks, isEmpty);
+      expect(reads, 1);
+      await library.close();
+
+      final reopened = await LocalLibraryController.open(
+        databasePath: dbPath,
+        defaultFolders: const [],
+        readMetadata: parse,
+      );
+      expect(reopened.tracks, isEmpty);
+      await reopened.rescan(restoreRemoved: false);
+      expect(reopened.tracks, isEmpty);
+      expect(reads, 1);
+      expect(reopened.userPlaylists.single.id, playlist.id);
+      expect(reopened.userPlaylists.single.trackKeys, [file.path]);
+      expect(await reopened.readCustomArtwork(file.path), png);
+
+      await reopened.rescan();
+      expect(reads, 2);
+      expect(reopened.tracks.single.localPath, file.path);
+      expect(reopened.tracks.single.chatId, original.chatId);
+      expect(reopened.tracks.single.messageId, original.messageId);
+      expect(reopened.tracks.single.title, 'My Song');
+      expect(reopened.tracks.single.artist, 'My Artist');
+      expect(await reopened.readCustomArtwork(file.path), png);
+      expect(reopened.userPlaylists.single.trackKeys, [file.path]);
+      await reopened.close();
+    },
+  );
+
+  test('deletes only selected indexed files and leaves no exclusion', () async {
+    final selected = File('${musicDir.path}/selected.ogg')
+      ..writeAsStringSync('selected');
+    final changed = File('${musicDir.path}/changed.ogg')
+      ..writeAsStringSync('old');
+    final outside = File('${extraDir.path}/outside.ogg')
+      ..writeAsStringSync('outside');
+    final library = LocalLibraryController.openSync(
+      databasePath: dbPath,
+      defaultFolders: [
+        LocalFolder(path: musicDir.path, label: 'Music', addedAtMs: 0),
+      ],
+    );
+    addTearDown(library.close);
+    await library.rescan();
+    changed.writeAsStringSync('replaced after the scan');
+
+    expect(
+      await library.deleteLocalFiles({
+        selected.path,
+        changed.path,
+        outside.path,
+      }),
+      (deleted: 1, failed: 2),
+    );
+    expect(selected.existsSync(), isFalse);
+    expect(changed.readAsStringSync(), 'replaced after the scan');
+    expect(outside.readAsStringSync(), 'outside');
+    expect(library.tracks.single.localPath, changed.path);
+
+    await library.rescan();
+    expect(library.tracks.single.localPath, changed.path);
+    selected.writeAsStringSync('a new file at the same path');
+    await library.rescan(restoreRemoved: false);
+    expect(
+      library.tracks.map((track) => track.localPath),
+      unorderedEquals([changed.path, selected.path]),
+    );
+  });
+
+  test('re-reads missing durations saved by the previous app', () async {
+    final voice = File('${musicDir.path}/voice.ogg')
+      ..writeAsStringSync('audio');
+    final library = LocalLibraryController.openSync(
+      databasePath: dbPath,
+      defaultFolders: [
+        LocalFolder(path: musicDir.path, label: 'Music', addedAtMs: 0),
+      ],
+    );
+    await library.rescan();
+    await library.close();
+    final db = sqlite3.open(dbPath);
+    db.execute('UPDATE local_track SET duration_revision = 1 WHERE path = ?', [
+      voice.path,
+    ]);
+    db.dispose();
+
+    final reopened = LocalLibraryController.openSync(
+      databasePath: dbPath,
+      readMetadata: (_) async => const AudioMetadata(
+        title: 'voice',
+        artist: '',
+        album: '',
+        duration: Duration(seconds: 97),
+      ),
+    );
+    addTearDown(reopened.close);
+    expect(reopened.tracks.single.duration, Duration.zero);
+    await reopened.rescan(restoreRemoved: false);
+    expect(reopened.tracks.single.duration, const Duration(seconds: 97));
+  });
+
+  test('removal wins over an in-flight metadata scan', () async {
+    final file = File('${musicDir.path}/song.mp3')..writeAsStringSync('a');
+    final reading = Completer<void>();
+    final release = Completer<void>();
+    var reads = 0;
+    final library = await LocalLibraryController.open(
+      databasePath: dbPath,
+      defaultFolders: [
+        LocalFolder(path: musicDir.path, label: 'Music', addedAtMs: 0),
+      ],
+      readMetadata: (_) async {
+        reads++;
+        if (reads == 2) {
+          reading.complete();
+          await release.future;
+        }
+        return const AudioMetadata(
+          title: 'Song',
+          artist: 'Artist',
+          album: '',
+          duration: Duration(seconds: 45),
+        );
+      },
+    );
+    await library.rescan();
+    file.writeAsStringSync('changed');
+    final scan = library.rescan();
+    await reading.future;
+    library.removeTracks({file.path});
+    release.complete();
+    await scan;
+
+    expect(library.tracks, isEmpty);
+    expect(reads, 2);
+    expect(file.readAsStringSync(), 'changed');
+    await library.rescan(restoreRemoved: false);
+    expect(library.tracks, isEmpty);
+    await library.rescan();
+    expect(library.tracks.single.localPath, file.path);
+    expect(reads, 3);
+    await library.close();
+  });
+
+  test(
+    'explicit rescan restores entries during an active background scan',
+    () async {
+      final removed = File('${musicDir.path}/removed.mp3')
+        ..writeAsStringSync('a');
+      final other = File('${musicDir.path}/other.mp3')..writeAsStringSync('b');
+      final reading = Completer<void>();
+      final release = Completer<void>();
+      var block = false;
+      final library = await LocalLibraryController.open(
+        databasePath: dbPath,
+        defaultFolders: [
+          LocalFolder(path: musicDir.path, label: 'Music', addedAtMs: 0),
+        ],
+        readMetadata: (path) async {
+          if (block && path == other.path) {
+            block = false;
+            reading.complete();
+            await release.future;
+          }
+          return AudioMetadata(
+            title: path,
+            artist: '',
+            album: '',
+            duration: const Duration(seconds: 45),
+          );
+        },
+      );
+      await library.rescan();
+      library.removeTracks({removed.path});
+      other.writeAsStringSync('changed');
+      block = true;
+      final background = library.rescan(restoreRemoved: false);
+      await reading.future;
+      final explicit = library.rescan();
+      final coalesced = library.rescan();
+      expect(identical(explicit, coalesced), isTrue);
+      release.complete();
+      await Future.wait([background, explicit, coalesced]);
+      expect(
+        library.tracks.map((track) => track.localPath),
+        unorderedEquals([removed.path, other.path]),
+      );
+      await library.close();
+    },
+  );
+
+  test(
+    'refreshes unchanged legacy durations once without replacing user data',
+    () async {
+      final file = File('${musicDir.path}/legacy.mp3')
+        ..writeAsStringSync('audio');
+      final unavailableFolder = '${tempDir.path}/unavailable';
+      final unavailablePath = '$unavailableFolder/offline.mp3';
+      final db = sqlite3.open(dbPath);
+      db.execute('''
+      CREATE TABLE local_folder (
+        path TEXT PRIMARY KEY, label TEXT NOT NULL, added_at INTEGER NOT NULL
+      );
+      CREATE TABLE local_track (
+        path TEXT PRIMARY KEY,
+        folder_path TEXT NOT NULL REFERENCES local_folder(path) ON DELETE CASCADE,
+        mtime_ms INTEGER NOT NULL, size INTEGER NOT NULL,
+        title TEXT NOT NULL, artist TEXT NOT NULL, album TEXT NOT NULL,
+        duration_us INTEGER NOT NULL
+      );
+    ''');
+      db.execute('INSERT INTO local_folder VALUES (?, ?, 0)', [
+        musicDir.path,
+        'Music',
+      ]);
+      db.execute('INSERT INTO local_folder VALUES (?, ?, 1)', [
+        unavailableFolder,
+        'Offline',
+      ]);
+      final stat = file.statSync();
+      db.execute('INSERT INTO local_track VALUES (?, ?, ?, ?, ?, ?, ?, ?)', [
+        file.path,
+        musicDir.path,
+        stat.modified.millisecondsSinceEpoch,
+        stat.size,
+        'Original Title',
+        'Original Artist',
+        'Original Album',
+        const Duration(seconds: 7673).inMicroseconds,
+      ]);
+      db.execute('INSERT INTO local_track VALUES (?, ?, 0, 1, ?, ?, ?, ?)', [
+        unavailablePath,
+        unavailableFolder,
+        'Offline',
+        '',
+        '',
+        const Duration(seconds: 100).inMicroseconds,
+      ]);
+      db.dispose();
+
+      var reads = 0;
+      Future<AudioMetadata> parse(String path) async {
+        reads++;
+        expect(path, file.path);
+        return const AudioMetadata(
+          title: 'Reader Title',
+          artist: 'Reader Artist',
+          album: 'Reader Album',
+          duration: Duration(milliseconds: 380400),
+        );
+      }
+
+      final library = await LocalLibraryController.open(
+        databasePath: dbPath,
+        defaultFolders: const [],
+        readMetadata: parse,
+      );
+      final original = library.tracks.firstWhere(
+        (track) => track.localPath == file.path,
+      );
+      final png = Uint8List.fromList([
+        0x89,
+        0x50,
+        0x4E,
+        0x47,
+        0x0D,
+        0x0A,
+        0x1A,
+        0x0A,
+        ...List<int>.filled(300, 0x11),
+      ]);
+      await library.updateTrackMetadata(
+        path: file.path,
+        title: 'My Title',
+        artist: 'My Artist',
+        artworkBytes: png,
+      );
+      library.markEmbeddedResult(file.path, hasEmbedded: false);
+      library.createPlaylist('Saved', initialTrackKey: file.path);
+      await library.rescan(restoreRemoved: false);
+      final refreshed = library.tracks.firstWhere(
+        (track) => track.localPath == file.path,
+      );
+      expect(reads, 1);
+      expect(refreshed.duration, const Duration(milliseconds: 380400));
+      expect(refreshed.title, 'My Title');
+      expect(refreshed.artist, 'My Artist');
+      expect(refreshed.album, 'Original Album');
+      expect(refreshed.chatId, original.chatId);
+      expect(refreshed.messageId, original.messageId);
+      expect(
+        library.tracks.map((track) => track.localPath),
+        contains(unavailablePath),
+      );
+      expect(library.isKnownNoEmbedded(file.path), isTrue);
+      expect(await library.readCustomArtwork(file.path), png);
+      expect(library.userPlaylists.single.trackKeys, [file.path]);
+      await library.rescan();
+      expect(reads, 1);
+      await library.close();
+
+      final reopened = await LocalLibraryController.open(
+        databasePath: dbPath,
+        defaultFolders: const [],
+        readMetadata: parse,
+      );
+      await reopened.rescan(restoreRemoved: false);
+      expect(reads, 1);
+      expect(
+        reopened.tracks
+            .firstWhere((track) => track.localPath == file.path)
+            .duration,
+        const Duration(milliseconds: 380400),
+      );
+      expect(await reopened.readCustomArtwork(file.path), png);
+      expect(reopened.userPlaylists.single.trackKeys, [file.path]);
+      await reopened.close();
+    },
+  );
+
+  test(
+    'failed legacy duration refresh preserves the catalog and retries safely',
+    () async {
+      final file = File('${musicDir.path}/song.mp3')
+        ..writeAsStringSync('audio');
+      final library = await LocalLibraryController.open(
+        databasePath: dbPath,
+        defaultFolders: [
+          LocalFolder(path: musicDir.path, label: 'Music', addedAtMs: 0),
+        ],
+        readMetadata: (_) async => const AudioMetadata(
+          title: 'Song',
+          artist: 'Artist',
+          album: 'Album',
+          duration: Duration(seconds: 7673),
+        ),
+      );
+      await library.rescan();
+      await library.close();
+      final db = sqlite3.open(dbPath);
+      db.execute('UPDATE local_track SET duration_revision = 0');
+      db.dispose();
+
+      var reads = 0;
+      final reopened = await LocalLibraryController.open(
+        databasePath: dbPath,
+        defaultFolders: const [],
+        readMetadata: (_) async {
+          reads++;
+          if (reads == 1) {
+            throw const FileSystemException('Temporarily unreadable');
+          }
+          return AudioMetadata(
+            title: 'Song',
+            artist: 'Artist',
+            album: 'Album',
+            duration: reads == 2
+                ? Duration.zero
+                : const Duration(milliseconds: 380400),
+          );
+        },
+      );
+      await reopened.rescan(restoreRemoved: false);
+      expect(reopened.error, isNotNull);
+      expect(reopened.tracks.single.localPath, file.path);
+      expect(reopened.tracks.single.duration, const Duration(seconds: 7673));
+      await reopened.rescan(restoreRemoved: false);
+      expect(reopened.error, isNull);
+      expect(reopened.tracks.single.duration, const Duration(seconds: 7673));
+      await reopened.rescan(restoreRemoved: false);
+      expect(
+        reopened.tracks.single.duration,
+        const Duration(milliseconds: 380400),
+      );
+      await reopened.rescan(restoreRemoved: false);
+      expect(reads, 3);
+      expect(file.readAsStringSync(), 'audio');
       await reopened.close();
     },
   );

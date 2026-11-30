@@ -96,10 +96,12 @@ final class ShellController extends ChangeNotifier {
   late final StreamSubscription<PlaybackSnapshot> _playbackChanges;
   PlaybackSnapshot _state;
   bool _disposed = false;
+  bool _deletingLocalFiles = false;
   bool _sessionReady = false;
   List<ShellTrack> _tracks;
   List<Track> _telegramCatalog = const [];
   List<Track> _localCatalog = const [];
+  Set<String> _localTrackPaths = const {};
   List<LocalFolder> _localFolders = const [];
   List<UserPlaylist> _localPlaylists = const [];
   List<DuplicateGroup> _localDuplicateGroups = const [];
@@ -342,6 +344,30 @@ final class ShellController extends ChangeNotifier {
   void keepOnlyDuplicateCandidate(DuplicateGroup group, String keepPath) =>
       _localLibrary?.keepOnlyDuplicateCandidate(group, keepPath);
 
+  bool canRemoveLocalTrack(ShellTrack track) =>
+      !demo &&
+      track._track.isLocal &&
+      _localTrackPaths.contains(track.localPath);
+
+  void removeLocalTracks(Set<String> paths) {
+    if (!demo) _localLibrary?.removeTracks(paths);
+  }
+
+  Future<({int deleted, int failed})> deleteLocalFiles(
+    Set<String> paths,
+  ) async {
+    final local = _localLibrary;
+    if (_disposed || demo || local == null || _deletingLocalFiles) {
+      return (deleted: 0, failed: paths.length);
+    }
+    _deletingLocalFiles = true;
+    try {
+      return await local.deleteLocalFiles(paths);
+    } finally {
+      _deletingLocalFiles = false;
+    }
+  }
+
   bool canEditTrack(ShellTrack track) =>
       !demo && track.localPath != null && _localLibrary != null;
 
@@ -569,6 +595,12 @@ final class ShellController extends ChangeNotifier {
 
     _localFolders = nextFolders;
     _localCatalog = nextLocalCatalog;
+    if (localTracksChanged) {
+      _localTrackPaths = {
+        for (final track in nextLocalCatalog)
+          if (track.localPath != null) track.localPath!,
+      };
+    }
     _localPlaylists = nextPlaylists;
     _localDuplicateGroups = nextDuplicates;
     _source = nextSource;

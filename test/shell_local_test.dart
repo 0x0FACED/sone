@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'dart:ui' show PointerDeviceKind;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sone/l10n/generated/app_localizations.dart';
 import 'package:sone/src/library.dart';
@@ -156,6 +157,136 @@ void main() {
       await tester.runAsync(() => localLibrary!.close());
     },
   );
+
+  for (final (size, kind) in [
+    (const Size(1280, 800), PointerDeviceKind.mouse),
+    (const Size(390, 844), PointerDeviceKind.touch),
+  ]) {
+    testWidgets('long-press selection removes only catalog entries ($kind)', (
+      tester,
+    ) async {
+      tester.view.physicalSize = size;
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final dir = Directory.systemTemp.createTempSync('sone_selection_');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final music = Directory('${dir.path}/Music')..createSync();
+      final files = [
+        for (final title in ['First track', 'Second track', 'Third track'])
+          File('${music.path}/$title.mp3')..writeAsStringSync(title),
+      ];
+      final local = (await tester.runAsync(() async {
+        final library = LocalLibraryController.openSync(
+          databasePath: '${dir.path}/local.sqlite',
+          defaultFolders: [
+            LocalFolder(path: music.path, label: 'Music', addedAtMs: 0),
+          ],
+        );
+        await library.rescan();
+        return library;
+      }))!;
+      final engine = _FakeAudioEngine();
+      await tester.pumpWidget(
+        SoneApp(playback: PlaybackController(engine), localLibrary: local),
+      );
+      await tester.pumpAndSettle();
+
+      final first = find.text('First track');
+      final second = find.text('Second track');
+      final third = find.text('Third track');
+      final actions = find.byKey(const ValueKey('local-library-selection'));
+      final remove = find.byKey(const ValueKey('remove-local-tracks'));
+
+      await tester.longPress(first, kind: kind);
+      await tester.pumpAndSettle();
+      expect(actions, findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(actions, findsNothing);
+      expect(first, findsOneWidget);
+
+      await tester.longPress(first, kind: kind);
+      await tester.pumpAndSettle();
+      await tester.tap(second, kind: kind);
+      await tester.pumpAndSettle();
+      await tester.tap(remove);
+      await tester.pumpAndSettle();
+
+      expect(first, findsNothing);
+      expect(second, findsNothing);
+      expect(third, findsOneWidget);
+      expect(engine.openedPaths, isEmpty);
+      for (final file in files) {
+        expect(file.existsSync(), isTrue);
+      }
+
+      await tester.runAsync(() async {
+        final finished = Completer<void>();
+        void onScanChanged() {
+          if (!local.scanning && !finished.isCompleted) finished.complete();
+        }
+
+        local.addListener(onScanChanged);
+        try {
+          await tester.tap(find.byTooltip('Rescan local folders'));
+          await finished.future.timeout(const Duration(seconds: 5));
+        } finally {
+          local.removeListener(onScanChanged);
+        }
+      });
+      await tester.pumpAndSettle();
+      expect(first, findsOneWidget);
+      expect(second, findsOneWidget);
+      expect(third, findsOneWidget);
+
+      await tester.longPress(first, kind: kind);
+      await tester.pumpAndSettle();
+      final delete = find.byKey(const ValueKey('delete-local-files'));
+      final confirmation = find.byKey(
+        const ValueKey('delete-local-files-confirmation'),
+      );
+      await tester.tap(delete);
+      await tester.pumpAndSettle();
+      expect(confirmation, findsOneWidget);
+      expect(files.first.existsSync(), isTrue);
+      await tester.tap(find.byKey(const ValueKey('cancel-delete-local-files')));
+      await tester.pumpAndSettle();
+      expect(confirmation, findsNothing);
+      expect(files.first.existsSync(), isTrue);
+      expect(first, findsOneWidget);
+
+      await tester.runAsync(() async {
+        final finished = Completer<void>();
+        void onTracksChanged() {
+          if (!finished.isCompleted && local.tracks.length == 2) {
+            finished.complete();
+          }
+        }
+
+        local.addListener(onTracksChanged);
+        try {
+          await tester.tap(delete);
+          await tester.pumpAndSettle();
+          await tester.tap(
+            find.byKey(const ValueKey('confirm-delete-local-files')),
+          );
+          await finished.future.timeout(const Duration(seconds: 5));
+        } finally {
+          local.removeListener(onTracksChanged);
+        }
+      });
+      await tester.pumpAndSettle();
+      expect(files.first.existsSync(), isFalse);
+      expect(first, findsNothing);
+      expect(second, findsOneWidget);
+      expect(third, findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(local.close);
+    });
+  }
 
   testWidgets(
     'phone layout puts Settings in bottom nav, floats search on scroll, and scales whole MiniPlayer on press',

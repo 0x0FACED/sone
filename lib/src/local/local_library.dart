@@ -157,6 +157,7 @@ final class _CachedEntry {
     required this.artist,
     required this.album,
     required this.durationUs,
+    required this.durationRevision,
     this.audioSig = '',
   });
 
@@ -168,6 +169,7 @@ final class _CachedEntry {
   final String artist;
   final String album;
   final int durationUs;
+  final int durationRevision;
   final String audioSig;
 }
 
@@ -210,9 +212,10 @@ final class LocalLibraryController extends ChangeNotifier
     this._customArtworkDir,
     bool remoteArtworkNetwork,
     List<LocalFolder> initialSeed, {
+    required Future<Set<String>> Function(Set<String>)? deleteSharedFiles,
     RemoteHttpGet? remoteHttpGet,
     List<RemoteArtworkSource>? remoteSources,
-  }) {
+  }) : _deleteSharedFiles = deleteSharedFiles {
     _ensureSchema();
     _remoteArtwork = RemoteArtworkStore(
       db: _db,
@@ -232,6 +235,7 @@ final class LocalLibraryController extends ChangeNotifier
     Future<AudioMetadata> Function(String path) readMetadata =
         readAudioMetadata,
     bool remoteArtworkNetwork = false,
+    Future<Set<String>> Function(Set<String>)? deleteSharedFiles,
     RemoteHttpGet? remoteHttpGet,
     List<RemoteArtworkSource>? remoteSources,
   }) {
@@ -266,6 +270,7 @@ final class LocalLibraryController extends ChangeNotifier
         customArtworkDir,
         remoteArtworkNetwork,
         seed,
+        deleteSharedFiles: deleteSharedFiles,
         remoteHttpGet: remoteHttpGet,
         remoteSources: remoteSources,
       );
@@ -281,6 +286,7 @@ final class LocalLibraryController extends ChangeNotifier
     Future<AudioMetadata> Function(String path) readMetadata =
         readAudioMetadata,
     bool remoteArtworkNetwork = true,
+    Future<Set<String>> Function(Set<String>)? deleteSharedFiles,
   }) async {
     var resolvedPath = databasePath ?? defaultLocalDatabasePath();
     if (resolvedPath == null) {
@@ -292,17 +298,22 @@ final class LocalLibraryController extends ChangeNotifier
       defaultFolders: defaultFolders,
       readMetadata: readMetadata,
       remoteArtworkNetwork: remoteArtworkNetwork,
+      deleteSharedFiles: deleteSharedFiles,
     );
   }
 
   final Database _db;
   final Future<AudioMetadata> Function(String path) _readMetadata;
+  final Future<Set<String>> Function(Set<String>)? _deleteSharedFiles;
   final Directory _customArtworkDir;
   late final RemoteArtworkStore _remoteArtwork;
   final Map<String, bool> _knownEmbeddedArt = {};
   final Map<String, ({String title, String artist, String artworkPath})>
   _trackOverrides = {};
 
+  final Set<String> _removedPaths = {};
+
+  static const int _durationRevision = 2;
   bool _disposed = false;
   bool _scanning = false;
   bool _remoteArtworkEnabled = true;
@@ -485,6 +496,13 @@ final class LocalLibraryController extends ChangeNotifier
         artworkPath: row['artwork_path'] as String,
       );
     }
+    _removedPaths
+      ..clear()
+      ..addAll(
+        _db
+            .select('SELECT path FROM local_removed_track')
+            .map((row) => row['path'] as String),
+      );
   }
 
   Future<void> setRemoteArtworkEnabled(bool enabled) async {
@@ -553,6 +571,9 @@ final class LocalLibraryController extends ChangeNotifier
         artwork_path TEXT NOT NULL DEFAULT '',
         updated_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS local_removed_track (
+        path TEXT PRIMARY KEY
+      );
       CREATE TABLE IF NOT EXISTS user_playlist (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
@@ -582,6 +603,11 @@ final class LocalLibraryController extends ChangeNotifier
     if (!hasAudioSig) {
       _db.execute(
         "ALTER TABLE local_track ADD COLUMN audio_sig TEXT NOT NULL DEFAULT ''",
+      );
+    }
+    if (!cols.any((row) => row['name'] == 'duration_revision')) {
+      _db.execute(
+        'ALTER TABLE local_track ADD COLUMN duration_revision INTEGER NOT NULL DEFAULT 0',
       );
     }
   }
@@ -936,7 +962,7 @@ final class LocalLibraryController extends ChangeNotifier
     _generation++;
     _reloadFromDb();
     notifyListeners();
-    unawaited(rescan());
+    unawaited(rescan(restoreRemoved: false));
     return true;
   }
 
@@ -973,6 +999,112 @@ final class LocalLibraryController extends ChangeNotifier
     notifyListeners();
   }
 
+  /// Removes catalog entries only. Files, artwork, overrides, and playlist
+  /// references remain intact; an explicit [rescan] can restore the entries.
+  void removeTracks(Set<String> paths) {
+    _removeCatalogRows(paths, restoreOnRescan: true);
+  }
+
+  /// Permanently deletes only indexed files that still match their scan.
+  /// A platform may prompt for deletion of otherwise read-only shared files.
+  Future<({int deleted, int failed})> deleteLocalFiles(
+    Set<String> paths,
+  ) async {
+    if (_disposed || paths.isEmpty) return (deleted: 0, failed: paths.length);
+
+    final candidates = <String, ({int size, int modifiedMs})>{};
+    final select = _db.prepare(
+      'SELECT size, mtime_ms FROM local_track WHERE path = ?',
+    );
+    try {
+      for (final path in paths) {
+        final rows = select.select([path]);
+        if (rows.isEmpty) continue;
+        final row = rows.first;
+        candidates[path] = (
+          size: row['size'] as int,
+          modifiedMs: row['mtime_ms'] as int,
+        );
+      }
+    } finally {
+      select.dispose();
+    }
+
+    final deleted = <String>{};
+    final needsPermission = <String>{};
+    for (final entry in candidates.entries) {
+      if (_disposed) break;
+      final path = entry.key;
+      try {
+        if (await FileSystemEntity.type(path, followLinks: false) !=
+            FileSystemEntityType.file) {
+          continue;
+        }
+        final file = File(path);
+        final stat = await file.stat();
+        if (_disposed ||
+            stat.size != entry.value.size ||
+            stat.modified.millisecondsSinceEpoch != entry.value.modifiedMs) {
+          continue;
+        }
+        try {
+          await file.delete();
+          deleted.add(path);
+        } on FileSystemException {
+          if (_deleteSharedFiles != null) needsPermission.add(path);
+        }
+      } on FileSystemException {
+        // Do not delete or request permission for an unverified file.
+        continue;
+      }
+    }
+    final deleteSharedFiles = _deleteSharedFiles;
+    if (!_disposed && deleteSharedFiles != null && needsPermission.isNotEmpty) {
+      final platformDeleted = await deleteSharedFiles(needsPermission);
+      deleted.addAll(platformDeleted.where(needsPermission.contains));
+    }
+    _removeCatalogRows(deleted, restoreOnRescan: false);
+    return (deleted: deleted.length, failed: paths.length - deleted.length);
+  }
+
+  void _removeCatalogRows(Set<String> paths, {required bool restoreOnRescan}) {
+    if (_disposed || paths.isEmpty) return;
+    final removed = <String>{};
+    _db.execute('BEGIN');
+    try {
+      final updateExclusion = restoreOnRescan
+          ? _db.prepare('''
+              INSERT OR IGNORE INTO local_removed_track (path)
+              SELECT path FROM local_track WHERE path = ?
+            ''')
+          : _db.prepare('DELETE FROM local_removed_track WHERE path = ?');
+      final remove = _db.prepare('DELETE FROM local_track WHERE path = ?');
+      try {
+        for (final path in paths) {
+          updateExclusion.execute([path]);
+          remove.execute([path]);
+          if (_db.updatedRows > 0) removed.add(path);
+        }
+      } finally {
+        updateExclusion.dispose();
+        remove.dispose();
+      }
+      _db.execute('COMMIT');
+    } catch (_) {
+      _db.execute('ROLLBACK');
+      rethrow;
+    }
+    if (restoreOnRescan) {
+      if (removed.isEmpty) return;
+      _removedPaths.addAll(removed);
+    } else {
+      _removedPaths.removeAll(paths);
+    }
+    _generation++;
+    _reloadFromDb();
+    notifyListeners();
+  }
+
   void updateDurationIfUnknown(String path, Duration duration) {
     if (_disposed || duration <= Duration.zero) return;
     _db.execute(
@@ -985,29 +1117,39 @@ final class LocalLibraryController extends ChangeNotifier
     notifyListeners();
   }
 
-  Future<void> rescan() {
+  /// Explicit scans restore removed entries; startup and background scans must
+  /// pass `restoreRemoved: false` to respect persistent catalog removals.
+  Future<void> rescan({bool restoreRemoved = true}) {
     if (_disposed) return Future.value();
+    if (restoreRemoved && _removedPaths.isNotEmpty) {
+      _db.execute('DELETE FROM local_removed_track');
+      _removedPaths.clear();
+      _generation++;
+    }
     final active = _activeScan;
     if (active != null) return active;
-    final scan = _scan(_generation);
+    final scan = _scan();
     _activeScan = scan;
     return scan.whenComplete(() {
       if (identical(_activeScan, scan)) _activeScan = null;
     });
   }
 
-  Future<void> _scan(int startGeneration) async {
-    final folders = List<LocalFolder>.of(_folders);
+  Future<void> _scan() async {
     _scanning = true;
     _error = null;
     notifyListeners();
 
     try {
-      var generation = startGeneration;
-      for (final folder in folders) {
-        if (_disposed || generation != _generation) break;
-        await _scanFolder(folder, generation);
-      }
+      int generation;
+      do {
+        generation = _generation;
+        final folders = List<LocalFolder>.of(_folders);
+        for (final folder in folders) {
+          if (_disposed || generation != _generation) break;
+          await _scanFolder(folder, generation);
+        }
+      } while (!_disposed && generation != _generation);
     } catch (_) {
       if (!_disposed) {
         _error = 'Could not scan one or more local folders.';
@@ -1026,7 +1168,7 @@ final class LocalLibraryController extends ChangeNotifier
     if (!await dir.exists()) return;
 
     final cachedRows = _db.select(
-      'SELECT path, folder_path, mtime_ms, size, title, artist, album, duration_us, audio_sig FROM local_track WHERE folder_path = ?',
+      'SELECT path, folder_path, mtime_ms, size, title, artist, album, duration_us, audio_sig, duration_revision FROM local_track WHERE folder_path = ?',
       [folder.path],
     );
     final cachedByPath = <String, _CachedEntry>{
@@ -1040,6 +1182,7 @@ final class LocalLibraryController extends ChangeNotifier
           artist: row['artist'] as String,
           album: row['album'] as String,
           durationUs: row['duration_us'] as int,
+          durationRevision: row['duration_revision'] as int,
           audioSig: row['audio_sig'] as String,
         ),
     };
@@ -1047,9 +1190,11 @@ final class LocalLibraryController extends ChangeNotifier
     final seenPaths = <String>{};
     final toUpsert = <_CachedEntry>[];
     final toBackfillSig = <({String path, String sig})>[];
+    final toRefreshDuration = <({String path, int durationUs})>[];
 
     await for (final path in _walkAudioFiles(dir)) {
       if (_disposed || generation != _generation) return;
+      if (_removedPaths.contains(path)) continue;
       seenPaths.add(path);
       final FileStat stat;
       try {
@@ -1064,6 +1209,19 @@ final class LocalLibraryController extends ChangeNotifier
       if (existing != null &&
           existing.mtimeMs == mtime &&
           existing.size == size) {
+        // The previous parser already supplies valid positive durations.
+        // Only the first revision is known to have cached incorrect values.
+        if (existing.durationRevision < _durationRevision &&
+            (existing.durationRevision == 0 || existing.durationUs <= 0)) {
+          final meta = await _readMetadata(path);
+          if (_disposed || generation != _generation) return;
+          if (meta.duration > Duration.zero) {
+            toRefreshDuration.add((
+              path: path,
+              durationUs: meta.duration.inMicroseconds,
+            ));
+          }
+        }
         if (existing.audioSig.isEmpty && size >= 256) {
           final sig = await computeAudioContentSignature(path);
           if (_disposed || generation != _generation) return;
@@ -1089,6 +1247,7 @@ final class LocalLibraryController extends ChangeNotifier
           artist: meta.artist,
           album: meta.album,
           durationUs: meta.duration.inMicroseconds,
+          durationRevision: _durationRevision,
           audioSig: audioSig,
         ),
       );
@@ -1100,14 +1259,19 @@ final class LocalLibraryController extends ChangeNotifier
     ];
 
     if (_disposed || generation != _generation) return;
-    if (toUpsert.isEmpty && toDelete.isEmpty && toBackfillSig.isEmpty) return;
+    if (toUpsert.isEmpty &&
+        toDelete.isEmpty &&
+        toBackfillSig.isEmpty &&
+        toRefreshDuration.isEmpty) {
+      return;
+    }
 
     _db.execute('BEGIN');
     try {
       if (toUpsert.isNotEmpty) {
         final upsert = _db.prepare('''
-          INSERT INTO local_track (path, folder_path, mtime_ms, size, title, artist, album, duration_us, audio_sig)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO local_track (path, folder_path, mtime_ms, size, title, artist, album, duration_us, audio_sig, duration_revision)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(path) DO UPDATE SET
             folder_path = excluded.folder_path,
             mtime_ms = excluded.mtime_ms,
@@ -1116,7 +1280,8 @@ final class LocalLibraryController extends ChangeNotifier
             artist = excluded.artist,
             album = excluded.album,
             duration_us = excluded.duration_us,
-            audio_sig = excluded.audio_sig
+            audio_sig = excluded.audio_sig,
+            duration_revision = excluded.duration_revision
         ''');
         try {
           for (final item in toUpsert) {
@@ -1130,10 +1295,23 @@ final class LocalLibraryController extends ChangeNotifier
               item.album,
               item.durationUs,
               item.audioSig,
+              item.durationRevision,
             ]);
           }
         } finally {
           upsert.dispose();
+        }
+      }
+      if (toRefreshDuration.isNotEmpty) {
+        final refresh = _db.prepare(
+          'UPDATE local_track SET duration_us = ?, duration_revision = ? WHERE path = ?',
+        );
+        try {
+          for (final item in toRefreshDuration) {
+            refresh.execute([item.durationUs, _durationRevision, item.path]);
+          }
+        } finally {
+          refresh.dispose();
         }
       }
       if (toBackfillSig.isNotEmpty) {

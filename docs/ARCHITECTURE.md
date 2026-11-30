@@ -108,6 +108,26 @@ Android, Windows and macOS; the Telegram session remains Linux-only.
 The [release workflow](DEVELOPMENT.md#ci-и-выпуск-релизов) targets these four
 platforms and builds the default app, not the diagnostic entrypoint.
 
+### Local catalog scans
+
+Long-press selection can remove local catalog entries without touching the
+files, metadata overrides, or playlist references. Startup scans preserve
+those removals; an explicit rescan clears them and reindexes available files.
+There is no permanent ignore list.
+
+Deleting from the device is a separate confirmed action. Only indexed files
+that still match their scan are candidates. On macOS the sandbox allows writes
+in Downloads; on Android the app can request system approval for MediaStore
+audio it cannot delete directly. Successful deletion drops the catalog entry
+without excluding a future file at the same path. An active scan cannot
+reinsert a deleted entry.
+
+The local scanner refreshes changed files by size or modification time and
+re-reads older duration revisions without discarding user metadata. Duration
+parsing uses the container signature before the filename extension, and MP3
+timing uses complete MPEG audio frames rather than a first-frame bitrate. Ogg
+Opus and Vorbis use granule positions from the audio stream's last page.
+
 ### Local cover-art enrichment
 
 For tracks missing embedded ID3/FLAC/MP4 cover art, `RemoteArtworkStore`

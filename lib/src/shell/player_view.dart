@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 
 import '../../l10n/generated/app_localizations.dart';
+import '../playback.dart' as playback show RepeatMode;
 import 'artwork.dart';
 import 'components.dart';
 import 'design.dart';
@@ -1250,16 +1251,16 @@ final class _Transport extends StatelessWidget {
       iconSize: iconSize + 4,
     );
     final repeatButton = SoneIconButton(
-      icon: repeat == RepeatMode.one
+      icon: repeat == playback.RepeatMode.one
           ? Icons.repeat_one_rounded
           : Icons.repeat_rounded,
       tooltip: switch (repeat) {
-        RepeatMode.off => l10n.repeatOff,
-        RepeatMode.all => l10n.repeatAll,
-        RepeatMode.one => l10n.repeatOne,
+        playback.RepeatMode.off => l10n.repeatOff,
+        playback.RepeatMode.all => l10n.repeatAll,
+        playback.RepeatMode.one => l10n.repeatOne,
       },
       onPressed: enabled ? model.cycleRepeat : null,
-      selected: repeat != RepeatMode.off,
+      selected: repeat != playback.RepeatMode.off,
       size: size,
       iconSize: iconSize,
     );

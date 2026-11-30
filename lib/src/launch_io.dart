@@ -7,6 +7,7 @@ import 'package:flutter/widgets.dart';
 import 'audio/media_kit_audio.dart';
 import 'local/local_library.dart';
 import 'platform/android_media.dart';
+import 'platform/android_storage.dart';
 import 'platform/mpris.dart';
 import 'playback.dart';
 import 'session/linux_session.dart';
@@ -26,11 +27,13 @@ Future<bool> launchNativeApp() async {
     MediaKitAudioEngine(deferInitialization: !Platform.isAndroid),
     advanceOnEnd: true,
   );
-  final localLibrary = await LocalLibraryController.open();
+  final localLibrary = await LocalLibraryController.open(
+    deleteSharedFiles: Platform.isAndroid ? requestAndroidAudioDeletion : null,
+  );
   if (Platform.isAndroid) {
     unawaited(_requestAndroidAudioAndRescan(localLibrary));
   } else {
-    unawaited(localLibrary.rescan());
+    unawaited(localLibrary.rescan(restoreRemoved: false));
   }
 
   final linux = Platform.isLinux;
@@ -81,7 +84,7 @@ Future<void> _requestAndroidAudioAndRescan(
   } on MissingPluginException {
     // Ignore when running outside Android activity host.
   }
-  await localLibrary.rescan();
+  await localLibrary.rescan(restoreRemoved: false);
 }
 
 bool _hasSavedTelegramSession() {

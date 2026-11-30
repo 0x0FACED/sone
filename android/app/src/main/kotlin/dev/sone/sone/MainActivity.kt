@@ -25,6 +25,7 @@ class MainActivity : AudioServiceActivity() {
     private var pendingPermissionResult: MethodChannel.Result? = null
     private var pendingImageResult: MethodChannel.Result? = null
     private var refreshRate: FlutterRefreshRate? = null
+    private var audioDeletion: AndroidAudioDeletion? = null
 
     override fun onFlutterSurfaceViewCreated(flutterSurfaceView: FlutterSurfaceView) {
         super.onFlutterSurfaceViewCreated(flutterSurfaceView)
@@ -45,22 +46,33 @@ class MainActivity : AudioServiceActivity() {
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         refreshRate?.dispose()
         refreshRate = null
+        audioDeletion?.close()
+        audioDeletion = null
         super.cleanUpFlutterEngine(flutterEngine)
     }
 
     override fun onDestroy() {
         refreshRate?.dispose()
         refreshRate = null
+        audioDeletion?.close()
+        audioDeletion = null
         super.onDestroy()
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        audioDeletion?.close()
+        audioDeletion = AndroidAudioDeletion(this)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "requestAudioPermission" -> handleAudioPermission(result)
                     "pickImage" -> handlePickImage(result)
+                    "requestAudioDeletion" -> {
+                        val deletion = audioDeletion
+                        if (deletion == null) result.success(emptyList<String>())
+                        else deletion.request(call.arguments, result)
+                    }
                     else -> result.notImplemented()
                 }
             }
@@ -135,6 +147,7 @@ class MainActivity : AudioServiceActivity() {
 
     @Suppress("DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (audioDeletion?.onActivityResult(requestCode, resultCode) == true) return
         if (requestCode == REQUEST_CODE_IMAGE) {
             val result = pendingImageResult
             pendingImageResult = null

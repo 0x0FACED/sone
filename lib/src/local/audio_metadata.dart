@@ -34,7 +34,7 @@ bool isSupportedAudioPath(String path) {
 
 const _maxMetadataBytes = 16 * 1024 * 1024;
 
-/// Reads basic audio tags and duration directly from common container headers.
+/// Reads basic audio tags and duration without playback, including Ogg granules.
 Future<AudioMetadata> readAudioMetadata(String path) async {
   final file = File(path);
   RandomAccessFile? handle;
@@ -42,22 +42,18 @@ Future<AudioMetadata> readAudioMetadata(String path) async {
     final length = await file.length();
     handle = await file.open();
     final header = await _readSlice(handle, 0, 256 * 1024);
-    final ext = _extension(path);
+    final format = _detectAudioFormat(header, path);
 
     _ParsedTags? parsed;
-    if (ext == '.mp3' || _startsWithAscii(header, 0, 'ID3')) {
+    if (format == _AudioFormat.mp3) {
       parsed = await _parseMp3(handle, header, length);
-    } else if (ext == '.flac' || _startsWithAscii(header, 0, 'fLaC')) {
+    } else if (format == _AudioFormat.flac) {
       parsed = await _parseFlac(handle, header);
-    } else if (ext == '.ogg' ||
-        ext == '.opus' ||
-        _startsWithAscii(header, 0, 'OggS')) {
-      parsed = _parseOgg(header);
-    } else if (ext == '.m4a' ||
-        ext == '.aac' ||
-        _startsWithAscii(header, 4, 'ftyp')) {
+    } else if (format == _AudioFormat.ogg) {
+      parsed = await _parseOgg(handle, header, length);
+    } else if (format == _AudioFormat.mp4) {
       parsed = await _parseMp4(handle, header, length);
-    } else if (ext == '.wav' || _startsWithAscii(header, 0, 'RIFF')) {
+    } else if (format == _AudioFormat.wav) {
       parsed = _parseWav(header);
     }
 
@@ -94,23 +90,19 @@ Future<Uint8List?> readAudioArtwork(String path) async {
     if (length < 16) return null;
     handle = await file.open();
     final head = await _readSlice(handle, 0, 256 * 1024);
-    final ext = _extension(path);
+    final format = _detectAudioFormat(head, path);
 
     Uint8List? bytes;
-    if (ext == '.mp3' || _startsWithAscii(head, 0, 'ID3')) {
+    if (format == _AudioFormat.mp3) {
       bytes = await _readMp3Artwork(handle, head);
-    } else if (ext == '.flac' || _startsWithAscii(head, 0, 'fLaC')) {
+    } else if (format == _AudioFormat.flac) {
       bytes = await _readFlacArtwork(handle, head);
-    } else if (ext == '.ogg' ||
-        ext == '.opus' ||
-        _startsWithAscii(head, 0, 'OggS')) {
+    } else if (format == _AudioFormat.ogg) {
       final probe = length > head.length && length <= 2 * 1024 * 1024
           ? await _readSlice(handle, 0, length)
           : head;
       bytes = _readOggArtwork(probe);
-    } else if (ext == '.m4a' ||
-        ext == '.aac' ||
-        _startsWithAscii(head, 4, 'ftyp')) {
+    } else if (format == _AudioFormat.mp4) {
       bytes = await _readMp4Artwork(handle, head, length);
     }
     return bytes != null && _looksLikeImage(bytes) ? bytes : null;
@@ -140,6 +132,27 @@ Future<Uint8List> _readSlice(
 String _extension(String path) {
   final dot = path.lastIndexOf('.');
   return dot < 0 ? '' : path.substring(dot).toLowerCase();
+}
+
+enum _AudioFormat { mp3, flac, ogg, mp4, wav, unknown }
+
+_AudioFormat _detectAudioFormat(Uint8List head, String path) {
+  // Container signatures take precedence over potentially incorrect filenames.
+  if (_startsWithAscii(head, 4, 'ftyp')) return _AudioFormat.mp4;
+  if (_startsWithAscii(head, 0, 'fLaC')) return _AudioFormat.flac;
+  if (_startsWithAscii(head, 0, 'OggS')) return _AudioFormat.ogg;
+  if (_startsWithAscii(head, 0, 'RIFF') && _startsWithAscii(head, 8, 'WAVE')) {
+    return _AudioFormat.wav;
+  }
+  if (_startsWithAscii(head, 0, 'ID3')) return _AudioFormat.mp3;
+  return switch (_extension(path)) {
+    '.mp3' => _AudioFormat.mp3,
+    '.flac' => _AudioFormat.flac,
+    '.ogg' || '.opus' => _AudioFormat.ogg,
+    '.m4a' || '.aac' => _AudioFormat.mp4,
+    '.wav' => _AudioFormat.wav,
+    _ => _AudioFormat.unknown,
+  };
 }
 
 ({String title, String artist}) _fallbackFromFilename(String path) {
@@ -195,6 +208,7 @@ Future<_ParsedTags> _parseMp3(
     final flags = head[5];
     final tagSize = _synchsafe32(head, 6);
     audioStart = 10 + tagSize;
+    if (version == 4 && (flags & 0x10) != 0) audioStart += 10;
     final totalTagBytes = 10 + tagSize;
     final tagBytes = totalTagBytes <= head.length
         ? head
@@ -212,11 +226,13 @@ Future<_ParsedTags> _parseMp3(
     }
   }
 
-  if (tags.duration == Duration.zero && audioStart < fileLength) {
-    final probe = audioStart + 4096 <= head.length
-        ? head.sublist(audioStart)
-        : await _readSlice(handle, audioStart, 16 * 1024);
-    tags.duration = _estimateMp3Duration(probe, fileLength - audioStart);
+  if (audioStart < fileLength) {
+    tags.duration = await _readMp3Duration(
+      handle,
+      head,
+      audioStart,
+      fileLength,
+    );
   }
   return tags;
 }
@@ -261,9 +277,6 @@ void _readId3v2Frames(
         out.artist = _decodeId3Text(payload);
       case 'TALB' || 'TAL':
         out.album = _decodeId3Text(payload);
-      case 'TLEN' || 'TLE':
-        final ms = int.tryParse(_decodeId3Text(payload).trim());
-        if (ms != null && ms > 0) out.duration = Duration(milliseconds: ms);
     }
   }
 }
@@ -310,8 +323,39 @@ String _decodeUtf16(Uint8List bytes, {required bool bigEndian}) {
   return String.fromCharCodes(units).trim();
 }
 
-Duration _estimateMp3Duration(Uint8List probe, int audioBytes) {
-  const bitratesMpeg1L3 = [
+// Three complete frames establish sync; one isolated marker in tags/payload does
+// not. The largest supported Layer III frame is 1441 bytes (including padding).
+const _mp3LookaheadBytes = 3 * 1441;
+const _mp3StreamMask = 0x001E0C00; // MPEG version, layer and sample rate.
+
+int _mp3Header(Uint8List bytes, int offset) {
+  if (offset + 4 > bytes.length || bytes[offset] != 0xFF) return 0;
+  final header = _u32BE(bytes, offset);
+  if ((header & 0xFFE00000) != 0xFFE00000 ||
+      ((header >> 19) & 3) == 1 ||
+      ((header >> 17) & 3) != 1 ||
+      ((header >> 12) & 15) == 0 ||
+      ((header >> 12) & 15) == 15 ||
+      ((header >> 10) & 3) == 3 ||
+      (header & 3) == 2) {
+    return 0;
+  }
+  return header;
+}
+
+int _mp3SampleRate(int header) {
+  const rates = [44100, 48000, 32000];
+  final version = (header >> 19) & 3;
+  return rates[(header >> 10) & 3] >>
+      (version == 3
+          ? 0
+          : version == 2
+          ? 1
+          : 2);
+}
+
+int _mp3FrameLength(int header) {
+  const mpeg1 = [
     0,
     32,
     40,
@@ -327,92 +371,148 @@ Duration _estimateMp3Duration(Uint8List probe, int audioBytes) {
     224,
     256,
     320,
-    0,
   ];
-  const bitratesMpeg2L3 = [
-    0,
-    8,
-    16,
-    24,
-    32,
-    40,
-    48,
-    56,
-    64,
-    80,
-    96,
-    112,
-    128,
-    144,
-    160,
-    0,
-  ];
-  const sampleRatesMpeg1 = [44100, 48000, 32000, 0];
-  const sampleRatesMpeg2 = [22050, 24000, 16000, 0];
-  const sampleRatesMpeg25 = [11025, 12000, 8000, 0];
+  const mpeg2 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+  final isMpeg1 = ((header >> 19) & 3) == 3;
+  final bitrate = (isMpeg1 ? mpeg1 : mpeg2)[(header >> 12) & 15];
+  return ((isMpeg1 ? 144000 : 72000) * bitrate) ~/ _mp3SampleRate(header) +
+      ((header >> 9) & 1);
+}
 
-  for (var i = 0; i + 4 <= probe.length; i++) {
-    if (probe[i] != 0xFF || (probe[i + 1] & 0xE0) != 0xE0) continue;
-    final b1 = probe[i + 1];
-    final b2 = probe[i + 2];
-    final b3 = probe[i + 3];
-    final versionId = (b1 >> 3) & 0x03;
-    final layer = (b1 >> 1) & 0x03;
-    final bitrateIdx = (b2 >> 4) & 0x0F;
-    final rateIdx = (b2 >> 2) & 0x03;
-    if (versionId == 1 ||
-        layer != 1 ||
-        bitrateIdx == 0 ||
-        bitrateIdx == 15 ||
-        rateIdx == 3) {
-      continue;
-    }
-    final isMpeg1 = versionId == 3;
-    final bitrateKbps = isMpeg1
-        ? bitratesMpeg1L3[bitrateIdx]
-        : bitratesMpeg2L3[bitrateIdx];
-    final sampleRate = switch (versionId) {
-      3 => sampleRatesMpeg1[rateIdx],
-      2 => sampleRatesMpeg2[rateIdx],
-      0 => sampleRatesMpeg25[rateIdx],
-      _ => 0,
-    };
-    if (bitrateKbps <= 0 || sampleRate <= 0) continue;
-
-    final channelMode = (b3 >> 6) & 0x03;
-    final sideInfo = isMpeg1
-        ? (channelMode == 3 ? 17 : 32)
-        : (channelMode == 3 ? 9 : 17);
-    final xingOffset = i + 4 + sideInfo;
-    if (xingOffset + 12 <= probe.length &&
-        (_startsWithAscii(probe, xingOffset, 'Xing') ||
-            _startsWithAscii(probe, xingOffset, 'Info'))) {
-      final xingFlags = _u32BE(probe, xingOffset + 4);
-      if ((xingFlags & 0x01) != 0 && xingOffset + 12 <= probe.length) {
-        final frames = _u32BE(probe, xingOffset + 8);
-        final samplesPerFrame = isMpeg1 ? 1152 : 576;
-        if (frames > 0) {
-          final ms = (frames * samplesPerFrame * 1000) ~/ sampleRate;
-          return Duration(milliseconds: ms);
-        }
-      }
-    }
-
-    final vbriOffset = i + 4 + 32;
-    if (vbriOffset + 18 <= probe.length &&
-        _startsWithAscii(probe, vbriOffset, 'VBRI')) {
-      final frames = _u32BE(probe, vbriOffset + 14);
-      final samplesPerFrame = isMpeg1 ? 1152 : 576;
-      if (frames > 0) {
-        final ms = (frames * samplesPerFrame * 1000) ~/ sampleRate;
-        return Duration(milliseconds: ms);
-      }
-    }
-
-    final seconds = (audioBytes * 8) / (bitrateKbps * 1000);
-    return Duration(milliseconds: (seconds * 1000).round());
+bool _hasMp3FrameChain(
+  Uint8List bytes,
+  int offset,
+  int end,
+  int signature,
+  bool eof,
+) {
+  for (var frame = 0; frame < 3; frame++) {
+    final header = _mp3Header(bytes, offset);
+    if (header == 0 || (header & _mp3StreamMask) != signature) return false;
+    offset += _mp3FrameLength(header);
+    if (offset > end) return false;
+    // Accept a very short, but complete, two-frame file as well.
+    if (eof && offset == end && frame == 1) return true;
   }
-  return Duration.zero;
+  return true;
+}
+
+final class _Mp3TimingHints {
+  const _Mp3TimingHints(this.frames, this.trimSamples);
+
+  final int frames;
+  final int trimSamples;
+}
+
+_Mp3TimingHints? _readMp3TimingHints(Uint8List bytes, int offset, int header) {
+  final end = offset + _mp3FrameLength(header);
+  final isMpeg1 = ((header >> 19) & 3) == 3;
+  final mono = ((header >> 6) & 3) == 3;
+  final sideInfo = isMpeg1 ? (mono ? 17 : 32) : (mono ? 9 : 17);
+  final crcBytes = (header & 0x10000) == 0 ? 2 : 0;
+  var xing = offset + 4 + crcBytes + sideInfo;
+  bool isXing(int at) =>
+      at + 12 <= end &&
+      (_startsWithAscii(bytes, at, 'Xing') ||
+          _startsWithAscii(bytes, at, 'Info'));
+  if (!isXing(xing)) {
+    // Some encoders keep the conventional Xing offset even with CRC enabled.
+    xing -= crcBytes;
+    if (!isXing(xing)) return null;
+  }
+  final flags = _u32BE(bytes, xing + 4);
+  if ((flags & 1) == 0 || (flags & ~15) != 0) return null;
+  final frames = _u32BE(bytes, xing + 8);
+  var encoder = xing + 12;
+  if ((flags & 2) != 0) encoder += 4;
+  if ((flags & 4) != 0) encoder += 100;
+  if ((flags & 8) != 0) encoder += 4;
+  var trimSamples = 0;
+  if (encoder + 24 <= end &&
+      (_startsWithAscii(bytes, encoder, 'LAME') ||
+          _startsWithAscii(bytes, encoder, 'Lavc'))) {
+    final delay = (bytes[encoder + 21] << 4) | (bytes[encoder + 22] >> 4);
+    final padding = ((bytes[encoder + 22] & 15) << 8) | bytes[encoder + 23];
+    trimSamples = delay + padding;
+  }
+  return _Mp3TimingHints(frames, trimSamples);
+}
+
+Future<Duration> _readMp3Duration(
+  RandomAccessFile handle,
+  Uint8List buffer,
+  int audioStart,
+  int fileLength,
+) async {
+  // Reuse the initial probe as a rolling buffer. Reads are sequential and
+  // bounded, with no allocation, async call or disk seek for individual frames.
+  var position = audioStart < buffer.length ? audioStart : 0;
+  var end = audioStart < buffer.length ? buffer.length : 0;
+  var fileOffset = end == 0 ? audioStart : buffer.length;
+  await handle.setPosition(fileOffset);
+  var eof = fileOffset >= fileLength;
+  var signature = -1;
+  var firstHeader = 0;
+  var synced = false;
+  var frames = 0;
+  _Mp3TimingHints? hints;
+  while (true) {
+    final scanEnd = eof ? end : end - _mp3LookaheadBytes;
+    while (position <= scanEnd && position + 4 <= end) {
+      final header = _mp3Header(buffer, position);
+      final matches =
+          header != 0 &&
+          (signature < 0 || (header & _mp3StreamMask) == signature);
+      final frameLength = matches ? _mp3FrameLength(header) : 0;
+      if (!matches || position + frameLength > end) {
+        synced = false;
+        position++;
+        continue;
+      }
+      if (!synced &&
+          !_hasMp3FrameChain(
+            buffer,
+            position,
+            end,
+            header & _mp3StreamMask,
+            eof,
+          )) {
+        position++;
+        continue;
+      }
+      if (firstHeader == 0) {
+        firstHeader = header;
+        signature = header & _mp3StreamMask;
+        hints = _readMp3TimingHints(buffer, position, header);
+      }
+      synced = true;
+      frames++;
+      position += frameLength;
+    }
+    if (eof) break;
+    final remaining = end - position;
+    buffer.setRange(0, remaining, buffer, position);
+    final read = await handle.readInto(buffer, remaining);
+    fileOffset += read;
+    end = remaining + read;
+    position = 0;
+    eof = read == 0 || fileOffset >= fileLength;
+  }
+  if (frames == 0) return Duration.zero;
+  final samplesPerFrame = ((firstHeader >> 19) & 3) == 3 ? 1152 : 576;
+  var samples = frames * samplesPerFrame;
+  // Xing's count usually excludes its own non-audio frame. Trust hints only
+  // when they agree with the actual complete frames, never extrapolate bytes.
+  if (hints != null &&
+      hints.frames > 0 &&
+      (hints.frames == frames || hints.frames == frames - 1)) {
+    samples = hints.frames * samplesPerFrame;
+    if (hints.trimSamples < samples) samples -= hints.trimSamples;
+  }
+  return Duration(
+    microseconds:
+        samples * Duration.microsecondsPerSecond ~/ _mp3SampleRate(firstHeader),
+  );
 }
 
 Future<_ParsedTags> _parseFlac(RandomAccessFile handle, Uint8List head) async {
@@ -453,42 +553,216 @@ Future<_ParsedTags> _parseFlac(RandomAccessFile handle, Uint8List head) async {
   return tags;
 }
 
-_ParsedTags _parseOgg(Uint8List bytes) {
-  final tags = _ParsedTags();
+// An Ogg page holds at most 255 laces of 255 bytes, plus its header.
+const _maxOggPageBytes = 27 + 255 + 255 * 255;
+const _oggTailBytes = 256 * 1024 + _maxOggPageBytes;
+
+final _oggCrcTable = _createOggCrcTable();
+
+Uint32List _createOggCrcTable() {
+  final table = Uint32List(256);
+  for (var i = 0; i < table.length; i++) {
+    var crc = i << 24;
+    for (var bit = 0; bit < 8; bit++) {
+      crc =
+          ((crc << 1) ^ ((crc & 0x80000000) != 0 ? 0x04C11DB7 : 0)) &
+          0xFFFFFFFF;
+    }
+    table[i] = crc;
+  }
+  return table;
+}
+
+final class _OggPage {
+  const _OggPage({
+    required this.offset,
+    required this.dataStart,
+    required this.end,
+    required this.serial,
+    required this.sequence,
+    required this.flags,
+    required this.granule,
+  });
+
+  final int offset;
+  final int dataStart;
+  final int end;
+  final int serial;
+  final int sequence;
+  final int flags;
+  final int granule;
+}
+
+_OggPage? _readOggPage(Uint8List bytes, int offset) {
+  if (offset + 27 > bytes.length ||
+      !_startsWithAscii(bytes, offset, 'OggS') ||
+      bytes[offset + 4] != 0 ||
+      (bytes[offset + 5] & ~7) != 0) {
+    return null;
+  }
+  final dataStart = offset + 27 + bytes[offset + 26];
+  if (dataStart > bytes.length) return null;
+  var end = dataStart;
+  for (var i = offset + 27; i < dataStart; i++) {
+    end += bytes[i];
+  }
+  if (end > bytes.length) return null;
+
+  // The tail can begin inside compressed data. A capture pattern alone is not
+  // a page boundary; validate its entire lacing table, payload and checksum.
+  var crc = 0;
+  for (var i = offset; i < end; i++) {
+    final value = i >= offset + 22 && i < offset + 26 ? 0 : bytes[i];
+    crc =
+        ((crc << 8) ^ _oggCrcTable[((crc >> 24) ^ value) & 0xFF]) & 0xFFFFFFFF;
+  }
+  if (crc != _u32LE(bytes, offset + 22)) return null;
+  return _OggPage(
+    offset: offset,
+    dataStart: dataStart,
+    end: end,
+    serial: _u32LE(bytes, offset + 14),
+    sequence: _u32LE(bytes, offset + 18),
+    flags: bytes[offset + 5],
+    granule: (_u32LE(bytes, offset + 10) << 32) | _u32LE(bytes, offset + 6),
+  );
+}
+
+Iterable<_OggPage> _oggPages(Uint8List bytes, {bool search = false}) sync* {
   var offset = 0;
   while (offset + 27 <= bytes.length) {
-    if (!_startsWithAscii(bytes, offset, 'OggS')) break;
-    final segments = bytes[offset + 26];
-    final tableStart = offset + 27;
-    if (tableStart + segments > bytes.length) break;
-    var packetLen = 0;
-    for (var i = 0; i < segments; i++) {
-      packetLen += bytes[tableStart + i];
+    final page = _readOggPage(bytes, offset);
+    if (page == null) {
+      if (!search) break;
+      offset++;
+      continue;
     }
-    final dataStart = tableStart + segments;
-    if (dataStart + packetLen > bytes.length) break;
+    yield page;
+    offset = page.end;
+  }
+}
 
-    if (packetLen > 7 && _startsWithAscii(bytes, dataStart + 1, 'vorbis')) {
-      if (bytes[dataStart] == 3) {
-        _readVorbisComments(
-          bytes.sublist(dataStart + 7, dataStart + packetLen),
-          0,
-          tags,
-        );
-        break;
-      }
-    } else if (packetLen > 8 &&
-        _startsWithAscii(bytes, dataStart, 'OpusTags')) {
-      _readVorbisComments(
-        bytes.sublist(dataStart + 8, dataStart + packetLen),
-        0,
-        tags,
+({int serial, int sampleRate, int preSkip})? _findOggStream(Uint8List bytes) {
+  for (final page in _oggPages(bytes)) {
+    if ((page.flags & 3) != 2 || page.sequence != 0) continue;
+    final start = page.dataStart;
+    final length = page.end - start;
+    if (length >= 19 &&
+        _startsWithAscii(bytes, start, 'OpusHead') &&
+        bytes[start + 8] < 16 &&
+        bytes[start + 9] != 0) {
+      return (
+        serial: page.serial,
+        sampleRate: 48000,
+        preSkip: bytes[start + 10] | (bytes[start + 11] << 8),
       );
-      break;
     }
-    offset = dataStart + packetLen;
+    if (length >= 30 &&
+        bytes[start] == 1 &&
+        _startsWithAscii(bytes, start + 1, 'vorbis') &&
+        _u32LE(bytes, start + 7) == 0 &&
+        bytes[start + 11] != 0 &&
+        (bytes[start + 29] & 1) != 0) {
+      final sampleRate = _u32LE(bytes, start + 12);
+      if (sampleRate > 0) {
+        return (serial: page.serial, sampleRate: sampleRate, preSkip: 0);
+      }
+    }
+  }
+  return null;
+}
+
+Iterable<Uint8List> _oggPackets(Uint8List bytes, int serial) sync* {
+  BytesBuilder? pending;
+  int? previousSequence;
+  for (final page in _oggPages(bytes)) {
+    if (page.serial != serial) continue;
+    final continued = (page.flags & 1) != 0;
+    if (!continued || page.sequence != (previousSequence ?? -1) + 1) {
+      pending = null;
+    }
+    previousSequence = page.sequence;
+    var skipPacket = continued && pending == null;
+    var start = page.dataStart;
+    var end = start;
+    for (var i = page.offset + 27; i < page.dataStart; i++) {
+      final lace = bytes[i];
+      end += lace;
+      if (lace == 255) continue;
+      if (!skipPacket) {
+        final chunk = Uint8List.sublistView(bytes, start, end);
+        if (pending != null) {
+          pending.add(chunk);
+          yield pending.takeBytes();
+          pending = null;
+        } else {
+          yield chunk;
+        }
+      }
+      skipPacket = false;
+      start = end;
+    }
+    if (!skipPacket && start < end) {
+      (pending ??= BytesBuilder(
+        copy: false,
+      )).add(Uint8List.sublistView(bytes, start, end));
+    }
+  }
+}
+
+Future<_ParsedTags> _parseOgg(
+  RandomAccessFile handle,
+  Uint8List head,
+  int fileLength,
+) async {
+  final tags = _ParsedTags();
+  final stream = _findOggStream(head);
+  if (stream == null) return tags;
+  for (final packet in _oggPackets(head, stream.serial)) {
+    final comments = _oggComments(packet);
+    if (comments == null) continue;
+    _readVorbisComments(comments, 0, tags);
+    break;
+  }
+
+  final tail = fileLength <= head.length
+      ? head
+      : await _readSlice(
+          handle,
+          fileLength > _oggTailBytes ? fileLength - _oggTailBytes : 0,
+          _oggTailBytes,
+        );
+  var lastSequence = -1;
+  var lastGranule = -1;
+  for (final page in _oggPages(tail, search: true)) {
+    if (page.serial != stream.serial || page.sequence <= lastSequence) continue;
+    lastSequence = page.sequence;
+    // -1 denotes a page with no completed packet; a truncated final page is
+    // ignored by the page reader, leaving the last complete page's duration.
+    if (page.granule < lastGranule) continue;
+    lastGranule = page.granule;
+  }
+  final samples = lastGranule - stream.preSkip;
+  if (samples > 0) {
+    // Opus granules always use 48 kHz, not OpusHead's input-rate hint.
+    tags.duration = Duration(
+      microseconds:
+          samples * Duration.microsecondsPerSecond ~/ stream.sampleRate,
+    );
   }
   return tags;
+}
+
+Uint8List? _oggComments(Uint8List packet) {
+  if (packet.length >= 8 && _startsWithAscii(packet, 0, 'OpusTags')) {
+    return Uint8List.sublistView(packet, 8);
+  }
+  if (packet.length >= 7 &&
+      packet[0] == 3 &&
+      _startsWithAscii(packet, 1, 'vorbis')) {
+    return Uint8List.sublistView(packet, 7);
+  }
+  return null;
 }
 
 void _readVorbisComments(Uint8List data, int offset, _ParsedTags out) {
@@ -806,32 +1080,11 @@ Future<Uint8List?> _readFlacArtwork(
 }
 
 Uint8List? _readOggArtwork(Uint8List bytes) {
-  var offset = 0;
-  while (offset + 27 <= bytes.length) {
-    if (!_startsWithAscii(bytes, offset, 'OggS')) break;
-    final segments = bytes[offset + 26];
-    final tableStart = offset + 27;
-    if (tableStart + segments > bytes.length) break;
-    var packetLen = 0;
-    for (var i = 0; i < segments; i++) {
-      packetLen += bytes[tableStart + i];
-    }
-    final dataStart = tableStart + segments;
-    if (dataStart + packetLen > bytes.length) break;
-
-    Uint8List? commentBlock;
-    if (packetLen > 7 &&
-        _startsWithAscii(bytes, dataStart + 1, 'vorbis') &&
-        bytes[dataStart] == 3) {
-      commentBlock = bytes.sublist(dataStart + 7, dataStart + packetLen);
-    } else if (packetLen > 8 &&
-        _startsWithAscii(bytes, dataStart, 'OpusTags')) {
-      commentBlock = bytes.sublist(dataStart + 8, dataStart + packetLen);
-    }
-    if (commentBlock != null) {
-      return _findOggPictureComment(commentBlock);
-    }
-    offset = dataStart + packetLen;
+  final stream = _findOggStream(bytes);
+  if (stream == null) return null;
+  for (final packet in _oggPackets(bytes, stream.serial)) {
+    final comments = _oggComments(packet);
+    if (comments != null) return _findOggPictureComment(comments);
   }
   return null;
 }

@@ -243,12 +243,11 @@ void main() {
     () async {
       final dir = Directory.systemTemp.createTempSync('sone_embedded_state_');
       addTearDown(() => dir.deleteSync(recursive: true));
-      final musicDir = Directory('${dir.path}/music')..createSync();
+      final musicDir = Directory('${dir.resolveSymbolicLinksSync()}/music')
+        ..createSync();
       final songFile = File('${musicDir.path}/song.mp3')
         ..writeAsBytesSync([0x01, 0x02, 0x03]);
-      final canonicalSongPath = File(
-        '${musicDir.resolveSymbolicLinksSync()}/song.mp3',
-      ).path;
+      final songPath = songFile.path;
 
       const meta = AudioMetadata(
         title: 'Song',
@@ -263,10 +262,11 @@ void main() {
         readMetadata: (_) async => meta,
       );
       await lib.addFolder(musicDir.path);
-      expect(lib.isKnownNoEmbedded(canonicalSongPath), isFalse);
+      await lib.rescan();
+      expect(lib.isKnownNoEmbedded(songPath), isFalse);
 
-      lib.markEmbeddedResult(canonicalSongPath, hasEmbedded: false);
-      expect(lib.isKnownNoEmbedded(canonicalSongPath), isTrue);
+      lib.markEmbeddedResult(songPath, hasEmbedded: false);
+      expect(lib.isKnownNoEmbedded(songPath), isTrue);
       await lib.close();
 
       final reopened = LocalLibraryController.openSync(
@@ -274,14 +274,14 @@ void main() {
         defaultFolders: const [],
         readMetadata: (_) async => meta,
       );
-      expect(reopened.isKnownNoEmbedded(canonicalSongPath), isTrue);
+      expect(reopened.isKnownNoEmbedded(songPath), isTrue);
 
       songFile.writeAsBytesSync([0x01, 0x02, 0x03, 0x04, 0x05]);
       songFile.setLastModifiedSync(
         DateTime.now().add(const Duration(seconds: 5)),
       );
       await reopened.rescan();
-      expect(reopened.isKnownNoEmbedded(canonicalSongPath), isFalse);
+      expect(reopened.isKnownNoEmbedded(songPath), isFalse);
       await reopened.close();
     },
   );
