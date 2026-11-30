@@ -47,3 +47,7 @@ app.*.map.json
 /android/app/debug
 /android/app/profile
 /android/app/release
+
+# Android release signing materials (restored from CI secrets only).
+/android/key.properties
+/android/*.jks

@@ -120,6 +120,13 @@ Android, Windows x64 и macOS Universal. GitHub Release публикуется �
 репозитория и используй тот же ключ для следующих выпусков APK. Без ключа релиз
 не публикуется.
 
+Релизный workflow восстанавливает ключ скриптом
+`scripts/configure_android_signing.py` в `android/key.properties` и
+`android/ci-release-key.jks`; Gradle подписывает APK этими данными, а шаг
+`apksigner verify` проверяет результат. Оба файла в `.gitignore`, после сборки
+удаляются, а без `key.properties` локальная release-сборка подписывается
+отладочным ключом.
+
 1. Перед публичным выпуском проверь запуск на чистых целевых системах и
    [условия распространения библиотек и Telegram API](ARCHITECTURE.md#risk-register).
 2. Обнови `version` в `pubspec.yaml`, например `1.0.0+1`. Увеличивай номер сборки
