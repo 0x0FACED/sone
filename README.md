@@ -1,98 +1,129 @@
 <p align="center">
-  <img src="linux/packaging/icons/hicolor/128x128/apps/dev.sone.sone.png" width="76" height="76" alt="Логотип Sone">
+  <img src="linux/packaging/icons/hicolor/128x128/apps/dev.sone.sone.png" width="76" height="76" alt="Sone logo">
 </p>
 
 <h1 align="center">Sone</h1>
 
-**Музыкальный плеер для твоей коллекции.** Слушай файлы с устройства,
-собирай собственные плейлисты, а на Linux добавляй музыку из Telegram.
-Для локальных файлов не нужен аккаунт, и они играют без интернета.
+**A music player for your own collection.** Play files stored on your device,
+build your own playlists, and on Linux add music from Telegram. Local files need
+no account and play offline.
 
-[Установить Sone](#установка) · [Что умеет](#что-умеет-sone) · [История изменений](CHANGELOG.md)
+[Install](#installation) · [Features](#features) · [Changelog](CHANGELOG.md)
 
-## Как выглядит
+> [!WARNING]
+> **Personal project, provided as is.** Sone is a non-commercial app written for
+> its author's own library, not a music service. It ships no music, has no
+> catalog, search engine or downloader, and does not provide access to content
+> you do not already have.
+>
+> - It plays audio files that are already on your disk.
+> - On Linux it indexes audio that is already available in your own Telegram
+>   account — Saved Messages or chats you belong to — using your own API
+>   credentials. Nothing is fetched from third-party sites.
+> - You are responsible for your own files, for following the
+>   [Telegram API Terms of Service](https://core.telegram.org/api/terms) and for
+>   the copyright law of your country. Do not use Sone to redistribute other
+>   people's content.
+> - Not affiliated with, endorsed by, or supported by Telegram, Spotify, Apple
+>   or any music label.
+> - No warranty of any kind. Back up your files; the author is not liable for
+>   data loss or account restrictions. Telegram content that is secret,
+>   protected or set to expire is not indexed.
 
-**На компьютере** — медиатека, плеер и очередь в одном окне.
+## Screenshots
 
-![Sone на Linux: список треков, обложка текущего трека и очередь воспроизведения](docs/screenshots/linux-library.webp)
+**Desktop** — library, player and queue in one window.
 
-**На Android** — медиатека с мини-плеером и полноэкранный плеер.
+![Sone on Linux: track list, current artwork and the playback queue](docs/screenshots/linux-library.webp)
+
+**Android** — library with a mini player, and a full-screen player.
 
 <p>
-  <img src="docs/screenshots/android-library.webp" width="260" alt="Медиатека Sone на Android: треки и мини-плеер">
-  <img src="docs/screenshots/android-player.webp" width="260" alt="Экран воспроизведения на Android: обложка, перемотка и управление очередью">
+  <img src="docs/screenshots/android-library.webp" width="260" alt="Sone library on Android: tracks and mini player">
+  <img src="docs/screenshots/android-player.webp" width="260" alt="Sone playback screen on Android: artwork, seek bar and queue controls">
 </p>
 
-*Демонстрационная коллекция в приложении на Linux и на эмуляторе Android.*
+*The demo collection running on Linux and on an Android emulator.*
 
-## Что умеет Sone
+## Features
 
-- **Организовать медиатеку.** Добавляй папки с музыкой, просматривай альбомы и
-  исполнителей, ищи уже добавленные треки по названию, исполнителю или альбому.
-  На компьютере `Ctrl+F` (на macOS `Cmd+F`) ставит курсор в строку поиска.
-- **Собрать плейлист.** Сохраняй подборки и добавляй любимые треки в избранное.
-  У локальных треков можно менять название, исполнителя и обложку, не переписывая
-  исходный файл.
-- **Управлять очередью.** Ставь трек следующим, меняй порядок, удаляй треки из очереди,
-  включай перемешивание и повтор. На Android можно управлять музыкой из
-  медиауведомления, на Linux — через системное управление воспроизведением.
-- **Разобрать возможные дубликаты.** Выбирай, какие копии оставить в медиатеке.
-  Sone не удаляет исходные файлы с диска.
-- **Подобрать обложки.** Если в файле нет обложки, Sone может поискать её в открытых
-  музыкальных каталогах. Поиск обложек можно отключить в настройках.
+- **Organize your library.** Add music folders, browse albums and artists, and
+  search the tracks you already added by title, artist or album. On a computer
+  `Ctrl+F` (on macOS `Cmd+F`) focuses the search field.
+- **Build playlists.** Save your own selections and favorite tracks. For local
+  files you can change title, artist and cover art without rewriting the source
+  file.
+- **Control the queue.** Play a track next, reorder it, remove entries, and turn
+  on shuffle and repeat. On Android you can control playback from the media
+  notification; on Linux through the system media controls.
+- **Review possible duplicates.** Choose which copies to keep. Sone does not
+  delete the original files from disk unless you explicitly ask it to.
+- **Find cover art.** If a file has no embedded artwork, Sone can look it up in
+  open music catalogs. You can turn this off in Settings.
+- **Stay in sync with the system.** Sone asks for audio focus on Android, pauses
+  when another app takes it or headphones are unplugged, and pauses on Linux when
+  the output it is playing to disappears.
 
-Интерфейс доступен на русском и английском.
+The interface is available in English and Russian.
 
-## Установка
+## Installation
 
-Открой [Releases](../../releases) этого репозитория и выбери сборку в разделе **Assets**:
+Open [Releases](../../releases) and pick a build from **Assets**:
 
-| Платформа | Как запустить |
+| Platform | How to run |
 | --- | --- |
-| **Linux x64** | Распакуй `sone-linux-x64.tar.gz` целиком и запусти `sone`. Проверь [системные зависимости](docs/DEVELOPMENT.md#системные-зависимости-linux). |
-| **Android 7.0+** | Открой `sone-android.apk` на телефоне. Android может запросить разрешение на установку из этого источника. |
-| **Windows x64** | Распакуй `sone-windows-x64.zip` и запусти `sone.exe`. Нужен [Visual C++ Redistributable x64](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist). |
-| **macOS, Apple Silicon и Intel** | Распакуй `sone-macos-universal.zip` и открой `sone.app`. Сборка не нотарифицирована, поэтому macOS может заблокировать первый запуск. |
+| **Linux x64** | Extract `sone-linux-x64.tar.gz` as a whole and run `sone`. Check the [system requirements](docs/DEVELOPMENT.md). |
+| **Android 7.0+** | Open `sone-android.apk` on the phone. Android may ask for permission to install from this source. |
+| **Windows x64** | Extract `sone-windows-x64.zip` and run `sone.exe`. Requires the [Visual C++ Redistributable x64](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist). |
+| **macOS, Apple Silicon and Intel** | Extract `sone-macos-universal.zip` and open `sone.app`. The build is not notarized, so macOS may block the first launch. |
 
-Если в **Releases** пока пусто, готовая сборка ещё не опубликована. Для iOS и браузера сборок нет.
+If **Releases** is empty, no build has been published yet. There are no iOS or
+browser builds.
 
-Sone проверяет новые публичные релизы GitHub при первом открытии настроек.
-На Android можно скачать APK в **Настройки → О приложении** и подтвердить
-обновление в системном установщике. На компьютере Sone открывает страницу
-релиза: скачай новый архив и замени приложение вручную.
+Sone checks for new public GitHub releases the first time you open Settings. On
+Android you can download the APK in **Settings → About** and confirm the update
+in the system installer. On desktop Sone opens the release page: download the
+new archive and replace the app manually.
 
-## С чего начать
+## Getting started
 
-**Музыка с устройства.** Открой **Настройки → Локальные папки**, добавь папку
-с музыкой и вернись в **Мою музыку**. На Android при первом запуске разреши
-доступ к аудио: приложение подхватит стандартные папки `Music` и `Download`,
-если они есть. На телефоне коснись трека, чтобы начать слушать; на компьютере — дважды кликни.
-Чтобы перечитать уже добавленные папки, нажми значок обновления рядом с
-заголовком **Моя музыка**.
-На телефоне открой альбом, исполнителя или плейлист и потяни экран вниз,
-чтобы вернуться к коллекции.
+**Music from your device.** Open **Settings → Local folders**, add a music
+folder, and return to **My Music**. On Android grant audio access on first
+launch: the app picks up the default `Music` and `Download` folders if they
+exist. Tap a track on the phone to start listening; double-click on a computer.
+To re-read folders you already added, press the refresh icon next to the
+**My Music** heading. On the phone, open an album, artist or playlist and swipe
+down to return to the collection.
 
-Зажми локальный трек и отметь остальные. **Убрать из медиатеки** оставит
-файлы на диске: **Пересканировать папки** вернёт их в Sone. **Удалить с
-устройства** после подтверждения удалит сами файлы, если система разрешит.
-На Android может появиться дополнительное системное подтверждение.
+Long-press a local track to select others. **Remove from library** keeps the
+files on disk: **Rescan folders** brings them back. **Delete from device**
+removes the files themselves after confirmation, if the system allows it. Android
+may show an additional system confirmation.
 
-### Музыка из Telegram
+### Music from Telegram
 
-**Только на Linux.** Чтобы добавить музыку из «Избранного Telegram» или другого чата:
+**Linux only.** To add music from Telegram Saved Messages or another chat:
 
-1. Получи свои API ID и API hash в **API development tools** на [my.telegram.org](https://my.telegram.org).
-2. Открой **Настройки → Telegram → Подключить Telegram**. Sone спросит API ID и хеш, если они ещё не сохранены в системной связке ключей. Введи номер телефона: Sone подскажет, где искать код. Если Telegram разрешит повтор, кнопка **Отправить код снова** станет доступна после отсчёта. Если Telegram запросит пароль двухэтапной защиты, введи его в Sone.
-3. Нажми **Выбрать чат Telegram** и выбери один чат. Треки появятся по мере сканирования. Для первого воспроизведения трек скачивается целиком.
+1. Get your own API ID and API hash from **API development tools** on
+   [my.telegram.org](https://my.telegram.org).
+2. Open **Settings → Telegram → Connect Telegram**. Sone asks for the API ID and
+   hash unless they are already stored in the system keyring. Enter your phone
+   number: Sone tells you where the code is delivered. If Telegram permits a
+   resend, **Send code again** becomes available after a countdown. If Telegram
+   asks for a two-step verification password, enter it in Sone.
+3. Press **Choose Telegram chat** and pick one chat. Tracks appear as the scan
+   progresses. The first playback downloads the whole track.
 
-Если ошибся номером до завершения входа, нажми **Другой номер** на экране кода.
-Если уже вошёл, выбери **Настройки → Telegram → Выйти из Telegram**, затем
-подключи другой аккаунт. API-данные и локальная медиатека сохранятся, а
-загрузки из Telegram могут быть удалены. Чтобы явно заменить `api_id` и
-`api_hash`, нажми **Изменить API-данные** в настройках или в форме входа.
+If you mistyped the number before signing in, press **Another number** on the
+code screen. If you are already signed in, choose
+**Settings → Telegram → Sign out of Telegram** and connect another account. API
+credentials and your local library are preserved; Telegram downloads may be
+removed. To explicitly replace `api_id` and `api_hash`, press
+**Change API data** in Settings or in the sign-in form.
 
-Sone не ищет музыку по всему Telegram и не импортирует её из YouTube или SoundCloud.
+Sone does not search all of Telegram and does not import music from YouTube or
+SoundCloud.
 
 ---
 
-[Для разработчиков: сборка, диагностика и выпуск релизов](docs/DEVELOPMENT.md)
+[For developers: building, diagnostics and releases](docs/DEVELOPMENT.md)
