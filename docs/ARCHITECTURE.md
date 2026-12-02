@@ -19,6 +19,11 @@ Use account + chat ID + message ID as source identity; do not assume Telegram fi
 
 Playback owns queue, current track, repeat/shuffle, position and transport state. Guard against stale downloads on rapid track changes. A cache entry in use must not be evicted. Initial playback strategy: complete download, then play locally; prefetch next tracks under bounded concurrency. Offline playback only for available cached files. True range streaming is deferred.
 
+The controller opens one file at a time. Disable libmpv's `gapless-audio`
+for this model: the native EOF event must wait for the output buffer to
+drain before the controller stops or opens another file. Neither catalog
+duration nor the last position update is a completion signal.
+
 ## First spike acceptance
 On Linux: authorize a real account using locally supplied Telegram API credentials, select one chat, index audio, download and play a track, seek/pause/resume, switch tracks, verify MPRIS via `playerctl`. Restart and verify local catalog/session persistence. Document packaging constraints, credentials handling and any unresolved risks. Use local fixtures for automated tests; never require real credentials in CI.
 
@@ -140,6 +145,14 @@ stream moves between healthy outputs. MPRIS advertises the controller
 state; the compositor or keyboard daemon chooses which player receives
 global media keys.
 
+On macOS, the same MIT `audio_service` dependency exposes Now Playing and
+receives commands from `MPRemoteCommandCenter`. It does not use Android's
+foreground/focus handshake. On Windows, the runner uses
+[`ISystemMediaTransportControlsInterop::GetForWindow`](https://learn.microsoft.com/en-us/windows/win32/api/systemmediatransportcontrolsinterop/nf-systemmediatransportcontrolsinterop-isystemmediatransportcontrolsinterop-getforwindow)
+from the Windows SDK and forwards commands on the Flutter platform thread.
+Both publish one session for the window's playback controller; neither
+installs a global keyboard hook.
+
 ### GitHub release updates
 
 The application-owned update controller checks once when Settings opens,
@@ -177,6 +190,20 @@ re-reads older duration revisions without discarding user metadata. Duration
 parsing uses the container signature before the filename extension, and MP3
 timing uses complete MPEG audio frames rather than a first-frame bitrate. Ogg
 Opus and Vorbis use granule positions from the audio stream's last page.
+
+Local metadata reads ID3 in MP3 and tagged AAC, comments in FLAC and
+Ogg/Vorbis/Opus, metadata atoms in M4A, and RIFF INFO or embedded ID3 in WAV.
+Track artist wins over performer, album artist and author where those tags
+exist. Missing fields fall back individually to the filename; a plain
+filename does not supply an artist. A metadata revision re-reads older
+records without changing duration revisions, user edits or removals.
+
+Telegram uses the title and performer supplied by TDLib first. Indexing
+can fill missing fields from an already downloaded file but does not
+request media. The first playback download can fill missing artist, album
+and duration, then update the saved catalog and the selected track. A
+title supplied by the file in place of a filename fallback is picked up on
+the next source scan.
 
 ### Local cover-art enrichment
 

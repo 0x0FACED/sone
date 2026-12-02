@@ -38,6 +38,11 @@ same single-line scroll and fade reset. Player covers crossfade inside a
 fixed square; reduced motion uses static labels and an immediate cover swap.
 On phones, album and artist detail sheets slide below the stationary wordmark
 and dismiss with the same downward gesture as playlists.
+On narrow screens the mini-player follows a downward drag. Dismissing it
+stops playback and hides the card without clearing the queue. When the
+keyboard opens, the bottom chrome slides and fades from a fixed safe-area
+anchor; only the scroll viewport follows the keyboard. Reduced motion
+applies the same visibility and layout changes immediately.
 
 ## Interaction
 Hover/focus/pressed/disabled/selected states; keyboard tab order and shortcuts that do not intercept text inputs. Visible focus, tooltips for icon-only actions, screen-reader labels, reduced-motion support. Use short subtle transitions, no layout shifts during artwork loading. Persist relevant UI preferences.

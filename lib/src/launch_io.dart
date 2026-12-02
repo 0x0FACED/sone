@@ -7,10 +7,11 @@ import 'package:flutter/widgets.dart';
 import 'audio/media_kit_audio.dart';
 import 'local/local_library.dart';
 import 'platform/android_audio_focus.dart';
-import 'platform/android_media.dart';
 import 'platform/android_storage.dart';
+import 'platform/audio_service_media.dart';
 import 'platform/linux_audio_route.dart';
 import 'platform/mpris.dart';
+import 'platform/windows_media.dart';
 import 'playback.dart';
 import 'session/linux_session.dart';
 import 'shell/workspace.dart';
@@ -66,6 +67,21 @@ Future<bool> launchNativeApp() async {
                     localLibrary.resolveTrackArtwork(track, priority: true),
                 artworkNotifier: localLibrary,
               );
+              return media.close;
+            }
+          : Platform.isMacOS
+          ? () async {
+              final media = await MacOSMediaService.start(
+                playback,
+                resolveArtwork: (track) =>
+                    localLibrary.resolveTrackArtwork(track, priority: true),
+                artworkNotifier: localLibrary,
+              );
+              return media.close;
+            }
+          : Platform.isWindows
+          ? () async {
+              final media = await WindowsMediaService.start(playback);
               return media.close;
             }
           : null,

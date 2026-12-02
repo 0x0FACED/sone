@@ -35,7 +35,10 @@ bool isSupportedAudioPath(String path) {
 const _maxMetadataBytes = 16 * 1024 * 1024;
 
 /// Reads basic audio tags and duration without playback, including Ogg granules.
-Future<AudioMetadata> readAudioMetadata(String path) async {
+Future<AudioMetadata> readAudioMetadata(
+  String path, {
+  bool filenameFallback = true,
+}) async {
   final file = File(path);
   RandomAccessFile? handle;
   try {
@@ -48,28 +51,32 @@ Future<AudioMetadata> readAudioMetadata(String path) async {
     if (format == _AudioFormat.mp3) {
       parsed = await _parseMp3(handle, header, length);
     } else if (format == _AudioFormat.flac) {
-      parsed = await _parseFlac(handle, header);
+      parsed = await _parseFlac(handle, header, length);
     } else if (format == _AudioFormat.ogg) {
       parsed = await _parseOgg(handle, header, length);
     } else if (format == _AudioFormat.mp4) {
       parsed = await _parseMp4(handle, header, length);
     } else if (format == _AudioFormat.wav) {
-      parsed = _parseWav(header);
+      parsed = await _parseWav(handle, header, length);
     }
 
-    final fallback = _fallbackFromFilename(path);
+    final fallback = filenameFallback
+        ? _fallbackFromFilename(path)
+        : (title: '', artist: '');
     final title = _clean(parsed?.title ?? '');
     final artist = _clean(parsed?.artist ?? '');
     final album = _clean(parsed?.album ?? '');
     final duration = parsed?.duration ?? Duration.zero;
     return AudioMetadata(
       title: title.isEmpty ? fallback.title : title,
-      artist: artist.isEmpty && title.isEmpty ? fallback.artist : artist,
+      artist: artist.isEmpty ? fallback.artist : artist,
       album: album,
       duration: duration < Duration.zero ? Duration.zero : duration,
     );
   } catch (_) {
-    final fallback = _fallbackFromFilename(path);
+    final fallback = filenameFallback
+        ? _fallbackFromFilename(path)
+        : (title: '', artist: '');
     return AudioMetadata(
       title: fallback.title,
       artist: fallback.artist,
@@ -116,6 +123,16 @@ Future<Uint8List?> readAudioArtwork(String path) async {
 final class _ParsedTags {
   String title = '';
   String artist = '';
+  int _artistPriority = 0;
+
+  void setArtist(String value, int priority) {
+    final cleaned = _clean(value);
+    if (cleaned.isNotEmpty && priority > _artistPriority) {
+      artist = cleaned;
+      _artistPriority = priority;
+    }
+  }
+
   String album = '';
   Duration duration = Duration.zero;
 }
@@ -173,7 +190,33 @@ _AudioFormat _detectAudioFormat(Uint8List head, String path) {
   return (title: stem, artist: '');
 }
 
-String _clean(String value) => value.replaceAll('\u0000', '').trim();
+String _clean(String value) => value
+    .split('\u0000')
+    .map((part) => part.trim())
+    .where((part) => part.isNotEmpty)
+    .join(' / ');
+
+// A track performer wins over album-level attribution, then explicit author.
+// Composer alone is not evidence that the composer performs the recording.
+void _readNamedTag(String key, String value, _ParsedTags out) {
+  final normalized = key.trim().toUpperCase().replaceAll(RegExp(r'[_ -]'), '');
+  final text = _clean(value);
+  if (text.isEmpty) return;
+  switch (normalized) {
+    case 'TITLE':
+      if (out.title.isEmpty) out.title = text;
+    case 'ARTIST' || 'ARTISTS':
+      out.setArtist(text, 4);
+    case 'PERFORMER':
+      out.setArtist(text, 3);
+    case 'ALBUMARTIST' || 'ALBUMARTISTS':
+      out.setArtist(text, 2);
+    case 'AUTHOR':
+      out.setArtist(text, 1);
+    case 'ALBUM':
+      if (out.album.isEmpty) out.album = text;
+  }
+}
 
 bool _startsWithAscii(Uint8List bytes, int offset, String ascii) {
   if (offset < 0 || offset + ascii.length > bytes.length) return false;
@@ -212,7 +255,11 @@ Future<_ParsedTags> _parseMp3(
     final totalTagBytes = 10 + tagSize;
     final tagBytes = totalTagBytes <= head.length
         ? head
-        : await _readSlice(handle, 0, totalTagBytes.clamp(10, 4 * 1024 * 1024));
+        : await _readSlice(
+            handle,
+            0,
+            totalTagBytes.clamp(10, _maxMetadataBytes),
+          );
     _readId3v2Frames(tagBytes, version, flags, totalTagBytes, tags);
   }
 
@@ -244,6 +291,21 @@ void _readId3v2Frames(
   int tagEnd,
   _ParsedTags out,
 ) {
+  if (version < 2 || version > 4 || (version == 2 && flags & 0x40 != 0)) {
+    return;
+  }
+  // v2.3 sizes describe the de-unsynchronised tag; v2.4 sizes describe
+  // individual stored frames, whose payload is de-unsynchronised below.
+  if (version < 4 && flags & 0x80 != 0) {
+    bytes = _removeUnsync(
+      Uint8List.sublistView(
+        bytes,
+        0,
+        tagEnd < bytes.length ? tagEnd : bytes.length,
+      ),
+    );
+    tagEnd = bytes.length;
+  }
   final limit = tagEnd < bytes.length ? tagEnd : bytes.length;
   var pos = 10;
   // Extended header (ID3v2.3 / v2.4).
@@ -264,19 +326,50 @@ void _readId3v2Frames(
         : version == 4
         ? _synchsafe32(bytes, pos + 4)
         : _u32BE(bytes, pos + 4);
+    final frameFlags = isV2 ? 0 : bytes[pos + 9];
     pos += headerSize;
     if (size <= 0 || pos + size > limit) break;
 
-    final payload = bytes.sublist(pos, pos + size);
+    var payload = Uint8List.sublistView(bytes, pos, pos + size);
     pos += size;
+    // Compressed/encrypted frames cannot be interpreted as text.
+    if (version == 3 && frameFlags & 0xC0 != 0 ||
+        version == 4 && frameFlags & 0x0C != 0) {
+      continue;
+    }
+    if (version == 4 && (frameFlags & 0x02 != 0 || flags & 0x80 != 0)) {
+      payload = _removeUnsync(payload);
+    }
+    var prefix = 0;
+    if (version == 3 && frameFlags & 0x20 != 0 ||
+        version == 4 && frameFlags & 0x40 != 0) {
+      prefix++;
+    }
+    if (version == 4 && frameFlags & 0x01 != 0) prefix += 4;
+    if (prefix >= payload.length) continue;
+    payload = Uint8List.sublistView(payload, prefix);
 
     switch (id) {
       case 'TIT2' || 'TT2':
-        out.title = _decodeId3Text(payload);
+        final text = _clean(_decodeId3Text(payload));
+        if (out.title.isEmpty) out.title = text;
       case 'TPE1' || 'TP1':
-        out.artist = _decodeId3Text(payload);
+        out.setArtist(_decodeId3Text(payload), 4);
+      case 'TPE2' || 'TP2':
+        out.setArtist(_decodeId3Text(payload), 2);
       case 'TALB' || 'TAL':
-        out.album = _decodeId3Text(payload);
+        final text = _clean(_decodeId3Text(payload));
+        if (out.album.isEmpty) out.album = text;
+      case 'TXXX' || 'TXX':
+        final text = _decodeId3Text(payload);
+        final separator = text.indexOf('\u0000');
+        if (separator > 0) {
+          _readNamedTag(
+            text.substring(0, separator),
+            text.substring(separator + 1),
+            out,
+          );
+        }
     }
   }
 }
@@ -286,7 +379,7 @@ String _decodeId3Text(Uint8List payload) {
   final encoding = payload[0];
   final data = payload.sublist(1);
   return switch (encoding) {
-    0 => _decodeLatin1(data, 0, data.length),
+    0 => latin1.decode(data),
     1 => _decodeUtf16Bom(data),
     2 => _decodeUtf16(data, bigEndian: true),
     3 => utf8.decode(data, allowMalformed: true),
@@ -317,10 +410,9 @@ String _decodeUtf16(Uint8List bytes, {required bool bigEndian}) {
     final code = bigEndian
         ? (bytes[i] << 8) | bytes[i + 1]
         : bytes[i] | (bytes[i + 1] << 8);
-    if (code == 0) break;
     units.add(code);
   }
-  return String.fromCharCodes(units).trim();
+  return String.fromCharCodes(units);
 }
 
 // Three complete frames establish sync; one isolated marker in tags/payload does
@@ -515,37 +607,46 @@ Future<Duration> _readMp3Duration(
   );
 }
 
-Future<_ParsedTags> _parseFlac(RandomAccessFile handle, Uint8List head) async {
+Future<_ParsedTags> _parseFlac(
+  RandomAccessFile handle,
+  Uint8List head,
+  int fileLength,
+) async {
   final tags = _ParsedTags();
   if (!_startsWithAscii(head, 0, 'fLaC')) return tags;
 
-  var bytes = head;
   var pos = 4;
-  while (pos + 4 <= bytes.length) {
-    final header = bytes[pos];
-    final isLast = (header & 0x80) != 0;
-    final type = header & 0x7F;
-    final length = _u24BE(bytes, pos + 1);
+  while (pos + 4 <= fileLength) {
+    final blockHeader = pos + 4 <= head.length
+        ? Uint8List.sublistView(head, pos, pos + 4)
+        : await _readSlice(handle, pos, 4);
+    if (blockHeader.length < 4) break;
+    final isLast = blockHeader[0] & 0x80 != 0;
+    final type = blockHeader[0] & 0x7F;
+    final length = _u24BE(blockHeader, 1);
     pos += 4;
-    if (pos + length > bytes.length && pos + length <= 2 * 1024 * 1024) {
-      bytes = await _readSlice(handle, 0, pos + length);
+    if (pos + length > fileLength) break;
+    // Skip pictures and padding without loading them just to reach comments.
+    if (type != 0 && type != 4 || length > _maxMetadataBytes) {
+      pos += length;
+      if (isLast) break;
+      continue;
     }
-    if (pos + length > bytes.length) break;
+    final body = pos + length <= head.length
+        ? Uint8List.sublistView(head, pos, pos + length)
+        : await _readSlice(handle, pos, length);
+    if (body.length < length) break;
 
     if (type == 0 && length >= 18) {
-      final sampleRate =
-          (bytes[pos + 10] << 12) |
-          (bytes[pos + 11] << 4) |
-          (bytes[pos + 12] >> 4);
-      final totalSamples =
-          ((bytes[pos + 13] & 0x0F) << 32) | _u32BE(bytes, pos + 14);
+      final sampleRate = (body[10] << 12) | (body[11] << 4) | (body[12] >> 4);
+      final totalSamples = ((body[13] & 0x0F) << 32) | _u32BE(body, 14);
       if (sampleRate > 0 && totalSamples > 0) {
         tags.duration = Duration(
           milliseconds: (totalSamples * 1000) ~/ sampleRate,
         );
       }
     } else if (type == 4) {
-      _readVorbisComments(bytes.sublist(pos, pos + length), 0, tags);
+      _readVorbisComments(body, 0, tags);
     }
     pos += length;
     if (isLast) break;
@@ -718,11 +819,19 @@ Future<_ParsedTags> _parseOgg(
   final tags = _ParsedTags();
   final stream = _findOggStream(head);
   if (stream == null) return tags;
-  for (final packet in _oggPackets(head, stream.serial)) {
-    final comments = _oggComments(packet);
-    if (comments == null) continue;
-    _readVorbisComments(comments, 0, tags);
-    break;
+  var commentsRead = false;
+  for (var attempt = 0; attempt < 2; attempt++) {
+    final bytes = attempt == 0
+        ? head
+        : await _readSlice(handle, 0, _maxMetadataBytes);
+    for (final packet in _oggPackets(bytes, stream.serial)) {
+      final comments = _oggComments(packet);
+      if (comments == null) continue;
+      _readVorbisComments(comments, 0, tags);
+      commentsRead = true;
+      break;
+    }
+    if (commentsRead || head.length >= fileLength) break;
   }
 
   final tail = fileLength <= head.length
@@ -783,38 +892,75 @@ void _readVorbisComments(Uint8List data, int offset, _ParsedTags out) {
     pos += len;
     final eq = comment.indexOf('=');
     if (eq <= 0) continue;
-    final key = comment.substring(0, eq).toUpperCase();
-    final value = comment.substring(eq + 1).trim();
-    switch (key) {
-      case 'TITLE':
-        if (out.title.isEmpty) out.title = value;
-      case 'ARTIST':
-        if (out.artist.isEmpty) out.artist = value;
-      case 'ALBUM':
-        if (out.album.isEmpty) out.album = value;
-    }
+    _readNamedTag(comment.substring(0, eq), comment.substring(eq + 1), out);
   }
 }
 
-_ParsedTags _parseWav(Uint8List bytes) {
+Future<_ParsedTags> _parseWav(
+  RandomAccessFile handle,
+  Uint8List head,
+  int fileLength,
+) async {
   final tags = _ParsedTags();
-  if (!_startsWithAscii(bytes, 0, 'RIFF') ||
-      !_startsWithAscii(bytes, 8, 'WAVE')) {
+  if (!_startsWithAscii(head, 0, 'RIFF') ||
+      !_startsWithAscii(head, 8, 'WAVE')) {
     return tags;
   }
   var byteRate = 0;
   var dataSize = 0;
   var pos = 12;
-  while (pos + 8 <= bytes.length) {
-    final id = String.fromCharCodes(bytes, pos, pos + 4);
-    final size = _u32LE(bytes, pos + 4);
+  while (pos + 8 <= fileLength) {
+    final header = await _readSlice(handle, pos, 8);
+    if (header.length < 8) break;
+    final id = String.fromCharCodes(header, 0, 4);
+    final size = _u32LE(header, 4);
     pos += 8;
-    if (id == 'fmt ' && size >= 16 && pos + 16 <= bytes.length) {
-      byteRate = _u32LE(bytes, pos + 8);
-    } else if (id == 'data') {
-      dataSize = size;
+    if (id == 'data') dataSize = size;
+    if (id == 'fmt ' && size >= 16) {
+      final fmt = await _readSlice(handle, pos, 16);
+      if (fmt.length == 16) byteRate = _u32LE(fmt, 8);
+    } else if (size <= _maxMetadataBytes && pos + size <= fileLength) {
+      if (id == 'LIST') {
+        final info = await _readSlice(handle, pos, size);
+        if (_startsWithAscii(info, 0, 'INFO')) {
+          var entry = 4;
+          while (entry + 8 <= info.length) {
+            final key = String.fromCharCodes(info, entry, entry + 4);
+            final length = _u32LE(info, entry + 4);
+            entry += 8;
+            if (entry + length > info.length) break;
+            final raw = Uint8List.sublistView(info, entry, entry + length);
+            // INFO is historically Latin-1; modern encoders also emit UTF-8.
+            String text;
+            try {
+              text = utf8.decode(raw);
+            } on FormatException {
+              text = latin1.decode(raw);
+            }
+            switch (key) {
+              case 'INAM':
+                _readNamedTag('TITLE', text, tags);
+              case 'IART':
+                _readNamedTag('ARTIST', text, tags);
+              case 'IPRD':
+                _readNamedTag('ALBUM', text, tags);
+            }
+            entry += length + (length.isOdd ? 1 : 0);
+          }
+        }
+      } else if (id.toLowerCase() == 'id3 ') {
+        final id3 = await _readSlice(handle, pos, size);
+        if (id3.length >= 10 && _startsWithAscii(id3, 0, 'ID3')) {
+          _readId3v2Frames(
+            id3,
+            id3[3],
+            id3[5],
+            10 + _synchsafe32(id3, 6),
+            tags,
+          );
+        }
+      }
     }
-    if (pos + size > bytes.length) break;
     pos += size + (size.isOdd ? 1 : 0);
   }
   if (byteRate > 0 && dataSize > 0) {
@@ -848,7 +994,7 @@ Future<_ParsedTags> _parseMp4(
     }
     if (size < headerLen) break;
 
-    if (type == 'moov' && size <= 4 * 1024 * 1024) {
+    if (type == 'moov' && size <= _maxMetadataBytes) {
       final moov = offset + size <= head.length
           ? head.sublist(offset + headerLen, offset + size)
           : await _readSlice(handle, offset + headerLen, size - headerLen);
@@ -860,7 +1006,13 @@ Future<_ParsedTags> _parseMp4(
   return tags;
 }
 
-void _walkMp4Boxes(Uint8List bytes, int start, int end, _ParsedTags out) {
+void _walkMp4Boxes(
+  Uint8List bytes,
+  int start,
+  int end,
+  _ParsedTags out, {
+  List<String> keys = const [],
+}) {
   var pos = start;
   while (pos + 8 <= end) {
     var size = _u32BE(bytes, pos);
@@ -899,21 +1051,97 @@ void _walkMp4Boxes(Uint8List bytes, int start, int end, _ParsedTags out) {
           }
         }
       case 'udta' || 'ilst':
-        _walkMp4Boxes(bytes, bodyStart, bodyEnd, out);
+        _walkMp4Boxes(bytes, bodyStart, bodyEnd, out, keys: keys);
       case 'meta':
         if (bodyStart + 4 <= bodyEnd) {
-          _walkMp4Boxes(bytes, bodyStart + 4, bodyEnd, out);
+          _walkMp4Boxes(
+            bytes,
+            bodyStart + 4,
+            bodyEnd,
+            out,
+            keys: _readMp4Keys(bytes, bodyStart + 4, bodyEnd),
+          );
         }
-      case '\u00A9nam' || '\u00A9ART' || '\u00A9alb':
+      case '\u00A9nam' || '\u00A9ART' || '\u00A9alb' || 'aART' || '\u00A9aut':
         final text = _readMp4DataText(bytes, bodyStart, bodyEnd);
-        if (text.isNotEmpty) {
-          if (type == '\u00A9nam') out.title = text;
-          if (type == '\u00A9ART') out.artist = text;
-          if (type == '\u00A9alb') out.album = text;
+        switch (type) {
+          case '\u00A9nam':
+            _readNamedTag('TITLE', text, out);
+          case '\u00A9ART':
+            _readNamedTag('ARTIST', text, out);
+          case 'aART':
+            _readNamedTag('ALBUMARTIST', text, out);
+          case '\u00A9aut':
+            _readNamedTag('AUTHOR', text, out);
+          case '\u00A9alb':
+            _readNamedTag('ALBUM', text, out);
+        }
+      case '----':
+        var entry = bodyStart;
+        var name = '';
+        var mean = '';
+        while (entry + 12 <= bodyEnd) {
+          final length = _u32BE(bytes, entry);
+          if (length < 12 || entry + length > bodyEnd) break;
+          final key = String.fromCharCodes(bytes, entry + 4, entry + 8);
+          if (key == 'name' || key == 'mean') {
+            final text = utf8.decode(
+              Uint8List.sublistView(bytes, entry + 12, entry + length),
+              allowMalformed: true,
+            );
+            if (key == 'name') name = text;
+            if (key == 'mean') mean = text;
+          }
+          entry += length;
+        }
+        if (mean == 'com.apple.iTunes') {
+          _readNamedTag(name, _readMp4DataText(bytes, bodyStart, bodyEnd), out);
+        }
+      default:
+        final index = _u32BE(bytes, pos + 4);
+        if (index > 0 && index <= keys.length) {
+          final key = keys[index - 1];
+          const prefix = 'com.apple.quicktime.';
+          if (key.startsWith(prefix)) {
+            _readNamedTag(
+              key.substring(prefix.length),
+              _readMp4DataText(bytes, bodyStart, bodyEnd),
+              out,
+            );
+          }
         }
     }
     pos = bodyEnd;
   }
+}
+
+List<String> _readMp4Keys(Uint8List bytes, int start, int end) {
+  var pos = start;
+  while (pos + 8 <= end) {
+    final size = _u32BE(bytes, pos);
+    if (size < 8 || pos + size > end) break;
+    if (_startsWithAscii(bytes, pos + 4, 'keys') && size >= 16) {
+      final keys = <String>[];
+      final count = _u32BE(bytes, pos + 12);
+      var entry = pos + 16;
+      for (var i = 0; i < count && entry + 8 <= pos + size; i++) {
+        final length = _u32BE(bytes, entry);
+        if (length < 8 || entry + length > pos + size) break;
+        keys.add(
+          _startsWithAscii(bytes, entry + 4, 'mdta')
+              ? utf8.decode(
+                  Uint8List.sublistView(bytes, entry + 8, entry + length),
+                  allowMalformed: true,
+                )
+              : '',
+        );
+        entry += length;
+      }
+      return keys;
+    }
+    pos += size;
+  }
+  return const [];
 }
 
 String _readMp4DataText(Uint8List bytes, int start, int end) {
@@ -923,9 +1151,13 @@ String _readMp4DataText(Uint8List bytes, int start, int end) {
     final type = String.fromCharCodes(bytes, pos + 4, pos + 8);
     if (size < 8 || pos + size > end) break;
     if (type == 'data' && pos + 16 <= pos + size) {
-      return utf8
-          .decode(bytes.sublist(pos + 16, pos + size), allowMalformed: true)
-          .trim();
+      final data = Uint8List.sublistView(bytes, pos + 16, pos + size);
+      final encoding = _u32BE(bytes, pos + 8) & 0xFFFFFF;
+      return _clean(
+        encoding == 2
+            ? _decodeUtf16(data, bigEndian: true)
+            : utf8.decode(data, allowMalformed: true),
+      );
     }
     pos += size;
   }

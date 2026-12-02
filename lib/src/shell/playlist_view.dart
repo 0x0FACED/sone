@@ -588,7 +588,7 @@ final class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
           return const SizedBox.shrink();
         }
         final tracks = model.playlistTracks(playlistId);
-        final hasCurrent = model.current != null;
+        final hasCurrent = model.miniPlayerVisible;
         final scaler = MediaQuery.textScalerOf(context);
         final titleHeight = scaler.scale(15) * 1.2;
         final artistHeight = scaler.scale(13) * 1.2 + 2;

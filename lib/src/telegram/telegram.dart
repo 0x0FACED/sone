@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:tdlib/td_runtime.dart' as td;
 
 import '../library.dart';
+import '../local/audio_metadata.dart';
 import '../session/session.dart';
 
 enum TelegramFailureKind { operation, credentials, unsupportedAuthorization }
@@ -560,15 +561,27 @@ final class TelegramClient {
         // ID, not a collection that grows with the size of the chat history.
         oldestIndexedId = message.id;
         final title = audio.title.trim();
+        final performer = audio.performer.trim();
+        final local = audio.audio.local;
+        // Indexing never downloads files. TDLib's complete cache can fill gaps
+        // in server metadata, without treating its opaque cache name as a tag.
+        final metadata = local.isDownloadingCompleted && local.path.isNotEmpty
+            ? await readAudioMetadata(local.path, filenameFallback: false)
+            : null;
         tracks.add(
           Track(
             chatId: chatId,
             messageId: message.id,
-            title: title.isEmpty ? audio.fileName.trim() : title,
-            artist: audio.performer.trim(),
-            duration: Duration(
-              seconds: audio.duration < 0 ? 0 : audio.duration,
-            ),
+            title: title.isNotEmpty
+                ? title
+                : metadata?.title.isNotEmpty == true
+                ? metadata!.title
+                : audio.fileName.trim(),
+            artist: performer.isNotEmpty ? performer : metadata?.artist ?? '',
+            album: metadata?.album ?? '',
+            duration: audio.duration > 0
+                ? Duration(seconds: audio.duration)
+                : metadata?.duration ?? Duration.zero,
           ),
         );
       }

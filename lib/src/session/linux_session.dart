@@ -3,6 +3,7 @@ import 'dart:collection';
 
 import '../catalog.dart';
 import '../library.dart';
+import '../local/audio_metadata.dart';
 import '../platform/profile.dart';
 import '../telegram/telegram.dart';
 import 'session.dart';
@@ -359,15 +360,31 @@ final class LinuxMusicSession extends MusicSession {
       var old = start;
       var changed = false;
       final merged = <Track>[];
-      for (final track in page) {
+      for (var track in page) {
         while (old < end && _tracks[old].messageId > track.messageId) {
           merged.add(_tracks[old++]);
         }
         if (old < end && _tracks[old].messageId == track.messageId) {
           final previous = _tracks[old++];
+          if (track.artist.isEmpty && previous.artist.isNotEmpty ||
+              track.album.isEmpty && previous.album.isNotEmpty ||
+              track.duration <= Duration.zero &&
+                  previous.duration > Duration.zero) {
+            track = Track(
+              chatId: track.chatId,
+              messageId: track.messageId,
+              title: track.title,
+              artist: track.artist.isEmpty ? previous.artist : track.artist,
+              album: track.album.isEmpty ? previous.album : track.album,
+              duration: track.duration > Duration.zero
+                  ? track.duration
+                  : previous.duration,
+            );
+          }
           if (previous.title == track.title &&
               previous.artist == track.artist &&
-              previous.duration == track.duration) {
+              previous.duration == track.duration &&
+              previous.album == track.album) {
             merged.add(previous);
             continue;
           }
@@ -405,6 +422,40 @@ final class LinuxMusicSession extends MusicSession {
     if (_trackAccounts[track] != run.account) throw const _SessionUnavailable();
     final path = await run.telegram!.download(track);
     _requireReady(run);
+    if (track.artist.isEmpty ||
+        track.album.isEmpty ||
+        track.duration <= Duration.zero) {
+      final metadata = await readAudioMetadata(path, filenameFallback: false);
+      _requireReady(run);
+      // Sync may have delivered edited server metadata while the file read was
+      // in flight. Fill gaps on the current catalog value, not that stale row.
+      final index = _trackIndex(track.messageId);
+      final current =
+          _selectedChat?.id == track.chatId &&
+              index < _tracks.length &&
+              _tracks[index].messageId == track.messageId
+          ? _tracks[index]
+          : track;
+      final updated = Track(
+        chatId: track.chatId,
+        messageId: track.messageId,
+        title: current.title,
+        artist: current.artist.isEmpty ? metadata.artist : current.artist,
+        album: current.album.isEmpty ? metadata.album : current.album,
+        duration: current.duration > Duration.zero
+            ? current.duration
+            : metadata.duration,
+      );
+      if (updated.artist != current.artist ||
+          updated.album != current.album ||
+          updated.duration != current.duration) {
+        run.catalog!.savePage(run.account!, [updated]);
+        if (_selectedChat?.id == track.chatId &&
+            _mergePage(run.account!, [updated])) {
+          notifyListeners();
+        }
+      }
+    }
     return path;
   }
 

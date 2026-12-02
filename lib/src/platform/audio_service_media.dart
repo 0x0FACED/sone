@@ -13,7 +13,7 @@ import '../local/local_library.dart' show RemoteArtworkResolver;
 import '../playback.dart';
 import 'android_audio_focus.dart';
 
-typedef AndroidArtworkResolver = Future<Uint8List?> Function(Track track);
+typedef MediaArtworkResolver = Future<Uint8List?> Function(Track track);
 
 /// Bridges Android's foreground media session to Sone's PlaybackController.
 final class AndroidMediaService {
@@ -26,7 +26,7 @@ final class AndroidMediaService {
   static Future<AndroidMediaService> start(
     PlaybackController playback, {
     required AndroidAudioFocus focus,
-    AndroidArtworkResolver? resolveArtwork,
+    MediaArtworkResolver? resolveArtwork,
     RemoteArtworkResolver? artworkNotifier,
   }) async {
     // AudioService captures its platform instance at initialization. Install
@@ -70,6 +70,32 @@ final class AndroidMediaService {
     _focus.unbindForeground();
     return _handler.shutdown();
   }
+}
+
+/// Publishes macOS Now Playing and remote commands without Android focus hooks.
+final class MacOSMediaService {
+  MacOSMediaService._(this._handler);
+
+  final _SoneAudioHandler _handler;
+  Future<void>? _closing;
+
+  static Future<MacOSMediaService> start(
+    PlaybackController playback, {
+    MediaArtworkResolver? resolveArtwork,
+    RemoteArtworkResolver? artworkNotifier,
+  }) async {
+    final handler = await AudioService.init<_SoneAudioHandler>(
+      builder: () =>
+          _SoneAudioHandler(playback, resolveArtwork, artworkNotifier, null),
+      config: const AudioServiceConfig(
+        artDownscaleWidth: 512,
+        artDownscaleHeight: 512,
+      ),
+    );
+    return MacOSMediaService._(handler);
+  }
+
+  Future<void> close() => _closing ??= _handler.shutdown();
 }
 
 final class _ForegroundAudioServicePlatform extends MethodChannelAudioService {
@@ -120,9 +146,9 @@ final class _SoneAudioHandler extends BaseAudioHandler with SeekHandler {
   }
 
   final PlaybackController _playback;
-  final AndroidArtworkResolver? _resolveArtwork;
+  final MediaArtworkResolver? _resolveArtwork;
   final RemoteArtworkResolver? _artworkNotifier;
-  final _ForegroundAudioServicePlatform _platform;
+  final _ForegroundAudioServicePlatform? _platform;
   late final StreamSubscription<PlaybackSnapshot> _changes;
   late final StreamSubscription<Duration> _seeks;
   Track? _lastTrack;
@@ -146,7 +172,7 @@ final class _SoneAudioHandler extends BaseAudioHandler with SeekHandler {
   Future<void> promoteForeground() {
     _focusActive = true;
     _startingPlayback = true;
-    return _platform.promote(() => _sync(_playback.state, promote: true));
+    return _platform!.promote(() => _sync(_playback.state, promote: true));
   }
 
   void releaseForeground() {
@@ -207,11 +233,14 @@ final class _SoneAudioHandler extends BaseAudioHandler with SeekHandler {
     // AudioService models intent separately from processing. During
     // promotion Android sees buffering, not playing, and time is stationary.
     final playing = audible || promote || (_focusActive && state.isLoading);
+    // On macOS keep the selected item ready after Stop: idle tears down remote
+    // targets in audio_service and would prevent a hardware Play from resuming.
     final processingState = promote
         ? AudioProcessingState.buffering
         : state.isLoading
         ? AudioProcessingState.loading
-        : state.status == PlaybackStatus.stopped
+        : state.status == PlaybackStatus.stopped &&
+              (_platform != null || track == null)
         ? AudioProcessingState.idle
         : AudioProcessingState.ready;
     final stateChanged =
@@ -249,6 +278,7 @@ final class _SoneAudioHandler extends BaseAudioHandler with SeekHandler {
           MediaAction.play,
           MediaAction.pause,
           MediaAction.playPause,
+          if (_platform == null) MediaAction.stop,
           if (state.canPrevious || state.canSeek) MediaAction.skipToPrevious,
           if (state.canNext) MediaAction.skipToNext,
           if (state.canSeek) MediaAction.seek,

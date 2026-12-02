@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -408,6 +409,85 @@ void main() {
     expect(pages.last.single.duration, const Duration(seconds: 93));
   });
 
+  test(
+    'index fills missing performer only from complete cached tags without downloading',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'sone-telegram-tags-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final payload = [3, ...utf8.encode('Исполнитель')];
+      final frame = [
+        ...ascii.encode('TPE2'),
+        0,
+        0,
+        0,
+        payload.length,
+        0,
+        0,
+        ...payload,
+      ];
+      final cached = File('${directory.path}/opaque-cache.bin')
+        ..writeAsBytesSync([
+          ...ascii.encode('ID3'),
+          3,
+          0,
+          0,
+          0,
+          0,
+          0,
+          frame.length,
+          ...frame,
+        ]);
+      final wire = _Transport();
+      final telegram = TelegramClient.withTransport(wire, _parameters);
+      addTearDown(telegram.close);
+      wire.onRequest = (request) {
+        expect(request, isA<td.SearchChatMessages>());
+        return td.FoundChatMessages(
+          totalCount: 4,
+          nextFromMessageId: 0,
+          messages: [
+            _message(
+              80,
+              title: 'Server title',
+              performer: '',
+              audioFile: _file(1, path: cached.path, complete: true),
+            ),
+            _message(
+              70,
+              performer: 'Explicit performer',
+              audioFile: _file(2, path: cached.path, complete: true),
+            ),
+            _message(
+              60,
+              performer: '',
+              audioFile: _file(3, path: cached.path, complete: false),
+            ),
+            _message(
+              50,
+              performer: '',
+              audioFile: _file(
+                4,
+                path: '${directory.path}/Missing Artist - Cache.mp3',
+                complete: true,
+              ),
+            ),
+          ],
+        );
+      };
+      final tracks = (await telegram.index(_chatId).toList()).single;
+      expect(tracks.map((track) => track.artist), [
+        'Исполнитель',
+        'Explicit performer',
+        '',
+        '',
+      ]);
+      expect(tracks.first.title, 'Server title');
+      expect(tracks.last.title, 'file-50.mp3');
+    },
+  );
+
   test('a repeated next cursor fails rather than looping', () async {
     final wire = _Transport();
     final telegram = TelegramClient.withTransport(wire, _parameters);
@@ -678,6 +758,8 @@ td.Message _message(
   int id, {
   int chatId = _chatId,
   String title = '',
+  String performer = ' Fixture performer ',
+  td.File? audioFile,
   int fileId = 21,
   bool canBeSaved = true,
   int autoDeleteIn = 0,
@@ -691,11 +773,11 @@ td.Message _message(
     audio: td.Audio(
       duration: 93,
       title: title,
-      performer: ' Fixture performer ',
+      performer: performer,
       fileName: 'file-$id.mp3',
       mimeType: 'audio/mpeg',
       externalAlbumCovers: const [],
-      audio: _file(fileId),
+      audio: audioFile ?? _file(fileId),
     ),
     caption: const td.FormattedText(text: '', entities: []),
   ).toJson(),

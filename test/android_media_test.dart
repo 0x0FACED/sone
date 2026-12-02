@@ -6,8 +6,10 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sone/src/library.dart';
 import 'package:sone/src/platform/android_audio_focus.dart';
-import 'package:sone/src/platform/android_media.dart';
+import 'package:sone/src/platform/audio_service_media.dart';
 import 'package:sone/src/playback.dart';
+
+import 'support/media_cache_database.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -26,6 +28,8 @@ void main() {
       );
       addTearDown(() => temporary.delete(recursive: true));
       messenger.setMockMethodCallHandler(paths, (_) async => temporary.path);
+      final cacheDatabase = MediaCacheDatabase(temporary);
+      addTearDown(cacheDatabase.close);
       final audio = _Audio();
       final focus = AndroidAudioFocus();
       final playback = PlaybackController(audio, focus: focus);
@@ -79,6 +83,7 @@ void main() {
       });
       final service = await AndroidMediaService.start(playback, focus: focus);
       addTearDown(service.close);
+      await cacheDatabase.ready;
       final selected = playback.setQueue([
         PlayableTrack(
           const Track(

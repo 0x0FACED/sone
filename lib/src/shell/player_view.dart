@@ -188,89 +188,184 @@ final class NowPlayingPanel extends StatelessWidget {
   }
 }
 
-final class MiniPlayer extends StatelessWidget {
+final class MiniPlayer extends StatefulWidget {
   const MiniPlayer({required this.model, required this.onOpen, super.key});
 
   final ShellController model;
   final VoidCallback onOpen;
 
   @override
+  State<MiniPlayer> createState() => _MiniPlayerState();
+}
+
+final class _MiniPlayerState extends State<MiniPlayer>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _snap;
+  double _dragOffset = 0;
+  double _snapFrom = 0;
+  bool _active = true;
+  bool _reduceMotion = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _snap =
+        AnimationController(
+          vsync: this,
+          duration: SoneSwipeDismissMotion.snapDuration,
+        )..addListener(() {
+          setState(() {
+            _dragOffset =
+                _snapFrom * (1 - Curves.easeOutCubic.transform(_snap.value));
+          });
+        });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _reduceMotion = MediaQuery.disableAnimationsOf(context);
+  }
+
+  @override
+  void deactivate() {
+    _active = false;
+    _snap.stop();
+    _dragOffset = 0;
+    super.deactivate();
+  }
+
+  @override
+  void activate() {
+    super.activate();
+    _active = true;
+  }
+
+  @override
+  void dispose() {
+    _snap.dispose();
+    super.dispose();
+  }
+
+  void _snapBack() {
+    if (!_active || _dragOffset == 0) return;
+    if (_reduceMotion) {
+      setState(() => _dragOffset = 0);
+    } else if (_dragOffset > 0) {
+      _snapFrom = _dragOffset;
+      _snap.forward(from: 0);
+    }
+  }
+
+  void _endSwipe(DragEndDetails details) {
+    if (_dragOffset == 0) return;
+    if (SoneSwipeDismissMotion.shouldDismiss(
+      _dragOffset,
+      details.velocity.pixelsPerSecond.dy,
+      MediaQuery.sizeOf(context).height,
+    )) {
+      widget.model.dismissMiniPlayer();
+    } else {
+      _snapBack();
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final model = widget.model;
     final l10n = AppLocalizations.of(context);
     final track = model.current;
-    return Semantics(
-      button: true,
-      hint: l10n.openPlayer,
-      child: SoneTapCard(
-        onTap: onOpen,
-        color: SonePalette.elevated,
-        radius: SoneRadius.panel + 2,
-        pressedScale: 0.982,
-        border: Border.all(color: SonePalette.border),
-        shadows: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.42),
-            blurRadius: 20,
-            offset: const Offset(0, 6),
-          ),
-        ],
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(
-                SoneSpace.sm,
-                SoneSpace.sm,
-                SoneSpace.xs,
-                0,
-              ),
-              child: Row(
+    return SoneKeyboardVisibility(
+      child: GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onVerticalDragStart: (_) => _snap.stop(),
+        onVerticalDragUpdate: (details) {
+          setState(() {
+            _dragOffset = math.max(0.0, _dragOffset + details.delta.dy);
+          });
+        },
+        onVerticalDragEnd: _endSwipe,
+        onVerticalDragCancel: _snapBack,
+        child: Transform.translate(
+          offset: Offset(0, _dragOffset),
+          child: Semantics(
+            button: true,
+            hint: l10n.openPlayer,
+            onDismiss: model.dismissMiniPlayer,
+            child: SoneTapCard(
+              onTap: widget.onOpen,
+              color: SonePalette.elevated,
+              radius: SoneRadius.panel + 2,
+              pressedScale: 0.982,
+              immediatePress: true,
+              border: Border.all(color: SonePalette.border),
+              shadows: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.42),
+                  blurRadius: 20,
+                  offset: const Offset(0, 6),
+                ),
+              ],
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
                 children: [
-                  Expanded(
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(
+                      SoneSpace.sm,
+                      SoneSpace.sm,
+                      SoneSpace.xs,
+                      0,
+                    ),
                     child: Row(
-                      spacing: SoneSpace.sm,
                       children: [
-                        TrackArtwork(
-                          artwork: track?.artwork,
-                          localPath: track?.localPath,
-                          title: track?.title ?? '',
-                          artist: track?.artist ?? '',
-                          album: track?.album ?? '',
-                          size: 42,
-                          priority: true,
-                          precacheHiRes: true,
-                          crossfade: true,
-                        ),
                         Expanded(
-                          child: _TrackLabels(
-                            track: track,
-                            playback: model,
-                            marquee: true,
-                            fadeColor: SonePalette.elevated,
+                          child: Row(
+                            spacing: SoneSpace.sm,
+                            children: [
+                              TrackArtwork(
+                                artwork: track?.artwork,
+                                localPath: track?.localPath,
+                                title: track?.title ?? '',
+                                artist: track?.artist ?? '',
+                                album: track?.album ?? '',
+                                size: 42,
+                                priority: true,
+                                precacheHiRes: true,
+                                crossfade: true,
+                              ),
+                              Expanded(
+                                child: _TrackLabels(
+                                  track: track,
+                                  playback: model,
+                                  marquee: true,
+                                  fadeColor: SonePalette.elevated,
+                                ),
+                              ),
+                            ],
                           ),
+                        ),
+                        _PlayPauseButton(model: model),
+                        SoneIconButton(
+                          icon: Icons.skip_next_rounded,
+                          tooltip: l10n.nextTrack,
+                          onPressed: model.canNext ? model.next : null,
                         ),
                       ],
                     ),
                   ),
-                  _PlayPauseButton(model: model),
-                  SoneIconButton(
-                    icon: Icons.skip_next_rounded,
-                    tooltip: l10n.nextTrack,
-                    onPressed: model.canNext ? model.next : null,
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(
+                      SoneSpace.sm,
+                      0,
+                      SoneSpace.sm,
+                      SoneSpace.xs,
+                    ),
+                    child: _SeekBar(model: model, desktop: true, compact: true),
                   ),
                 ],
               ),
             ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(
-                SoneSpace.sm,
-                0,
-                SoneSpace.sm,
-                SoneSpace.xs,
-              ),
-              child: _SeekBar(model: model, desktop: true, compact: true),
-            ),
-          ],
+          ),
         ),
       ),
     );

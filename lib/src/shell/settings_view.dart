@@ -85,7 +85,7 @@ final class _SettingsViewState extends State<SettingsView> {
     final selectedChat = tg?.selectedChat;
     final localeCode = model.localeOverride.value?.languageCode;
 
-    final bottomPad = pad + (compact && model.current != null ? 92.0 : 0.0);
+    final bottomPad = pad + (compact && model.miniPlayerVisible ? 92.0 : 0.0);
 
     return SingleChildScrollView(
       padding: EdgeInsets.fromLTRB(pad, pad, pad, bottomPad),

@@ -40,6 +40,7 @@ final class SoneTapCard extends StatefulWidget {
     this.border,
     this.shadows,
     this.pressedScale = 0.98,
+    this.immediatePress = false,
     super.key,
   });
 
@@ -50,6 +51,7 @@ final class SoneTapCard extends StatefulWidget {
   final BoxBorder? border;
   final List<BoxShadow>? shadows;
   final double pressedScale;
+  final bool immediatePress;
 
   @override
   State<SoneTapCard> createState() => _SoneTapCardState();
@@ -74,6 +76,7 @@ final class _SoneTapCardState extends State<SoneTapCard> {
       child: InkWell(
         borderRadius: radius,
         onTap: widget.onTap,
+        onTapCancel: widget.immediatePress ? () => _setPressed(false) : null,
         onHighlightChanged: widget.onTap == null ? null : _setPressed,
         hoverColor: SonePalette.hover,
         highlightColor: SonePalette.hover.withValues(alpha: 0.78),
@@ -88,6 +91,14 @@ final class _SoneTapCardState extends State<SoneTapCard> {
           border: widget.border,
           boxShadow: widget.shadows,
         ),
+        child: content,
+      );
+    }
+    if (widget.immediatePress && widget.onTap != null) {
+      content = Listener(
+        onPointerDown: (_) => _setPressed(true),
+        onPointerUp: (_) => _setPressed(false),
+        onPointerCancel: (_) => _setPressed(false),
         child: content,
       );
     }
@@ -494,6 +505,48 @@ Future<T?> openSoneSheetRoute<T>(
   );
 }
 
+/// Keeps bottom chrome in its layout slot while the software keyboard is open.
+final class SoneKeyboardVisibility extends StatelessWidget {
+  const SoneKeyboardVisibility({required this.child, super.key});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final visible = MediaQuery.viewInsetsOf(context).bottom == 0;
+    final duration = MediaQuery.disableAnimationsOf(context)
+        ? Duration.zero
+        : const Duration(milliseconds: 180);
+    return IgnorePointer(
+      ignoring: !visible,
+      child: ExcludeFocus(
+        excluding: !visible,
+        child: ExcludeSemantics(
+          excluding: !visible,
+          child: AnimatedSlide(
+            offset: visible ? Offset.zero : const Offset(0, 0.35),
+            duration: duration,
+            curve: Curves.easeOutCubic,
+            child: AnimatedOpacity(
+              opacity: visible ? 1 : 0,
+              duration: duration,
+              curve: Curves.easeOutCubic,
+              child: child,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+abstract final class SoneSwipeDismissMotion {
+  static const snapDuration = Duration(milliseconds: 180);
+
+  static bool shouldDismiss(double offset, double velocity, double height) =>
+      offset > math.min(120.0, height * 0.18) || velocity > 550;
+}
+
 /// Full-screen modal surface that tracks vertical drag-down gestures (both on
 /// the handle/header and when an inner scroll view overscrolls at the top)
 /// and pops the current route.
@@ -530,7 +583,7 @@ final class _SoneSwipeDismissSheetState extends State<SoneSwipeDismissSheet>
     _snapController =
         AnimationController(
           vsync: this,
-          duration: const Duration(milliseconds: 180),
+          duration: SoneSwipeDismissMotion.snapDuration,
         )..addListener(() {
           if (!mounted) return;
           final t = Curves.easeOutCubic.transform(_snapController.value);
@@ -560,8 +613,7 @@ final class _SoneSwipeDismissSheetState extends State<SoneSwipeDismissSheet>
   void _endSwipe(double velocityY) {
     if (_dismissing || _dragOffset == 0) return;
     final height = MediaQuery.sizeOf(context).height;
-    final threshold = math.min(120.0, height * 0.18);
-    if (_dragOffset > threshold || velocityY > 550) {
+    if (SoneSwipeDismissMotion.shouldDismiss(_dragOffset, velocityY, height)) {
       unawaited(_dismiss());
       return;
     }
@@ -579,6 +631,10 @@ final class _SoneSwipeDismissSheetState extends State<SoneSwipeDismissSheet>
   }
 
   void _snapBack() {
+    if (MediaQuery.disableAnimationsOf(context)) {
+      setState(() => _dragOffset = 0);
+      return;
+    }
     if (_dragOffset > 0) {
       _snapFrom = _dragOffset;
       _snapController.forward(from: 0);
@@ -626,8 +682,11 @@ final class _SoneSwipeDismissSheetState extends State<SoneSwipeDismissSheet>
               top: Radius.circular(topRadius),
             ),
             child: Scaffold(
+              // Editors own their IME insets; keep the sheet behind them stable.
+              resizeToAvoidBottomInset: false,
               backgroundColor: SonePalette.background,
               body: SafeArea(
+                maintainBottomViewPadding: true,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'dart:ui' show AppExitResponse;
 
 import 'package:flutter/material.dart';
@@ -233,7 +234,6 @@ final class _WorkspaceState extends State<_Workspace> {
 
   @override
   Widget build(BuildContext context) {
-    final keyboardVisible = MediaQuery.viewInsetsOf(context).bottom > 0;
     return CallbackShortcuts(
       bindings: {
         const SingleActivator(LogicalKeyboardKey.keyF, control: true):
@@ -325,6 +325,7 @@ final class _WorkspaceState extends State<_Workspace> {
             );
             return Scaffold(
               key: _scaffold,
+              resizeToAvoidBottomInset: !phone,
               endDrawer: phone || canPin
                   ? null
                   : Drawer(
@@ -349,8 +350,9 @@ final class _WorkspaceState extends State<_Workspace> {
                     ),
               onEndDrawerChanged: (open) => setState(() => _drawerOpen = open),
               body: SafeArea(
+                maintainBottomViewPadding: phone,
                 child: phone
-                    ? _phone(library, dock: !keyboardVisible)
+                    ? _phone(library)
                     : _desktop(
                         library,
                         rail: rail,
@@ -435,7 +437,7 @@ final class _WorkspaceState extends State<_Workspace> {
     );
   }
 
-  Widget _phone(Widget library, {required bool dock}) => Column(
+  Widget _phone(Widget library) => Column(
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
       Padding(
@@ -505,61 +507,131 @@ final class _WorkspaceState extends State<_Workspace> {
         ),
       ),
       Expanded(
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            library,
-            if (dock)
-              ListenableBuilder(
-                listenable: _model,
-                builder: (context, _) {
-                  final track = _model.current;
-                  final hasTrack = track != null;
-                  return Positioned(
-                    left: SoneSpace.md,
-                    right: SoneSpace.md,
-                    bottom: SoneSpace.sm,
-                    child: IgnorePointer(
-                      ignoring: !hasTrack,
-                      child: AnimatedSwitcher(
-                        duration: const Duration(milliseconds: 220),
-                        switchInCurve: Curves.easeOutCubic,
-                        switchOutCurve: Curves.easeInCubic,
-                        transitionBuilder: (child, animation) =>
-                            SlideTransition(
-                              position: Tween<Offset>(
-                                begin: const Offset(0, 0.35),
-                                end: Offset.zero,
-                              ).animate(animation),
-                              child: FadeTransition(
-                                opacity: animation,
-                                child: child,
-                              ),
-                            ),
-                        child: hasTrack
-                            ? MiniPlayer(
-                                key: const ValueKey('floating-mini-player'),
-                                model: _model,
-                                onOpen: _openNowPlaying,
-                              )
-                            : const SizedBox.shrink(),
+        child: TweenAnimationBuilder<double>(
+          tween: Tween(
+            end: math.max(
+              0.0,
+              MediaQuery.viewInsetsOf(context).bottom -
+                  MediaQuery.viewPaddingOf(context).bottom,
+            ),
+          ),
+          duration: MediaQuery.disableAnimationsOf(context)
+              ? Duration.zero
+              : const Duration(milliseconds: 180),
+          curve: Curves.easeOutCubic,
+          builder: (context, keyboardInset, _) => CustomMultiChildLayout(
+            delegate: _PhoneBodyLayout(keyboardInset: keyboardInset),
+            children: [
+              LayoutId(
+                id: _PhoneBodySlot.library,
+                child: ClipRect(
+                  key: const ValueKey('phone-library-viewport'),
+                  child: library,
+                ),
+              ),
+              LayoutId(
+                id: _PhoneBodySlot.navigation,
+                child: SoneKeyboardVisibility(
+                  key: const ValueKey('phone-navigation'),
+                  child: ListenableBuilder(
+                    listenable: _model,
+                    builder: (context, _) => FocusTraversalGroup(
+                      child: _BottomNavigation(
+                        model: _model,
+                        onNavigate: _switchTo,
                       ),
                     ),
-                  );
-                },
+                  ),
+                ),
               ),
-          ],
-        ),
-      ),
-      if (dock)
-        ListenableBuilder(
-          listenable: _model,
-          builder: (context, _) => FocusTraversalGroup(
-            child: _BottomNavigation(model: _model, onNavigate: _switchTo),
+              LayoutId(
+                id: _PhoneBodySlot.player,
+                child: ListenableBuilder(
+                  listenable: _model,
+                  builder: (context, _) => IgnorePointer(
+                    ignoring: !_model.miniPlayerVisible,
+                    child: AnimatedSwitcher(
+                      duration: MediaQuery.disableAnimationsOf(context)
+                          ? Duration.zero
+                          : const Duration(milliseconds: 220),
+                      switchInCurve: Curves.easeOutCubic,
+                      switchOutCurve: Curves.easeInCubic,
+                      transitionBuilder: (child, animation) => SlideTransition(
+                        position: Tween<Offset>(
+                          begin: const Offset(0, 0.35),
+                          end: Offset.zero,
+                        ).animate(animation),
+                        child: FadeTransition(opacity: animation, child: child),
+                      ),
+                      child: _model.miniPlayerVisible
+                          ? MiniPlayer(
+                              key: const ValueKey('floating-mini-player'),
+                              model: _model,
+                              onOpen: _openNowPlaying,
+                            )
+                          : const SizedBox.shrink(),
+                    ),
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
+      ),
     ],
   );
+}
+
+enum _PhoneBodySlot { library, navigation, player }
+
+/// Keep bottom chrome anchored while only the usable scroll viewport follows
+/// the IME. The navigation's measured height also works with large text.
+final class _PhoneBodyLayout extends MultiChildLayoutDelegate {
+  _PhoneBodyLayout({required this.keyboardInset});
+
+  final double keyboardInset;
+
+  @override
+  void performLayout(Size size) {
+    final navigation = layoutChild(
+      _PhoneBodySlot.navigation,
+      BoxConstraints.tightFor(width: size.width),
+    );
+    positionChild(
+      _PhoneBodySlot.navigation,
+      Offset(0, size.height - navigation.height),
+    );
+    layoutChild(
+      _PhoneBodySlot.library,
+      BoxConstraints.tight(
+        Size(
+          size.width,
+          math.max(
+            0.0,
+            size.height - math.max(navigation.height, keyboardInset),
+          ),
+        ),
+      ),
+    );
+    positionChild(_PhoneBodySlot.library, Offset.zero);
+    final player = layoutChild(
+      _PhoneBodySlot.player,
+      BoxConstraints.tightFor(
+        width: math.max(0.0, size.width - 2 * SoneSpace.md),
+      ),
+    );
+    positionChild(
+      _PhoneBodySlot.player,
+      Offset(
+        SoneSpace.md,
+        size.height - navigation.height - SoneSpace.sm - player.height,
+      ),
+    );
+  }
+
+  @override
+  bool shouldRelayout(_PhoneBodyLayout oldDelegate) =>
+      keyboardInset != oldDelegate.keyboardInset;
 }
 
 final class _UnsupportedPlatform extends StatelessWidget {

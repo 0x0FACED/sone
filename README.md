@@ -54,8 +54,8 @@ no account and play offline.
   files you can change title, artist and cover art without rewriting the source
   file.
 - **Control the queue.** Play a track next, reorder it, remove entries, and turn
-  on shuffle and repeat. On Android you can control playback from the media
-  notification; on Linux through the system media controls.
+  on shuffle and repeat. Use the Android media notification or the system
+  media controls on Linux, macOS and Windows.
 - **Review possible duplicates.** Choose which copies to keep. Sone does not
   delete the original files from disk unless you explicitly ask it to.
 - **Find cover art.** If a file has no embedded artwork, Sone can look it up in
@@ -91,9 +91,15 @@ new archive and replace the app manually.
 folder, and return to **My Music**. On Android grant audio access on first
 launch: the app picks up the default `Music` and `Download` folders if they
 exist. Tap a track on the phone to start listening; double-click on a computer.
+On a narrow screen, swipe down on the mini player to stop and hide it without
+clearing the queue. Start playback again to bring it back.
 To re-read folders you already added, press the refresh icon next to the
 **My Music** heading. On the phone, open an album, artist or playlist and swipe
 down to return to the collection.
+
+Sone reads titles and artists from MP3, FLAC, Ogg Vorbis, Opus, M4A, AAC and WAV
+tags when present. If tags are incomplete, it can use an `Artist - Title`
+filename. It does not show a guessed artist for a plain filename.
 
 Long-press a local track to select others. **Remove from library** keeps the
 files on disk: **Rescan folders** brings them back. **Delete from device**

@@ -19,9 +19,17 @@ final class Catalog {
           title TEXT NOT NULL,
           artist TEXT NOT NULL,
           duration_us INTEGER NOT NULL,
+          album TEXT NOT NULL DEFAULT '',
           PRIMARY KEY (account_id, chat_id, message_id)
         ) WITHOUT ROWID;
       ''');
+      if (!_db
+          .select('PRAGMA table_info(track)')
+          .any((row) => row['name'] == 'album')) {
+        _db.execute(
+          "ALTER TABLE track ADD COLUMN album TEXT NOT NULL DEFAULT ''",
+        );
+      }
     } catch (_) {
       _db.dispose();
       rethrow;
@@ -57,10 +65,13 @@ final class Catalog {
   void savePage(int accountId, List<Track> tracks) {
     if (tracks.isEmpty) return;
     final insert = _db.prepare('''
-      INSERT INTO track VALUES (?, ?, ?, ?, ?, ?)
+      INSERT INTO track (account_id, chat_id, message_id, title, artist, duration_us, album)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (account_id, chat_id, message_id) DO UPDATE SET
-        title = excluded.title, artist = excluded.artist,
-        duration_us = excluded.duration_us
+        title = excluded.title,
+        artist = CASE WHEN excluded.artist <> '' THEN excluded.artist ELSE track.artist END,
+        album = CASE WHEN excluded.album <> '' THEN excluded.album ELSE track.album END,
+        duration_us = CASE WHEN excluded.duration_us > 0 THEN excluded.duration_us ELSE track.duration_us END
     ''');
     try {
       _db.execute('BEGIN');
@@ -73,6 +84,7 @@ final class Catalog {
             track.title,
             track.artist,
             track.duration.inMicroseconds,
+            track.album,
           ]);
         }
         _db.execute('COMMIT');
@@ -88,7 +100,7 @@ final class Catalog {
   List<Track> tracks(int accountId, int chatId, {int? limit}) => _db
       .select(
         '''
-        SELECT message_id, title, artist, duration_us FROM track
+        SELECT message_id, title, artist, duration_us, album FROM track
         WHERE account_id = ? AND chat_id = ? ORDER BY message_id DESC LIMIT ?
       ''',
         [accountId, chatId, limit ?? -1],
@@ -99,6 +111,7 @@ final class Catalog {
           messageId: row['message_id'] as int,
           title: row['title'] as String,
           artist: row['artist'] as String,
+          album: row['album'] as String,
           duration: Duration(microseconds: row['duration_us'] as int),
         ),
       )

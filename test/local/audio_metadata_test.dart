@@ -538,6 +538,424 @@ void main() {
       );
     },
   );
+  for (final version in [2, 3, 4]) {
+    for (final encoding in [0, 1, 2, 3]) {
+      test(
+        'ID3v2.$version encoding $encoding reads album artist fallback',
+        () async {
+          List<int> text(String value) => [
+            encoding,
+            if (encoding == 1) ...[0xFF, 0xFE],
+            if (encoding == 0) ...latin1.encode(value),
+            if (encoding == 3) ...utf8.encode(value),
+            if (encoding == 1)
+              ...value.codeUnits.expand((unit) => [unit & 255, unit >> 8]),
+            if (encoding == 2)
+              ...value.codeUnits.expand((unit) => [unit >> 8, unit & 255]),
+          ];
+          List<int> frame(String id, String value) {
+            final payload = text(value);
+            return [
+              ...ascii.encode(id),
+              if (version == 2) ...[
+                payload.length >> 16,
+                payload.length >> 8 & 255,
+                payload.length & 255,
+              ] else ...[
+                ...(version == 4
+                    ? _synchsafe(payload.length)
+                    : _u32BE(payload.length)),
+                0,
+                0,
+              ],
+              ...payload,
+            ];
+          }
+
+          final frames = [
+            ...frame(version == 2 ? 'TT2' : 'TIT2', 'Tagged title'),
+            ...frame(version == 2 ? 'TP2' : 'TPE2', 'Album Artist'),
+            ...frame(version == 2 ? 'TP1' : 'TPE1', ' \u0000 '),
+          ];
+          final file = File('${tempDir.path}/id3-$version-$encoding.mp3')
+            ..writeAsBytesSync([
+              ...ascii.encode('ID3'),
+              version,
+              0,
+              0,
+              ..._synchsafe(frames.length),
+              ...frames,
+            ]);
+          final metadata = await readAudioMetadata(file.path);
+          expect(metadata.title, 'Tagged title');
+          expect(metadata.artist, 'Album Artist');
+        },
+      );
+    }
+  }
+
+  test(
+    'ID3 track artist wins over album artist and custom author in any order',
+    () async {
+      final frames = [
+        ..._id3v2Frame('TXXX', [3, ...utf8.encode('AUTHOR\u0000Writer')]),
+        ..._id3v2Frame('TPE2', [3, ...utf8.encode('Album artist')]),
+        ..._id3v2Frame('TPE1', [3, ...utf8.encode('Артист\u0000Guest')]),
+        ..._id3v2Frame('TPE1', [3, 0]),
+        ..._id3v2Frame('TCOM', [3, ...utf8.encode('Composer')]),
+      ];
+      final file = File('${tempDir.path}/artist.mp3')
+        ..writeAsBytesSync([
+          ...ascii.encode('ID3'),
+          3,
+          0,
+          0,
+          ..._synchsafe(frames.length),
+          ...frames,
+        ]);
+      expect((await readAudioMetadata(file.path)).artist, 'Артист / Guest');
+    },
+  );
+
+  test(
+    'ID3v2.3 tag unsynchronisation and v2.4 frame unsynchronisation',
+    () async {
+      for (final version in [3, 4]) {
+        final payload = [0, ...latin1.encode('AÿàB')];
+        final stored = [0, 65, 255, 0, 224, 66];
+        final frame = [
+          ...ascii.encode('TPE1'),
+          ...(version == 4
+              ? _synchsafe(stored.length)
+              : _u32BE(payload.length)),
+          0,
+          version == 4 ? 2 : 0,
+          ...stored,
+        ];
+        final file = File('${tempDir.path}/unsync-$version.mp3')
+          ..writeAsBytesSync([
+            ...ascii.encode('ID3'),
+            version,
+            0,
+            version == 3 ? 0x80 : 0,
+            ..._synchsafe(frame.length),
+            ...frame,
+          ]);
+        expect((await readAudioMetadata(file.path)).artist, 'AÿàB');
+      }
+    },
+  );
+
+  for (final extension in ['flac', 'ogg', 'opus']) {
+    for (final artistKey in [
+      'artist',
+      'ARTISTS',
+      'PERFORMER',
+      'ALBUMARTIST',
+      'album_artist',
+      'Album Artist',
+      'AUTHOR',
+    ]) {
+      test('$extension reads $artistKey independently of title', () async {
+        final comments = _vorbisCommentBlock([
+          'TITLE=Tagged title',
+          '$artistKey=Музыкант',
+          'ARTIST=',
+        ]);
+        final bytes = extension == 'flac'
+            ? [
+                ...ascii.encode('fLaC'),
+                ..._flacBlockHeader(
+                  type: 4,
+                  isLast: true,
+                  length: comments.length,
+                ),
+                ...comments,
+              ]
+            : [
+                ..._oggPage(
+                  extension == 'opus'
+                      ? _opusHead()
+                      : [
+                          1,
+                          ...ascii.encode('vorbis'),
+                          ..._u32LE(0),
+                          2,
+                          ..._u32LE(44100),
+                          ...List<int>.filled(12, 0),
+                          0xB8,
+                          1,
+                        ],
+                  flags: 2,
+                ),
+                ..._oggPage([
+                  if (extension == 'opus')
+                    ...ascii.encode('OpusTags')
+                  else ...[
+                    3,
+                    ...ascii.encode('vorbis'),
+                  ],
+                  ...comments,
+                ], sequence: 1),
+              ];
+        final file = File('${tempDir.path}/tags.$extension')
+          ..writeAsBytesSync(bytes);
+        final metadata = await readAudioMetadata(file.path);
+        expect(metadata.title, 'Tagged title');
+        expect(metadata.artist, 'Музыкант');
+      });
+    }
+  }
+
+  test('Vorbis tag precedence is semantic, not comment order', () async {
+    for (final comments in [
+      [
+        'AUTHOR=Writer',
+        'ALBUM_ARTIST=Album',
+        'PERFORMER=Player',
+        'ARTIST=Track',
+      ],
+      [
+        'ARTIST=Track',
+        'PERFORMER=Player',
+        'ALBUMARTIST=Album',
+        'AUTHOR=Writer',
+      ],
+    ]) {
+      final block = _vorbisCommentBlock(comments);
+      final file = File('${tempDir.path}/precedence.flac')
+        ..writeAsBytesSync([
+          ...ascii.encode('fLaC'),
+          ..._flacBlockHeader(type: 4, isLast: true, length: block.length),
+          ...block,
+        ]);
+      expect((await readAudioMetadata(file.path)).artist, 'Track');
+    }
+  });
+
+  test(
+    'FLAC skips large padding to reach comments beyond the initial read',
+    () async {
+      final comments = _vorbisCommentBlock(['ARTIST=After padding']);
+      final file = File('${tempDir.path}/large.flac')
+        ..writeAsBytesSync([
+          ...ascii.encode('fLaC'),
+          ..._flacBlockHeader(type: 1, isLast: false, length: 300000),
+          ...List<int>.filled(300000, 0),
+          ..._flacBlockHeader(type: 4, isLast: true, length: comments.length),
+          ...comments,
+        ]);
+      expect((await readAudioMetadata(file.path)).artist, 'After padding');
+    },
+  );
+
+  test(
+    'WAV reads INFO and embedded ID3 after audio, including odd padding',
+    () async {
+      List<int> chunk(String id, List<int> body) => [
+        ...ascii.encode(id),
+        ..._u32LE(body.length),
+        ...body,
+        if (body.length.isOdd) 0,
+      ];
+      for (final id3 in [false, true]) {
+        final frame = _id3v2Frame('TPE1', [3, ...utf8.encode('После аудио')]);
+        final body = [
+          ...ascii.encode('WAVE'),
+          ...chunk('data', List<int>.filled(270001, 0)),
+          if (id3)
+            ...chunk('id3 ', [
+              ...ascii.encode('ID3'),
+              3,
+              0,
+              0,
+              ..._synchsafe(frame.length),
+              ...frame,
+            ])
+          else
+            ...chunk('LIST', [
+              ...ascii.encode('INFO'),
+              ...chunk('INAM', [...utf8.encode('Tagged WAV'), 0]),
+              ...chunk('IART', [...utf8.encode('После аудио'), 0]),
+              ...chunk('IPRD', [...latin1.encode('Album'), 0]),
+            ]),
+        ];
+        final file = File('${tempDir.path}/info-$id3.wav')
+          ..writeAsBytesSync([
+            ...ascii.encode('RIFF'),
+            ..._u32LE(body.length),
+            ...body,
+          ]);
+        expect((await readAudioMetadata(file.path)).artist, 'После аудио');
+      }
+    },
+  );
+
+  for (final key in ['\u00A9ART', 'aART', '\u00A9aut', '----', 'mdta']) {
+    test('M4A reads artist key $key with tagged title', () async {
+      List<int> data(String text) =>
+          _mp4Box('data', [..._u32BE(1), ..._u32BE(0), ...utf8.encode(text)]);
+      final artist = key == '----'
+          ? _mp4Box('----', [
+              ..._mp4Box('mean', [
+                ..._u32BE(0),
+                ...utf8.encode('com.apple.iTunes'),
+              ]),
+              ..._mp4Box('name', [..._u32BE(0), ...utf8.encode('AUTHOR')]),
+              ...data('Автор'),
+            ])
+          : _mp4Box(
+              key == 'mdta' ? '\u0000\u0000\u0000\u0001' : key,
+              data('Автор'),
+            );
+      final mdtaKey = utf8.encode('com.apple.quicktime.artist');
+      final file = File('${tempDir.path}/tagged.m4a')
+        ..writeAsBytesSync([
+          ..._mp4Box('ftyp', ascii.encode('M4A ')),
+          ..._mp4Box(
+            'moov',
+            _mp4Box(
+              'udta',
+              _mp4Box('meta', [
+                ..._u32BE(0),
+                if (key == 'mdta')
+                  ..._mp4Box('keys', [
+                    ..._u32BE(0),
+                    ..._u32BE(1),
+                    ..._u32BE(8 + mdtaKey.length),
+                    ...ascii.encode('mdta'),
+                    ...mdtaKey,
+                  ]),
+                ..._mp4Box('ilst', [
+                  ..._mp4Box('\u00A9nam', data('Tagged title')),
+                  ...artist,
+                ]),
+              ]),
+            ),
+          ),
+        ]);
+      final metadata = await readAudioMetadata(file.path);
+      expect(metadata.title, 'Tagged title');
+      expect(metadata.artist, 'Автор');
+    });
+  }
+
+  test(
+    'raw AAC is honest about absent tags; ID3-prefixed AAC reads tags',
+    () async {
+      final raw = File('${tempDir.path}/raw.aac')
+        ..writeAsBytesSync([0xFF, 0xF1, 0x50, 0x80, 0, 0xFF, 0xFC]);
+      final plain = await readAudioMetadata(raw.path);
+      expect(plain.artist, '');
+      expect(plain.title, 'raw');
+      expect(plain.duration, Duration.zero);
+      final frame = _id3v2Frame('TPE1', [3, ...utf8.encode('AAC artist')]);
+      final tagged = File('${tempDir.path}/tagged.aac')
+        ..writeAsBytesSync([
+          ...ascii.encode('ID3'),
+          3,
+          0,
+          0,
+          ..._synchsafe(frame.length),
+          ...frame,
+          ...raw.readAsBytesSync(),
+        ]);
+      expect((await readAudioMetadata(tagged.path)).artist, 'AAC artist');
+      expect((await readAudioMetadata(tagged.path)).duration, Duration.zero);
+    },
+  );
+
+  test(
+    'filename artist fallback is independent of title and can be disabled',
+    () async {
+      final frame = _id3v2Frame('TIT2', [3, ...utf8.encode('Tagged title')]);
+      final file = File('${tempDir.path}/Filename Artist - Filename Title.mp3')
+        ..writeAsBytesSync([
+          ...ascii.encode('ID3'),
+          3,
+          0,
+          0,
+          ..._synchsafe(frame.length),
+          ...frame,
+        ]);
+      expect((await readAudioMetadata(file.path)).artist, 'Filename Artist');
+      final taggedOnly = await readAudioMetadata(
+        file.path,
+        filenameFallback: false,
+      );
+      expect(taggedOnly.title, 'Tagged title');
+      expect(taggedOnly.artist, '');
+      final missing = await readAudioMetadata(
+        '${tempDir.path}/missing.mp3',
+        filenameFallback: false,
+      );
+      expect(missing.title, '');
+      expect(missing.artist, '');
+    },
+  );
+  test(
+    'Opus reassembles large comment packets beyond the initial read',
+    () async {
+      final packet = [
+        ...ascii.encode('OpusTags'),
+        ..._vorbisCommentBlock([
+          'COMMENT=${List.filled(280000, 'x').join()}',
+          'AUTHOR=After long comment',
+        ]),
+      ];
+      final pages = <int>[..._oggPage(_opusHead(), flags: 2)];
+      var offset = 0;
+      var sequence = 1;
+      while (offset < packet.length) {
+        final remaining = packet.length - offset;
+        final length = remaining > 65025 ? 65025 : remaining;
+        pages.addAll(
+          _oggPage(
+            packet.sublist(offset, offset + length),
+            sequence: sequence++,
+            flags: offset == 0 ? 0 : 1,
+            granule: -1,
+            laces: length == 65025 ? List.filled(255, 255) : null,
+          ),
+        );
+        offset += length;
+      }
+      final file = File('${tempDir.path}/long.opus')..writeAsBytesSync(pages);
+      expect((await readAudioMetadata(file.path)).artist, 'After long comment');
+    },
+  );
+
+  test('composer alone never becomes a claimed performing artist', () async {
+    final frame = _id3v2Frame('TCOM', [3, ...utf8.encode('Composer')]);
+    final file = File('${tempDir.path}/composer.mp3')
+      ..writeAsBytesSync([
+        ...ascii.encode('ID3'),
+        3,
+        0,
+        0,
+        ..._synchsafe(frame.length),
+        ...frame,
+      ]);
+    expect((await readAudioMetadata(file.path)).artist, '');
+    final truncated = File('${tempDir.path}/truncated.flac')
+      ..writeAsBytesSync([...ascii.encode('fLaC'), 0x84, 0, 1, 0, 0]);
+    expect((await readAudioMetadata(truncated.path)).artist, '');
+  });
+  for (final key in ['AUTHOR', 'ALBUM_ARTIST', 'PERFORMER']) {
+    test('ID3 custom $key fills missing performing attribution', () async {
+      final frame = _id3v2Frame('TXXX', [3, ...utf8.encode('$key\u0000Автор')]);
+      final file = File('${tempDir.path}/custom.mp3')
+        ..writeAsBytesSync([
+          ...ascii.encode('ID3'),
+          3,
+          0,
+          0,
+          ..._synchsafe(frame.length),
+          ...frame,
+        ]);
+      expect((await readAudioMetadata(file.path)).artist, 'Автор');
+    });
+  }
 }
 
 List<int> _synchsafe(int value) => [

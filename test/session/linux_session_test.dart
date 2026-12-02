@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -412,6 +413,86 @@ void main() {
     expect(session.problem, SessionProblem.credentials);
     expect(session.errorCode, 400);
   });
+  test(
+    'download repairs missing embedded attribution and keeps it through sync and restart',
+    () async {
+      final title = utf8.encode('Не имя файла');
+      final artist = utf8.encode('Автор из тегов');
+      final album = utf8.encode('Album');
+      List<int> u32(int value) => [
+        value & 255,
+        value >> 8 & 255,
+        value >> 16 & 255,
+        value >> 24 & 255,
+      ];
+      final comments = <int>[...u32(0), ...u32(3)];
+      for (final tag in [
+        [...ascii.encode('TITLE='), ...title],
+        [...ascii.encode('AUTHOR='), ...artist],
+        [...ascii.encode('ALBUM='), ...album],
+      ]) {
+        comments.addAll([...u32(tag.length), ...tag]);
+      }
+      final file = File('${directory.path}/opaque-cache.bin')
+        ..writeAsBytesSync([
+          ...ascii.encode('fLaC'),
+          0x84,
+          comments.length >> 16,
+          comments.length >> 8 & 255,
+          comments.length & 255,
+          ...comments,
+        ]);
+      final localFile = td.File.fromJson({
+        'id': 10,
+        'size': file.lengthSync(),
+        'expected_size': file.lengthSync(),
+        'local': {
+          '@type': 'localFile',
+          'path': file.path,
+          'is_downloading_completed': true,
+          'downloaded_size': file.lengthSync(),
+          'downloaded_prefix_size': file.lengthSync(),
+        },
+        'remote': {'@type': 'remoteFile'},
+      });
+      final wire = _Wire(
+        1,
+        request: (request) {
+          switch (request) {
+            case td.SearchChatMessages():
+              // Deliberately omit the local path on every sync: a cache miss
+              // must not erase the attribution already extracted on download.
+              return _page(request.chatId, [30]);
+            case td.GetMessage():
+              return _page(request.chatId, [request.messageId]).messages.single;
+            case td.DownloadFile():
+              return localFile;
+            default:
+              fail('Unexpected request ${request.getConstructor()}');
+          }
+        },
+      );
+      final session = _session([_Profile(catalogPath)], [wire]);
+      addTearDown(session.close);
+      await session.start();
+      await session.selectChat(_firstChat);
+      await session.sync();
+      final before = session.tracks.single;
+      expect(before.artist, '');
+      expect(await session.download(before), file.path);
+      expect(session.tracks.single.artist, 'Автор из тегов');
+      expect(session.tracks.single.album, 'Album');
+      expect(session.tracks.single.title, 'Track 30');
+      expect(session.tracks.single.identity, before.identity);
+      await session.sync();
+      expect(session.tracks.single.artist, 'Автор из тегов');
+      await session.close();
+      final saved = Catalog.open(catalogPath);
+      addTearDown(saved.close);
+      expect(saved.tracks(1, _firstChat.id).single.artist, 'Автор из тегов');
+      expect(saved.tracks(1, _firstChat.id).single.album, 'Album');
+    },
+  );
 }
 
 const _firstChat = SourceChat(-20, 'Source one');

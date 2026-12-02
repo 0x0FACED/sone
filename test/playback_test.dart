@@ -459,6 +459,63 @@ void main() {
     expect(secondDownloads, 0);
   });
 
+  for (final duration in [
+    Duration.zero,
+    const Duration(seconds: 9),
+    const Duration(seconds: 11),
+  ]) {
+    test(
+      'queue waits for natural EOF with engine duration $duration',
+      () async {
+        await playback.dispose();
+        engine = _FakeAudio()..duration = duration;
+        playback = PlaybackController(engine, advanceOnEnd: true);
+        await playback.setQueue([_firstFile, _secondFile]);
+        final firstSession = engine.session!;
+
+        // The file really lasts 10.1 seconds. Missing/rounded engine timing
+        // and the 30-second catalog tag must never schedule its transition.
+        for (final position in [
+          const Duration(seconds: 9),
+          const Duration(seconds: 10),
+          const Duration(milliseconds: 10100),
+        ]) {
+          engine.send(position, firstSession);
+          expect(playback.state.track, _first);
+          expect(playback.state.status, PlaybackStatus.playing);
+          expect(engine.loadedPath, '/first');
+          expect(engine.playing, isTrue);
+          expect(engine.session, firstSession);
+        }
+
+        final advanced = playback.changes.firstWhere(
+          (state) =>
+              state.track == _second && state.status == PlaybackStatus.playing,
+        );
+        engine.complete(firstSession);
+        await advanced;
+        final secondSession = engine.session!;
+        engine.complete(firstSession);
+        expect(playback.state.track, _second);
+        expect(playback.state.status, PlaybackStatus.playing);
+        expect(engine.session, secondSession);
+
+        // The final entry stops only at its own EOF; playing afterwards
+        // creates a new session which late completions cannot stop.
+        engine.send(const Duration(milliseconds: 10100), secondSession);
+        expect(playback.state.status, PlaybackStatus.playing);
+        engine.complete(secondSession);
+        expect(playback.state.status, PlaybackStatus.stopped);
+        expect(playback.state.track, _second);
+        await playback.play();
+        engine.complete(secondSession);
+        expect(playback.state.status, PlaybackStatus.playing);
+        expect(engine.playing, isTrue);
+        expect(engine.loadedPath, '/second');
+      },
+    );
+  }
+
   test('opted-in completion advances once through the edited queue', () async {
     await playback.dispose();
     engine = _FakeAudio();
@@ -487,6 +544,9 @@ void main() {
     expect(playback.state.canNext, isFalse);
     playback.setRepeat(RepeatMode.one);
     final secondSession = engine.session!;
+    engine.send(const Duration(seconds: 10), secondSession);
+    expect(playback.state.status, PlaybackStatus.playing);
+    expect(engine.session, secondSession);
     final restarted = playback.changes.firstWhere(
       (state) =>
           state.track == _second && state.status == PlaybackStatus.playing,
@@ -495,6 +555,10 @@ void main() {
     await restarted;
     expect(engine.session, isNot(secondSession));
     expect(playback.state.canNext, isFalse);
+    final repeatedSession = engine.session;
+    engine.complete(secondSession);
+    expect(engine.session, repeatedSession);
+    expect(playback.state.status, PlaybackStatus.playing);
 
     playback.setRepeat(RepeatMode.all);
     expect(playback.state.canNext, isTrue);
@@ -647,7 +711,7 @@ final class _FakeFocus implements PlaybackFocus {
 }
 
 final class _FakeAudio implements AudioEngine {
-  static const _duration = Duration(seconds: 10);
+  Duration duration = const Duration(seconds: 10);
   final _events = StreamController<AudioEvent>.broadcast(sync: true);
   String? loadedPath;
   String? rejectPath;
@@ -668,7 +732,7 @@ final class _FakeAudio implements AudioEngine {
     if (disposed || localPath == rejectPath) throw StateError('Cannot open');
     loadedPath = localPath;
     this.session = session;
-    return AudioProgress(session, Duration.zero, _duration, true);
+    return AudioProgress(session, Duration.zero, duration, true);
   }
 
   @override
@@ -712,7 +776,7 @@ final class _FakeAudio implements AudioEngine {
   }
 
   void send(Duration position, int session) {
-    _events.add(AudioProgress(session, position, _duration, true));
+    _events.add(AudioProgress(session, position, duration, true));
   }
 
   void complete(int session) => _events.add(AudioEnded(session));

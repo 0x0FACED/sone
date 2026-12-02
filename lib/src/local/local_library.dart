@@ -158,6 +158,7 @@ final class _CachedEntry {
     required this.album,
     required this.durationUs,
     required this.durationRevision,
+    required this.metadataRevision,
     this.audioSig = '',
   });
 
@@ -170,6 +171,7 @@ final class _CachedEntry {
   final String album;
   final int durationUs;
   final int durationRevision;
+  final int metadataRevision;
   final String audioSig;
 }
 
@@ -314,6 +316,7 @@ final class LocalLibraryController extends ChangeNotifier
   final Set<String> _removedPaths = {};
 
   static const int _durationRevision = 2;
+  static const int _metadataRevision = 1;
   bool _disposed = false;
   bool _scanning = false;
   bool _remoteArtworkEnabled = true;
@@ -608,6 +611,11 @@ final class LocalLibraryController extends ChangeNotifier
     if (!cols.any((row) => row['name'] == 'duration_revision')) {
       _db.execute(
         'ALTER TABLE local_track ADD COLUMN duration_revision INTEGER NOT NULL DEFAULT 0',
+      );
+    }
+    if (!cols.any((row) => row['name'] == 'metadata_revision')) {
+      _db.execute(
+        'ALTER TABLE local_track ADD COLUMN metadata_revision INTEGER NOT NULL DEFAULT 0',
       );
     }
   }
@@ -1168,7 +1176,7 @@ final class LocalLibraryController extends ChangeNotifier
     if (!await dir.exists()) return;
 
     final cachedRows = _db.select(
-      'SELECT path, folder_path, mtime_ms, size, title, artist, album, duration_us, audio_sig, duration_revision FROM local_track WHERE folder_path = ?',
+      'SELECT path, folder_path, mtime_ms, size, title, artist, album, duration_us, audio_sig, duration_revision, metadata_revision FROM local_track WHERE folder_path = ?',
       [folder.path],
     );
     final cachedByPath = <String, _CachedEntry>{
@@ -1183,6 +1191,7 @@ final class LocalLibraryController extends ChangeNotifier
           album: row['album'] as String,
           durationUs: row['duration_us'] as int,
           durationRevision: row['duration_revision'] as int,
+          metadataRevision: row['metadata_revision'] as int,
           audioSig: row['audio_sig'] as String,
         ),
     };
@@ -1191,6 +1200,7 @@ final class LocalLibraryController extends ChangeNotifier
     final toUpsert = <_CachedEntry>[];
     final toBackfillSig = <({String path, String sig})>[];
     final toRefreshDuration = <({String path, int durationUs})>[];
+    final toRefreshMetadata = <({String path, AudioMetadata metadata})>[];
 
     await for (final path in _walkAudioFiles(dir)) {
       if (_disposed || generation != _generation) return;
@@ -1209,13 +1219,17 @@ final class LocalLibraryController extends ChangeNotifier
       if (existing != null &&
           existing.mtimeMs == mtime &&
           existing.size == size) {
-        // The previous parser already supplies valid positive durations.
-        // Only the first revision is known to have cached incorrect values.
-        if (existing.durationRevision < _durationRevision &&
-            (existing.durationRevision == 0 || existing.durationUs <= 0)) {
+        final refreshDuration =
+            existing.durationRevision < _durationRevision &&
+            (existing.durationRevision == 0 || existing.durationUs <= 0);
+        final refreshMetadata = existing.metadataRevision < _metadataRevision;
+        if (refreshDuration || refreshMetadata) {
           final meta = await _readMetadata(path);
           if (_disposed || generation != _generation) return;
-          if (meta.duration > Duration.zero) {
+          if (refreshMetadata) {
+            toRefreshMetadata.add((path: path, metadata: meta));
+          }
+          if (refreshDuration && meta.duration > Duration.zero) {
             toRefreshDuration.add((
               path: path,
               durationUs: meta.duration.inMicroseconds,
@@ -1248,6 +1262,7 @@ final class LocalLibraryController extends ChangeNotifier
           album: meta.album,
           durationUs: meta.duration.inMicroseconds,
           durationRevision: _durationRevision,
+          metadataRevision: _metadataRevision,
           audioSig: audioSig,
         ),
       );
@@ -1262,6 +1277,7 @@ final class LocalLibraryController extends ChangeNotifier
     if (toUpsert.isEmpty &&
         toDelete.isEmpty &&
         toBackfillSig.isEmpty &&
+        toRefreshMetadata.isEmpty &&
         toRefreshDuration.isEmpty) {
       return;
     }
@@ -1270,8 +1286,8 @@ final class LocalLibraryController extends ChangeNotifier
     try {
       if (toUpsert.isNotEmpty) {
         final upsert = _db.prepare('''
-          INSERT INTO local_track (path, folder_path, mtime_ms, size, title, artist, album, duration_us, audio_sig, duration_revision)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO local_track (path, folder_path, mtime_ms, size, title, artist, album, duration_us, audio_sig, duration_revision, metadata_revision)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(path) DO UPDATE SET
             folder_path = excluded.folder_path,
             mtime_ms = excluded.mtime_ms,
@@ -1281,7 +1297,8 @@ final class LocalLibraryController extends ChangeNotifier
             album = excluded.album,
             duration_us = excluded.duration_us,
             audio_sig = excluded.audio_sig,
-            duration_revision = excluded.duration_revision
+            duration_revision = excluded.duration_revision,
+            metadata_revision = excluded.metadata_revision
         ''');
         try {
           for (final item in toUpsert) {
@@ -1296,10 +1313,29 @@ final class LocalLibraryController extends ChangeNotifier
               item.durationUs,
               item.audioSig,
               item.durationRevision,
+              item.metadataRevision,
             ]);
           }
         } finally {
           upsert.dispose();
+        }
+      }
+      if (toRefreshMetadata.isNotEmpty) {
+        final refresh = _db.prepare(
+          'UPDATE local_track SET title = ?, artist = ?, album = ?, metadata_revision = ? WHERE path = ?',
+        );
+        try {
+          for (final item in toRefreshMetadata) {
+            refresh.execute([
+              item.metadata.title,
+              item.metadata.artist,
+              item.metadata.album,
+              _metadataRevision,
+              item.path,
+            ]);
+          }
+        } finally {
+          refresh.dispose();
         }
       }
       if (toRefreshDuration.isNotEmpty) {

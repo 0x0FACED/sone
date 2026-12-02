@@ -500,7 +500,7 @@ class _LibraryViewState extends State<LibraryView> {
           ? content
           : SoneSwipeDismissSheet(
               scrollController: scrollController,
-              overlay: widget.model.current == null
+              overlay: !widget.model.miniPlayerVisible
                   ? null
                   : Positioned(
                       left: SoneSpace.md,
@@ -569,7 +569,8 @@ class _LibraryViewState extends State<LibraryView> {
 
     return LayoutBuilder(
       builder: (context, constraints) {
-        final short = constraints.maxHeight < 470;
+        // The IME shrinks the compact scroll viewport, not its header spacing.
+        final short = !compact && constraints.maxHeight < 470;
         // One page inset per breakpoint. Headings, search and grid cards share
         // it; the track highlight band backs off by the row content inset so
         // artwork still lines up with the heading.
@@ -596,7 +597,7 @@ class _LibraryViewState extends State<LibraryView> {
             section == LibrarySection.library &&
             mode != CollectionMode.playlists &&
             _floatingSearch;
-        final floatingBottomClearance = compact && model.current != null
+        final floatingBottomClearance = compact && model.miniPlayerVisible
             ? 92.0
             : SoneSpace.sm;
         final fadeColor = compact
@@ -770,7 +771,7 @@ class _LibraryViewState extends State<LibraryView> {
                       compact: compact,
                       width: width,
                       inset: gridInset,
-                      bottomPadding: compact && model.current != null
+                      bottomPadding: compact && model.miniPlayerVisible
                           ? 92.0
                           : SoneSpace.lg,
                       onOpen: _openPlaylist,
@@ -913,7 +914,7 @@ class _LibraryViewState extends State<LibraryView> {
                       width: width,
                       compact: compact,
                       inset: gridInset,
-                      bottomPadding: compact && model.current != null
+                      bottomPadding: compact && model.miniPlayerVisible
                           ? 92.0
                           : SoneSpace.lg,
                       onOpen: (group) => _openGroup(mode, group),
@@ -946,7 +947,7 @@ class _LibraryViewState extends State<LibraryView> {
               bottom: 0,
               left: 0,
               right: 0,
-              height: compact && model.current != null ? 96 : 34,
+              height: compact && model.miniPlayerVisible ? 96 : 34,
               child: IgnorePointer(
                 child: DecoratedBox(
                   decoration: BoxDecoration(

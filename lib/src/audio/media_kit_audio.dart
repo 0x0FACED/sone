@@ -65,6 +65,11 @@ final class MediaKitAudioEngine implements AudioEngine {
     await _player.setProperty('autoload-files', 'no');
     await _player.setProperty('ytdl', 'no');
     await _player.setProperty('cache-on-disk', 'no');
+    // The controller owns transitions and stops/reopens on completed. mpv's
+    // default gapless mode signals EOF while the output still has queued PCM;
+    // stopping then flushes the audible tail. Require a drained output before
+    // media_kit forwards eof-reached, independent of duration/tag precision.
+    await _player.setProperty('gapless-audio', 'no');
     if (Platform.isLinux) {
       await _player.setProperty('audio-client-name', 'Sone');
     }

@@ -115,6 +115,7 @@ final class ShellController extends ChangeNotifier {
   final _groupTracks = <(LibrarySection, String), List<ShellTrack>>{};
   List<ShellTrack> _upcoming = const [];
   ShellTrack? _current;
+  bool _miniPlayerDismissed = false;
   _TrackId? _selectedId;
   var _section = LibrarySection.library;
   String? _sectionValue;
@@ -133,6 +134,7 @@ final class ShellController extends ChangeNotifier {
   RepeatMode get repeat => _state.repeat;
   double get volume => _state.volume;
   ShellTrack? get current => _current;
+  bool get miniPlayerVisible => _current != null && !_miniPlayerDismissed;
   bool get canPrevious => _state.canPrevious || _state.canSeek;
   bool get canNext => _state.canNext;
   Object? get selectedId => _selectedId;
@@ -502,6 +504,13 @@ final class ShellController extends ChangeNotifier {
 
   void togglePlayback() => _run(_playback.toggle());
 
+  void dismissMiniPlayer() {
+    if (!miniPlayerVisible) return;
+    _miniPlayerDismissed = true;
+    _run(_playback.stop());
+    notifyListeners();
+  }
+
   void seek(Duration target) => _run(_playback.seek(target));
 
   void previous() => _run(_playback.previous(restartCurrent: true));
@@ -532,8 +541,31 @@ final class ShellController extends ChangeNotifier {
     if (localPath != null) return Future.value(localPath);
     final session = _session;
     if (session == null) throw const PlaybackException('No music session.');
-    return session.download(entry._track);
+    return _downloadTelegramTrack(session, entry._track);
   });
+
+  Future<String> _downloadTelegramTrack(
+    MusicSession session,
+    Track track,
+  ) async {
+    final path = await session.download(track);
+    final current = _playback.state.track;
+    if (!_disposed &&
+        current?.identity == track.identity &&
+        session.selectedChat?.id == track.chatId) {
+      // The session publishes recovered tags before returning the local file.
+      // Refresh the selected track without changing transport or queue order.
+      for (final updated in session.tracks) {
+        if (updated.messageId == track.messageId) {
+          if (!identical(updated, current)) {
+            _playback.refreshTrackMetadata(updated);
+          }
+          break;
+        }
+      }
+    }
+    return path;
+  }
 
   // Playback commands already publish selection and transport failures.
   static void _run(Future<void> command) {
@@ -680,6 +712,14 @@ final class ShellController extends ChangeNotifier {
     _state = state;
     final track = state.track;
     final trackChanged = !identical(track, _current?._track);
+    final revealMiniPlayer =
+        _miniPlayerDismissed &&
+        identical(state, _playback.state) &&
+        (track?.identity != _current?.id ||
+            (state.isLoading && !before.isLoading) ||
+            (state.status == PlaybackStatus.playing &&
+                before.status != PlaybackStatus.playing));
+    if (revealMiniPlayer) _miniPlayerDismissed = false;
     if (trackChanged) {
       _current = track == null ? null : _project(track);
       _selectedId = _current?.id;
@@ -695,7 +735,8 @@ final class ShellController extends ChangeNotifier {
       _upcoming = List.unmodifiable(state.upcoming.map(_project));
     }
     position.value = state.position;
-    if (trackChanged ||
+    if (revealMiniPlayer ||
+        trackChanged ||
         queueChanged ||
         before.status != state.status ||
         before.duration != state.duration ||

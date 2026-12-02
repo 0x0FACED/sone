@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sone/src/catalog.dart';
 import 'package:sone/src/library.dart';
+import 'package:sqlite3/sqlite3.dart';
 
 Track track(int chat, int message, String title) => Track(
   chatId: chat,
@@ -46,4 +47,66 @@ void main() {
     expect(reopened.tracks(5, -20, limit: 10).single.title, 'other chat');
     expect(reopened.tracks(9, -10, limit: 10).single.title, 'private');
   });
+  test(
+    'retains cached attribution when Telegram lacks tags and persists album',
+    () {
+      final dir = Directory.systemTemp.createTempSync('sone_catalog_tags_');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final path = '${dir.path}/catalog.sqlite';
+      final catalog = Catalog.open(path);
+      catalog.savePage(1, const [
+        Track(
+          chatId: -10,
+          messageId: 1,
+          title: 'Title',
+          artist: 'Tagged artist',
+          album: 'Tagged album',
+          duration: Duration(seconds: 9),
+        ),
+      ]);
+      catalog.savePage(1, const [
+        Track(
+          chatId: -10,
+          messageId: 1,
+          title: 'Edited title',
+          artist: '',
+          duration: Duration.zero,
+        ),
+      ]);
+      catalog.close();
+      final reopened = Catalog.open(path);
+      addTearDown(reopened.close);
+      final saved = reopened.tracks(1, -10).single;
+      expect(saved.artist, 'Tagged artist');
+      expect(saved.album, 'Tagged album');
+      expect(saved.title, 'Edited title');
+      expect(saved.duration, const Duration(seconds: 9));
+    },
+  );
+  test(
+    'migrates the existing six-column Telegram catalog without losing rows',
+    () {
+      final dir = Directory.systemTemp.createTempSync('sone_catalog_legacy_');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final path = '${dir.path}/catalog.sqlite';
+      final db = sqlite3.open(path);
+      db.execute('''
+      CREATE TABLE track (
+        account_id INTEGER NOT NULL, chat_id INTEGER NOT NULL,
+        message_id INTEGER NOT NULL, title TEXT NOT NULL, artist TEXT NOT NULL,
+        duration_us INTEGER NOT NULL,
+        PRIMARY KEY (account_id, chat_id, message_id)
+      ) WITHOUT ROWID;
+      INSERT INTO track VALUES (1, -10, 7, 'Old title', 'Old artist', 9000000);
+    ''');
+      db.dispose();
+      final catalog = Catalog.open(path);
+      addTearDown(catalog.close);
+      final saved = catalog.tracks(1, -10).single;
+      expect(saved.title, 'Old title');
+      expect(saved.artist, 'Old artist');
+      expect(saved.album, '');
+      expect(saved.duration, const Duration(seconds: 9));
+    },
+  );
 }

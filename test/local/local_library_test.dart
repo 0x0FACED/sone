@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -478,7 +479,7 @@ void main() {
       expect(refreshed.duration, const Duration(milliseconds: 380400));
       expect(refreshed.title, 'My Title');
       expect(refreshed.artist, 'My Artist');
-      expect(refreshed.album, 'Original Album');
+      expect(refreshed.album, 'Reader Album');
       expect(refreshed.chatId, original.chatId);
       expect(refreshed.messageId, original.messageId);
       expect(
@@ -771,6 +772,93 @@ void main() {
       );
       expect(diffBitrateB.existsSync(), isTrue);
       await library.close();
+    },
+  );
+  test(
+    'startup metadata revision repairs tags once without restoring removals or edits',
+    () async {
+      File tagged(String name, String artist) {
+        final comments = [
+          'TITLE=$name',
+          'AUTHOR=$artist',
+          'ALBUM=Tagged album',
+        ];
+        List<int> u32(int value) => [
+          value & 255,
+          value >> 8 & 255,
+          value >> 16 & 255,
+          value >> 24 & 255,
+        ];
+        final block = <int>[...u32(0), ...u32(comments.length)];
+        for (final comment in comments) {
+          final bytes = utf8.encode(comment);
+          block.addAll([...u32(bytes.length), ...bytes]);
+        }
+        return File('${musicDir.path}/$name.flac')..writeAsBytesSync([
+          ...ascii.encode('fLaC'),
+          0x84,
+          block.length >> 16,
+          block.length >> 8 & 255,
+          block.length & 255,
+          ...block,
+        ]);
+      }
+
+      final plain = tagged('Plain', 'Автор');
+      final edited = tagged('Edited', 'Another author');
+      final removed = tagged('Removed', 'Removed author');
+      final library = LocalLibraryController.openSync(
+        databasePath: dbPath,
+        defaultFolders: [
+          LocalFolder(path: musicDir.path, label: 'Music', addedAtMs: 0),
+        ],
+      );
+      await library.rescan(restoreRemoved: false);
+      await library.updateTrackMetadata(
+        path: edited.path,
+        title: 'My title',
+        artist: '',
+      );
+      library.removeTracks({removed.path});
+      final playlist = library.createPlaylist(
+        'Keep',
+        initialTrackKey: removed.path,
+      )!;
+      await library.close();
+      final db = sqlite3.open(dbPath);
+      db.execute(
+        "UPDATE local_track SET artist = '', album = '', metadata_revision = 0",
+      );
+      db.dispose();
+
+      var reads = 0;
+      final reopened = LocalLibraryController.openSync(
+        databasePath: dbPath,
+        defaultFolders: const [],
+        readMetadata: (path) {
+          reads++;
+          return readAudioMetadata(path);
+        },
+      );
+      await reopened.rescan(restoreRemoved: false);
+      expect(reads, 2);
+      expect(reopened.tracks, hasLength(2));
+      final repaired = reopened.tracks.singleWhere(
+        (track) => track.localPath == plain.path,
+      );
+      expect(repaired.artist, 'Автор');
+      expect(repaired.album, 'Tagged album');
+      final explicit = reopened.tracks.singleWhere(
+        (track) => track.localPath == edited.path,
+      );
+      expect(explicit.title, 'My title');
+      expect(explicit.artist, '');
+      expect(reopened.userPlaylists.single.id, playlist.id);
+      expect(reopened.userPlaylists.single.trackKeys, [removed.path]);
+      expect(removed.existsSync(), isTrue);
+      await reopened.rescan(restoreRemoved: false);
+      expect(reads, 2);
+      await reopened.close();
     },
   );
 }
