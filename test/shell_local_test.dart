@@ -914,7 +914,7 @@ void main() {
       );
       await tester.ensureVisible(albumLabel);
       await tester.pumpAndSettle();
-      await tester.tap(albumLabel);
+      await tester.tap(albumLabel.hitTestable());
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 16));
       final enteringY = tester.getTopLeft(detailList).dy;
@@ -961,8 +961,9 @@ void main() {
       expect(brand(), initialBrand);
       expect(tester.widget<TextField>(search).controller!.text, 'Signal');
       expect(model.mode, CollectionMode.albums);
-      await tester.tap(albumTile);
+      await tester.tap(albumLabel.hitTestable());
       await tester.pumpAndSettle();
+      expect(sheet, findsOneWidget);
       await tester.tap(find.descendant(of: sheet, matching: find.text('Back')));
       await tester.pumpAndSettle();
       expect(sheet, findsNothing);
@@ -984,7 +985,11 @@ void main() {
           .getTopLeft(find.byType(CustomScrollView))
           .dy;
       final artistTile = find.byKey(const ValueKey(artist));
-      await tester.tap(artistTile);
+      final artistLabel = find.descendant(
+        of: artistTile,
+        matching: find.text(artist),
+      );
+      await tester.tap(artistLabel.hitTestable());
       await tester.pumpAndSettle();
       expect(brand(), initialBrand);
       expect(tester.getTopLeft(sheet).dy, sourceHeaderBottom);
@@ -1019,8 +1024,9 @@ void main() {
       expect(model.sectionValue, source);
       expect(model.mode, CollectionMode.artists);
 
-      await tester.tap(artistTile);
+      await tester.tap(artistLabel.hitTestable());
       await tester.pumpAndSettle();
+      expect(sheet, findsOneWidget);
       await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();
       expect(sheet, findsNothing);

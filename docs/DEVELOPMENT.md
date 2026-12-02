@@ -55,6 +55,10 @@ flutter build linux --release --target lib/linux_spike.dart
 архив TDLib. Если HTTP-прокси перехватывает loopback при `flutter test`,
 исключи `127.0.0.1` из проксирования.
 
+Тест медиакоманд macOS запускается и в Linux CI: он явно выбирает
+транспорт `MethodChannel` и ждёт публикации состояния. Доставку с
+физической клавиатуры проверяй отдельно в macOS.
+
 Без GTK терминальный сценарий запускается командой `dart run lib/linux_spike.dart`.
 Для проверки аудио без аккаунта выполни `dart run lib/linux_spike.dart --local FIRST SECOND`,
 передав пути к двум локальным аудиофайлам. Не запускай диагностику одновременно
