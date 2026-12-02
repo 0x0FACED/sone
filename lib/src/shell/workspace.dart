@@ -23,6 +23,8 @@ import 'search_view.dart';
 import 'settings_view.dart';
 import 'shell_labels.dart';
 
+const _ambientModeEnv = String.fromEnvironment('SONE_AMBIENT_MODE');
+
 final class SoneApp extends StatefulWidget {
   const SoneApp({
     this.playback,
@@ -33,6 +35,7 @@ final class SoneApp extends StatefulWidget {
     this.publishMediaControls,
     this.closeAudioRouteMonitor,
     this.demo = false,
+    this.ambientMode,
     super.key,
   }) : assert(
          (session == null && localLibrary == null && !demo) || playback != null,
@@ -46,6 +49,7 @@ final class SoneApp extends StatefulWidget {
   final Future<Future<void> Function()> Function()? publishMediaControls;
   final Future<void> Function()? closeAudioRouteMonitor;
   final bool demo;
+  final AmbientBackdropMode? ambientMode;
 
   @override
   State<SoneApp> createState() => _SoneAppState();
@@ -62,6 +66,11 @@ final class _SoneAppState extends State<SoneApp> {
   void initState() {
     super.initState();
     final playback = widget.playback;
+    final overrideMode =
+        widget.ambientMode ??
+        (_ambientModeEnv.isEmpty
+            ? null
+            : AmbientBackdropMode.parse(_ambientModeEnv));
     _model = playback == null
         ? null
         : ShellController(
@@ -69,6 +78,7 @@ final class _SoneAppState extends State<SoneApp> {
             localLibrary: widget.localLibrary,
             session: widget.session,
             demo: widget.demo,
+            ambientArtworkOverride: overrideMode?.toPrefs(),
           );
     _lifecycle = AppLifecycleListener(
       onExitRequested: () async {
@@ -129,33 +139,53 @@ final class _SoneAppState extends State<SoneApp> {
   Widget build(BuildContext context) {
     final model = _model;
     final home = _home();
+    final explicitMode =
+        widget.ambientMode ??
+        (_ambientModeEnv.isEmpty
+            ? null
+            : AmbientBackdropMode.parse(_ambientModeEnv));
+    final fullScreenMain = explicitMode == AmbientBackdropMode.fullScreen;
+
     Widget wrapArtwork(Widget child) => widget.localLibrary == null
         ? child
         : TrackArtworkScope(notifier: widget.localLibrary, child: child);
+
     if (model == null) {
-      return wrapArtwork(
-        MaterialApp(
-          title: 'Sone',
-          debugShowCheckedModeBanner: false,
-          localizationsDelegates: AppLocalizations.localizationsDelegates,
-          supportedLocales: AppLocalizations.supportedLocales,
-          theme: buildSoneTheme(),
-          home: home,
+      return AmbientBackdropScope(
+        prefs: explicitMode?.toPrefs() ?? const AmbientArtworkPrefs(),
+        fullScreenMain: fullScreenMain,
+        child: wrapArtwork(
+          MaterialApp(
+            title: 'Sone',
+            debugShowCheckedModeBanner: false,
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            theme: buildSoneTheme(),
+            home: home,
+          ),
         ),
       );
     }
     return wrapArtwork(
-      ValueListenableBuilder<Locale?>(
-        valueListenable: model.localeOverride,
-        child: home,
-        builder: (context, locale, child) => MaterialApp(
-          title: 'Sone',
-          debugShowCheckedModeBanner: false,
-          locale: locale,
-          localizationsDelegates: AppLocalizations.localizationsDelegates,
-          supportedLocales: AppLocalizations.supportedLocales,
-          theme: buildSoneTheme(),
-          home: child,
+      ValueListenableBuilder<AmbientArtworkPrefs>(
+        valueListenable: model.ambientArtwork,
+        builder: (context, prefs, child) => AmbientBackdropScope(
+          prefs: prefs,
+          fullScreenMain: fullScreenMain,
+          child: child!,
+        ),
+        child: ValueListenableBuilder<Locale?>(
+          valueListenable: model.localeOverride,
+          child: home,
+          builder: (context, locale, child) => MaterialApp(
+            title: 'Sone',
+            debugShowCheckedModeBanner: false,
+            locale: locale,
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            theme: buildSoneTheme(),
+            home: child,
+          ),
         ),
       ),
     );
@@ -323,8 +353,12 @@ final class _WorkspaceState extends State<_Workspace> {
                 ),
               ),
             );
-            return Scaffold(
+            final ambientScope = AmbientBackdropScope.maybeOf(context);
+            final showMainAmbient = ambientScope?.prefs.activeOnMain ?? false;
+            final fullScreenMain = ambientScope?.fullScreenMain ?? false;
+            final scaffold = Scaffold(
               key: _scaffold,
+              backgroundColor: showMainAmbient ? Colors.transparent : null,
               resizeToAvoidBottomInset: !phone,
               endDrawer: phone || canPin
                   ? null
@@ -359,6 +393,36 @@ final class _WorkspaceState extends State<_Workspace> {
                         canPin: canPin,
                         pinned: pinned,
                       ),
+              ),
+            );
+            if (!showMainAmbient) {
+              return scaffold;
+            }
+            return ColoredBox(
+              color: SonePalette.background,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  ListenableBuilder(
+                    listenable: _model,
+                    builder: (context, _) {
+                      final track = _model.current;
+                      return SoneAmbientBackdrop(
+                        placement: fullScreenMain
+                            ? AmbientBackdropPlacement.fullScreen
+                            : AmbientBackdropPlacement.mainScreen,
+                        enabled: showMainAmbient,
+                        demo: _model.demo,
+                        artwork: track?.artwork,
+                        localPath: track?.localPath,
+                        title: track?.title ?? '',
+                        artist: track?.artist ?? '',
+                        album: track?.album ?? '',
+                      );
+                    },
+                  ),
+                  scaffold,
+                ],
               ),
             );
           },
@@ -507,75 +571,87 @@ final class _WorkspaceState extends State<_Workspace> {
         ),
       ),
       Expanded(
-        child: TweenAnimationBuilder<double>(
-          tween: Tween(
-            end: math.max(
-              0.0,
-              MediaQuery.viewInsetsOf(context).bottom -
-                  MediaQuery.viewPaddingOf(context).bottom,
-            ),
-          ),
-          duration: MediaQuery.disableAnimationsOf(context)
-              ? Duration.zero
-              : const Duration(milliseconds: 180),
-          curve: Curves.easeOutCubic,
-          builder: (context, keyboardInset, _) => CustomMultiChildLayout(
-            delegate: _PhoneBodyLayout(keyboardInset: keyboardInset),
-            children: [
-              LayoutId(
-                id: _PhoneBodySlot.library,
-                child: ClipRect(
-                  key: const ValueKey('phone-library-viewport'),
-                  child: library,
-                ),
-              ),
-              LayoutId(
-                id: _PhoneBodySlot.navigation,
-                child: SoneKeyboardVisibility(
-                  key: const ValueKey('phone-navigation'),
-                  child: ListenableBuilder(
-                    listenable: _model,
-                    builder: (context, _) => FocusTraversalGroup(
-                      child: _BottomNavigation(
-                        model: _model,
-                        onNavigate: _switchTo,
+        child: Builder(
+          builder: (context) {
+            final routeActive = ModalRoute.isCurrentOf(context) ?? true;
+            final keyboardInsetTarget = routeActive
+                ? math.max(
+                    0.0,
+                    MediaQuery.viewInsetsOf(context).bottom -
+                        MediaQuery.viewPaddingOf(context).bottom,
+                  )
+                : 0.0;
+            return TweenAnimationBuilder<double>(
+              tween: Tween(end: keyboardInsetTarget),
+              duration: MediaQuery.disableAnimationsOf(context)
+                  ? Duration.zero
+                  : const Duration(milliseconds: 180),
+              curve: Curves.easeOutCubic,
+              builder: (context, keyboardInset, _) => CustomMultiChildLayout(
+                delegate: _PhoneBodyLayout(keyboardInset: keyboardInset),
+                children: [
+                  LayoutId(
+                    id: _PhoneBodySlot.library,
+                    child: ClipRect(
+                      key: const ValueKey('phone-library-viewport'),
+                      child: library,
+                    ),
+                  ),
+                  LayoutId(
+                    id: _PhoneBodySlot.player,
+                    child: ListenableBuilder(
+                      listenable: _model,
+                      builder: (context, _) => IgnorePointer(
+                        ignoring: !_model.miniPlayerVisible,
+                        child: AnimatedSwitcher(
+                          duration: MediaQuery.disableAnimationsOf(context)
+                              ? Duration.zero
+                              : const Duration(milliseconds: 220),
+                          switchInCurve: Curves.easeOutCubic,
+                          switchOutCurve: Curves.easeInCubic,
+                          transitionBuilder: (child, animation) =>
+                              SlideTransition(
+                                position: Tween<Offset>(
+                                  begin: const Offset(0, 0.35),
+                                  end: Offset.zero,
+                                ).animate(animation),
+                                child: FadeTransition(
+                                  opacity: animation,
+                                  child: child,
+                                ),
+                              ),
+                          child: _model.miniPlayerVisible
+                              ? MiniPlayer(
+                                  key: const ValueKey('floating-mini-player'),
+                                  model: _model,
+                                  onOpen: _openNowPlaying,
+                                )
+                              : const SizedBox.shrink(),
+                        ),
                       ),
                     ),
                   ),
-                ),
-              ),
-              LayoutId(
-                id: _PhoneBodySlot.player,
-                child: ListenableBuilder(
-                  listenable: _model,
-                  builder: (context, _) => IgnorePointer(
-                    ignoring: !_model.miniPlayerVisible,
-                    child: AnimatedSwitcher(
-                      duration: MediaQuery.disableAnimationsOf(context)
-                          ? Duration.zero
-                          : const Duration(milliseconds: 220),
-                      switchInCurve: Curves.easeOutCubic,
-                      switchOutCurve: Curves.easeInCubic,
-                      transitionBuilder: (child, animation) => SlideTransition(
-                        position: Tween<Offset>(
-                          begin: const Offset(0, 0.35),
-                          end: Offset.zero,
-                        ).animate(animation),
-                        child: FadeTransition(opacity: animation, child: child),
+                  // Declared after the player so a downward swipe tucks the
+                  // card behind the navigation instead of over it.
+                  LayoutId(
+                    id: _PhoneBodySlot.navigation,
+                    child: SoneKeyboardVisibility(
+                      key: const ValueKey('phone-navigation'),
+                      child: ListenableBuilder(
+                        listenable: _model,
+                        builder: (context, _) => FocusTraversalGroup(
+                          child: _BottomNavigation(
+                            model: _model,
+                            onNavigate: _switchTo,
+                          ),
+                        ),
                       ),
-                      child: _model.miniPlayerVisible
-                          ? MiniPlayer(
-                              key: const ValueKey('floating-mini-player'),
-                              model: _model,
-                              onOpen: _openNowPlaying,
-                            )
-                          : const SizedBox.shrink(),
                     ),
                   ),
-                ),
+                ],
               ),
-            ],
-          ),
+            );
+          },
         ),
       ),
     ],
@@ -1106,8 +1182,11 @@ final class _BottomNavigation extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
+    final ambientMode = AmbientBackdropScope.of(context);
     return Material(
-      color: SonePalette.background,
+      color: ambientMode == AmbientBackdropMode.fullScreen
+          ? SonePalette.background.withValues(alpha: 0.72)
+          : SonePalette.background,
       child: DecoratedBox(
         decoration: const BoxDecoration(
           border: Border(top: BorderSide(color: SonePalette.border)),

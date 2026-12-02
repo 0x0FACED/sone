@@ -63,11 +63,17 @@ final class ShellController extends ChangeNotifier {
     LocalLibraryController? localLibrary,
     MusicSession? session,
     this.demo = false,
+    AmbientArtworkPrefs? ambientArtworkOverride,
   }) : _playback = playback,
        _localLibrary = localLibrary,
        _session = session,
+       _ambientArtworkOverride = ambientArtworkOverride,
        _tracks = demo ? _demoTracks() : const [],
        _state = playback.state {
+    ambientArtwork.value =
+        ambientArtworkOverride ??
+        localLibrary?.ambientArtworkPrefs ??
+        const AmbientArtworkPrefs();
     if (demo) {
       _sources = _demoSources;
       for (final index in [2, 4, 7]) {
@@ -92,6 +98,7 @@ final class ShellController extends ChangeNotifier {
   final PlaybackController _playback;
   final LocalLibraryController? _localLibrary;
   final MusicSession? _session;
+  final AmbientArtworkPrefs? _ambientArtworkOverride;
   final bool demo;
   late final StreamSubscription<PlaybackSnapshot> _playbackChanges;
   PlaybackSnapshot _state;
@@ -124,6 +131,9 @@ final class ShellController extends ChangeNotifier {
   String? _activePlaylistId;
   final _random = Random();
   final localeOverride = ValueNotifier<Locale?>(null);
+  final ambientArtwork = ValueNotifier<AmbientArtworkPrefs>(
+    const AmbientArtworkPrefs(),
+  );
 
   bool get isPlaying => _state.status == PlaybackStatus.playing;
   bool get isLoading => _state.isLoading;
@@ -429,6 +439,26 @@ final class ShellController extends ChangeNotifier {
     localeOverride.value = locale;
   }
 
+  void setAmbientArtwork({
+    bool? enabled,
+    bool? onMain,
+    bool? inMiniPlayer,
+    bool? inPlayer,
+  }) {
+    final next = ambientArtwork.value.copyWith(
+      enabled: enabled,
+      onMain: onMain,
+      inMiniPlayer: inMiniPlayer,
+      inPlayer: inPlayer,
+    );
+    if (ambientArtwork.value == next) return;
+    ambientArtwork.value = next;
+    if (_ambientArtworkOverride == null) {
+      unawaited(_localLibrary?.setAmbientArtworkPrefs(next));
+    }
+    notifyListeners();
+  }
+
   bool isLocalSource(String source) => source.startsWith('local:');
 
   LocalFolder? localFolderForSource(String source) {
@@ -596,6 +626,11 @@ final class ShellController extends ChangeNotifier {
       return;
     }
     final local = _localLibrary;
+    if (local != null &&
+        _ambientArtworkOverride == null &&
+        ambientArtwork.value != local.ambientArtworkPrefs) {
+      ambientArtwork.value = local.ambientArtworkPrefs;
+    }
     final session = _session;
     final ready = session != null && session.stage == SessionStage.ready;
     final sessionReset = !ready && _sessionReady;
@@ -793,6 +828,7 @@ final class ShellController extends ChangeNotifier {
     _playbackChanges.cancel().ignore();
     position.dispose();
     localeOverride.dispose();
+    ambientArtwork.dispose();
     super.dispose();
   }
 }

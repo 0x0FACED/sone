@@ -61,6 +61,7 @@ final class _SettingsViewState extends State<SettingsView> {
     final listenables = <Listenable>[
       model,
       model.localeOverride,
+      model.ambientArtwork,
       ?widget.localLibrary,
       ?widget.session,
     ];
@@ -178,33 +179,97 @@ final class _SettingsViewState extends State<SettingsView> {
                   ],
                 ),
               ),
-            if (local != null)
-              _SettingsSection(
-                title: l10n.artworkSection,
-                child: Row(
-                  spacing: SoneSpace.md,
-                  children: [
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        spacing: SoneSpace.xs,
-                        children: [
-                          Text(l10n.fetchMissingArtwork, style: SoneType.body),
-                          Text(
-                            l10n.fetchMissingArtworkHint,
-                            style: SoneType.caption,
+            _SettingsSection(
+              title: l10n.artworkSection,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                spacing: SoneSpace.md,
+                children: [
+                  if (local != null) ...[
+                    Row(
+                      spacing: SoneSpace.md,
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            spacing: SoneSpace.xs,
+                            children: [
+                              Text(
+                                l10n.fetchMissingArtwork,
+                                style: SoneType.body,
+                              ),
+                              Text(
+                                l10n.fetchMissingArtworkHint,
+                                style: SoneType.caption,
+                              ),
+                            ],
                           ),
-                        ],
-                      ),
+                        ),
+                        Switch(
+                          value: local.remoteArtworkEnabled,
+                          onChanged: (value) =>
+                              unawaited(local.setRemoteArtworkEnabled(value)),
+                        ),
+                      ],
                     ),
-                    Switch(
-                      value: local.remoteArtworkEnabled,
-                      onChanged: (value) =>
-                          unawaited(local.setRemoteArtworkEnabled(value)),
-                    ),
+                    const Divider(color: SonePalette.border, height: 1),
                   ],
-                ),
+                  Row(
+                    spacing: SoneSpace.md,
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          spacing: SoneSpace.xs,
+                          children: [
+                            Text(l10n.ambientArtwork, style: SoneType.body),
+                            Text(
+                              l10n.ambientArtworkHint,
+                              style: SoneType.caption,
+                            ),
+                          ],
+                        ),
+                      ),
+                      Switch(
+                        key: const ValueKey('ambient-artwork-switch'),
+                        value: model.ambientArtwork.value.enabled,
+                        onChanged: (value) =>
+                            model.setAmbientArtwork(enabled: value),
+                      ),
+                    ],
+                  ),
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      _AmbientCheckRow(
+                        checkboxKey: const ValueKey('ambient-check-main'),
+                        label: l10n.ambientArtworkMain,
+                        value: model.ambientArtwork.value.onMain,
+                        enabled: model.ambientArtwork.value.enabled,
+                        onChanged: (value) =>
+                            model.setAmbientArtwork(onMain: value),
+                      ),
+                      _AmbientCheckRow(
+                        checkboxKey: const ValueKey('ambient-check-mini'),
+                        label: l10n.ambientArtworkMiniPlayer,
+                        value: model.ambientArtwork.value.inMiniPlayer,
+                        enabled: model.ambientArtwork.value.enabled,
+                        onChanged: (value) =>
+                            model.setAmbientArtwork(inMiniPlayer: value),
+                      ),
+                      _AmbientCheckRow(
+                        checkboxKey: const ValueKey('ambient-check-player'),
+                        label: l10n.ambientArtworkPlayer,
+                        value: model.ambientArtwork.value.inPlayer,
+                        enabled: model.ambientArtwork.value.enabled,
+                        onChanged: (value) =>
+                            model.setAmbientArtwork(inPlayer: value),
+                      ),
+                    ],
+                  ),
+                ],
               ),
+            ),
             if (tg != null)
               _SettingsSection(
                 title: l10n.telegramSection,
@@ -513,6 +578,52 @@ Future<void> _confirmTelegramSignOut(
   );
   if (confirmed == true && session.stage == SessionStage.ready) {
     await session.signOut();
+  }
+}
+
+final class _AmbientCheckRow extends StatelessWidget {
+  const _AmbientCheckRow({
+    required this.checkboxKey,
+    required this.label,
+    required this.value,
+    required this.enabled,
+    required this.onChanged,
+  });
+
+  final Key checkboxKey;
+  final String label;
+  final bool value;
+  final bool enabled;
+  final ValueChanged<bool> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(SoneRadius.control),
+      onTap: enabled ? () => onChanged(!value) : null,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: SoneSpace.xs),
+        child: Row(
+          spacing: SoneSpace.sm,
+          children: [
+            Checkbox(
+              key: checkboxKey,
+              value: value,
+              visualDensity: VisualDensity.compact,
+              onChanged: enabled ? (next) => onChanged(next ?? false) : null,
+            ),
+            Expanded(
+              child: Text(
+                label,
+                style: SoneType.body.copyWith(
+                  color: enabled ? SonePalette.foreground : SonePalette.dim,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }
 

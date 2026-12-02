@@ -30,11 +30,11 @@ PipeWire, `pw-dump` из PipeWire 0.3.52+. Без этих инструмент�
 ## Деморежим и переводы
 
 Для просмотра интерфейса с демонстрационной музыкой, без Telegram и доступа к
-локальной медиатеке, есть режим только для debug-сборок:
+локальной медиатеке, есть opt-in деморежим через `--dart-define=SONE_DEMO=true`:
 
 ```sh
 flutter run -d <id> --dart-define=SONE_DEMO=true
-# APK для Android ARM64:
+# APK для Android ARM64 (debug или release):
 flutter build apk --debug --target-platform android-arm64 --dart-define=SONE_DEMO=true
 ```
 

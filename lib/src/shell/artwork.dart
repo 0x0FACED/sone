@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:math' as math;
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 
@@ -9,6 +10,72 @@ import '../local/audio_metadata.dart';
 import '../local/local_library.dart';
 import '../local/remote_artwork.dart';
 import 'design.dart';
+
+/// Experimental placement modes for the blurred now-playing artwork backdrop.
+enum AmbientBackdropMode {
+  off,
+  fullScreen,
+  topGlow,
+  topAndMiniPlayer;
+
+  static AmbientBackdropMode parse(String raw) => switch (raw) {
+    'fullScreen' => AmbientBackdropMode.fullScreen,
+    'topGlow' => AmbientBackdropMode.topGlow,
+    'topAndMiniPlayer' => AmbientBackdropMode.topAndMiniPlayer,
+    _ => AmbientBackdropMode.off,
+  };
+
+  AmbientArtworkPrefs toPrefs() => switch (this) {
+    AmbientBackdropMode.off => const AmbientArtworkPrefs(enabled: false),
+    AmbientBackdropMode.fullScreen ||
+    AmbientBackdropMode.topAndMiniPlayer => const AmbientArtworkPrefs(),
+    AmbientBackdropMode.topGlow => const AmbientArtworkPrefs(
+      inMiniPlayer: false,
+    ),
+  };
+}
+
+/// Visual layout target for a [SoneAmbientBackdrop] texture.
+enum AmbientBackdropPlacement {
+  mainScreen,
+  miniPlayer,
+  playerCentered,
+  fullScreen,
+}
+
+/// Exposes the active ambient artwork preferences to descendant shell surfaces.
+final class AmbientBackdropScope extends InheritedWidget {
+  const AmbientBackdropScope({
+    required this.prefs,
+    this.fullScreenMain = false,
+    required super.child,
+    super.key,
+  });
+
+  final AmbientArtworkPrefs prefs;
+  final bool fullScreenMain;
+
+  static AmbientBackdropScope? maybeOf(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<AmbientBackdropScope>();
+
+  static AmbientArtworkPrefs prefsOf(BuildContext context) =>
+      maybeOf(context)?.prefs ?? const AmbientArtworkPrefs(enabled: false);
+
+  static AmbientBackdropMode of(BuildContext context) {
+    final scope = maybeOf(context);
+    if (scope == null || !scope.prefs.anyActive) {
+      return AmbientBackdropMode.off;
+    }
+    if (scope.fullScreenMain) return AmbientBackdropMode.fullScreen;
+    return scope.prefs.activeInMiniPlayer
+        ? AmbientBackdropMode.topAndMiniPlayer
+        : AmbientBackdropMode.topGlow;
+  }
+
+  @override
+  bool updateShouldNotify(AmbientBackdropScope oldWidget) =>
+      prefs != oldWidget.prefs || fullScreenMain != oldWidget.fullScreenMain;
+}
 
 /// Provides access to remote artwork resolution for descendant [TrackArtwork]
 /// widgets without coupling UI components to storage/network APIs.
@@ -348,12 +415,9 @@ final class _CancelToken {
   bool cancelled = false;
 }
 
-final class _TrackArtworkState extends State<TrackArtwork> {
-  static const _crossfadeDuration = Duration(milliseconds: 180);
-
+mixin _ArtworkResolutionMixin<T extends StatefulWidget> on State<T> {
   Uint8List? _bytes;
   String? _loadedKey;
-  String? _precachedKey;
   _ArtworkRequest? _request;
   _CancelToken? _remoteToken;
   RemoteArtworkResolver? _resolver;
@@ -361,9 +425,15 @@ final class _TrackArtworkState extends State<TrackArtwork> {
   int _lastArtworkRevision = 0;
   int _artworkEpoch = 0;
 
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
+  String? get _targetLocalPath;
+  String get _targetTitle;
+  String get _targetArtist;
+  String get _targetAlbum;
+  bool get _targetPriority;
+
+  void _onArtworkResolved() {}
+
+  void _syncDependencies() {
     final resolver = TrackArtworkScope.maybeOf(context);
     final enabled = resolver?.remoteArtworkEnabled ?? false;
     final artworkRevision = resolver?.artworkRevision ?? 0;
@@ -377,52 +447,26 @@ final class _TrackArtworkState extends State<TrackArtwork> {
         resolverChanged ||
         artworkRevised ||
         (reenabled && _bytes == null)) {
-      if (artworkRevised) _precachedKey = null;
       _releaseRequest();
       _cancelRemote();
       _syncArtwork();
     }
-    _scheduleHiResPrecache();
   }
 
-  @override
-  void didUpdateWidget(covariant TrackArtwork oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.localPath != widget.localPath ||
-        oldWidget.title != widget.title ||
-        oldWidget.artist != widget.artist ||
-        oldWidget.album != widget.album) {
-      _precachedKey = null;
-      _releaseRequest();
-      _cancelRemote();
-      _syncArtwork();
-    }
-    _scheduleHiResPrecache();
+  void _resetArtworkResolution() {
+    _releaseRequest();
+    _cancelRemote();
+    _syncArtwork();
   }
 
-  @override
-  void dispose() {
+  void _disposeArtworkResolution() {
     _cancelRemote();
     _releaseRequest();
-    super.dispose();
   }
 
   void _cancelRemote() {
     _remoteToken?.cancelled = true;
     _remoteToken = null;
-  }
-
-  void _scheduleHiResPrecache() {
-    if (!widget.precacheHiRes) return;
-    final bytes = _bytes;
-    final key = _loadedKey;
-    if (bytes == null || key == null || _precachedKey == key) return;
-    _precachedKey = key;
-    final provider = _ArtworkCache.providerFor(key, bytes, 512);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      unawaited(precacheImage(provider, context));
-    });
   }
 
   void _releaseRequest() {
@@ -437,7 +481,7 @@ final class _TrackArtworkState extends State<TrackArtwork> {
     final epoch = ++_artworkEpoch;
     _bytes = null;
     _loadedKey = null;
-    final path = widget.localPath;
+    final path = _targetLocalPath;
     if (path != null) {
       final cached = _ArtworkCache.peek(path);
       if (cached.hit) {
@@ -446,7 +490,6 @@ final class _TrackArtworkState extends State<TrackArtwork> {
           _loadedKey = path;
           return;
         }
-        // Embedded art absent: fall through to remote metadata lookup if eligible.
         _tryRemoteFallback(epoch);
         return;
       }
@@ -459,7 +502,7 @@ final class _TrackArtworkState extends State<TrackArtwork> {
         _tryRemoteFallback(epoch);
         return;
       }
-      final request = _ArtworkCache.acquire(path, priority: widget.priority);
+      final request = _ArtworkCache.acquire(path, priority: _targetPriority);
       _request = request;
       if (request != null) {
         unawaited(_awaitLocalRequest(epoch, path, request));
@@ -483,7 +526,7 @@ final class _TrackArtworkState extends State<TrackArtwork> {
         _bytes = custom;
         _loadedKey = path;
       });
-      _scheduleHiResPrecache();
+      _onArtworkResolved();
       return;
     }
     if (resolver.isKnownNoEmbedded(path)) {
@@ -491,7 +534,7 @@ final class _TrackArtworkState extends State<TrackArtwork> {
       _tryRemoteFallback(epoch, notify: true);
       return;
     }
-    final request = _ArtworkCache.acquire(path, priority: widget.priority);
+    final request = _ArtworkCache.acquire(path, priority: _targetPriority);
     _request = request;
     if (request != null) {
       unawaited(_awaitLocalRequest(epoch, path, request));
@@ -513,10 +556,9 @@ final class _TrackArtworkState extends State<TrackArtwork> {
         _bytes = bytes;
         _loadedKey = path;
       });
-      _scheduleHiResPrecache();
+      _onArtworkResolved();
       return;
     }
-    // Only query remote artwork when the track has no embedded cover.
     _tryRemoteFallback(epoch, notify: true);
   }
 
@@ -524,9 +566,9 @@ final class _TrackArtworkState extends State<TrackArtwork> {
     final resolver = _resolver;
     if (resolver == null) return;
     final remoteKey = RemoteArtworkStore.buildCacheKey(
-      title: widget.title,
-      artist: widget.artist,
-      album: widget.album,
+      title: _targetTitle,
+      artist: _targetArtist,
+      album: _targetAlbum,
     );
     if (remoteKey == null) return;
     final fullKey = 'remote:$remoteKey';
@@ -537,7 +579,7 @@ final class _TrackArtworkState extends State<TrackArtwork> {
           _bytes = cached.bytes;
           _loadedKey = fullKey;
         });
-        _scheduleHiResPrecache();
+        _onArtworkResolved();
       } else {
         _bytes = cached.bytes;
         _loadedKey = fullKey;
@@ -556,10 +598,10 @@ final class _TrackArtworkState extends State<TrackArtwork> {
     _CancelToken token,
   ) async {
     final bytes = await resolver.resolveRemoteArtwork(
-      title: widget.title,
-      artist: widget.artist,
-      album: widget.album,
-      priority: widget.priority,
+      title: _targetTitle,
+      artist: _targetArtist,
+      album: _targetAlbum,
+      priority: _targetPriority,
       isCancelled: () => token.cancelled,
     );
     if (!mounted || token.cancelled || epoch != _artworkEpoch) return;
@@ -569,8 +611,76 @@ final class _TrackArtworkState extends State<TrackArtwork> {
         _bytes = bytes;
         _loadedKey = fullKey;
       });
-      _scheduleHiResPrecache();
+      _onArtworkResolved();
     }
+  }
+}
+
+final class _TrackArtworkState extends State<TrackArtwork>
+    with _ArtworkResolutionMixin<TrackArtwork> {
+  static const _crossfadeDuration = Duration(milliseconds: 180);
+
+  String? _precachedKey;
+
+  @override
+  String? get _targetLocalPath => widget.localPath;
+
+  @override
+  String get _targetTitle => widget.title;
+
+  @override
+  String get _targetArtist => widget.artist;
+
+  @override
+  String get _targetAlbum => widget.album;
+
+  @override
+  bool get _targetPriority => widget.priority;
+
+  @override
+  void _onArtworkResolved() => _scheduleHiResPrecache();
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final previousRevision = _lastArtworkRevision;
+    _syncDependencies();
+    if (_lastArtworkRevision != previousRevision) {
+      _precachedKey = null;
+    }
+    _scheduleHiResPrecache();
+  }
+
+  @override
+  void didUpdateWidget(covariant TrackArtwork oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.localPath != widget.localPath ||
+        oldWidget.title != widget.title ||
+        oldWidget.artist != widget.artist ||
+        oldWidget.album != widget.album) {
+      _precachedKey = null;
+      _resetArtworkResolution();
+    }
+    _scheduleHiResPrecache();
+  }
+
+  @override
+  void dispose() {
+    _disposeArtworkResolution();
+    super.dispose();
+  }
+
+  void _scheduleHiResPrecache() {
+    if (!widget.precacheHiRes) return;
+    final bytes = _bytes;
+    final key = _loadedKey;
+    if (bytes == null || key == null || _precachedKey == key) return;
+    _precachedKey = key;
+    final provider = _ArtworkCache.providerFor(key, bytes, 512);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      unawaited(precacheImage(provider, context));
+    });
   }
 
   @override
@@ -641,6 +751,443 @@ final class _TrackArtworkState extends State<TrackArtwork> {
     return edge == null
         ? AspectRatio(aspectRatio: 1, child: cover)
         : SizedBox.square(dimension: edge, child: cover);
+  }
+}
+
+/// Renders a heavily blurred, low-resolution ambient layer from the active
+/// track's artwork without blocking input or hurting scroll frame times.
+final class SoneAmbientBackdrop extends StatefulWidget {
+  const SoneAmbientBackdrop({
+    required this.placement,
+    required this.demo,
+    this.enabled = true,
+    this.artwork,
+    this.localPath,
+    this.title = '',
+    this.artist = '',
+    this.album = '',
+    super.key,
+  });
+
+  final AmbientBackdropPlacement placement;
+  final bool enabled;
+  final bool demo;
+  final int? artwork;
+  final String? localPath;
+  final String title;
+  final String artist;
+  final String album;
+
+  @override
+  State<SoneAmbientBackdrop> createState() => _SoneAmbientBackdropState();
+}
+
+/// Bounded LRU cache of pre-blurred, pre-scrimmed ambient textures so UI frames
+/// render a single lightweight [RawImage] quad with zero runtime blur/mask cost.
+final class _AmbientImageCache {
+  static const _maxEntries = 16;
+  static final _entries = <String, ui.Image>{};
+
+  static ui.Image? peekClone(String key) {
+    final existing = _entries.remove(key);
+    if (existing == null) return null;
+    _entries[key] = existing;
+    return existing.clone();
+  }
+
+  static void store(String key, ui.Image image) {
+    final previous = _entries.remove(key);
+    previous?.dispose();
+    _entries[key] = image;
+    while (_entries.length > _maxEntries) {
+      final oldestKey = _entries.keys.first;
+      _entries.remove(oldestKey)?.dispose();
+    }
+  }
+
+  static ui.Image bake({
+    required AmbientBackdropPlacement placement,
+    ui.Image? sourceImage,
+    int? demoArtwork,
+  }) {
+    final (w, h) = switch (placement) {
+      AmbientBackdropPlacement.miniPlayer => (160, 64),
+      AmbientBackdropPlacement.playerCentered => (200, 200),
+      AmbientBackdropPlacement.mainScreen ||
+      AmbientBackdropPlacement.fullScreen => (160, 320),
+    };
+    final rect = Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble());
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder, rect);
+
+    final sigma = switch (placement) {
+      AmbientBackdropPlacement.miniPlayer => 18.0,
+      AmbientBackdropPlacement.playerCentered => 16.0,
+      AmbientBackdropPlacement.mainScreen ||
+      AmbientBackdropPlacement.fullScreen => 15.0,
+    };
+    canvas.saveLayer(
+      rect,
+      Paint()
+        ..imageFilter = ui.ImageFilter.blur(
+          sigmaX: sigma,
+          sigmaY: sigma,
+          tileMode: TileMode.mirror,
+        ),
+    );
+    if (sourceImage != null) {
+      final srcSize = Size(
+        sourceImage.width.toDouble(),
+        sourceImage.height.toDouble(),
+      );
+      final fitted = applyBoxFit(BoxFit.cover, srcSize, rect.size);
+      final srcRect = Alignment.center.inscribe(
+        fitted.source,
+        Offset.zero & srcSize,
+      );
+      final align = placement == AmbientBackdropPlacement.mainScreen
+          ? const Alignment(0, 0.25)
+          : Alignment.center;
+      final dstRect = align.inscribe(fitted.destination, rect);
+      canvas.drawImageRect(
+        sourceImage,
+        srcRect,
+        dstRect,
+        Paint()..filterQuality = FilterQuality.medium,
+      );
+    } else {
+      final edge = math.max(w, h).toDouble();
+      final dy = placement == AmbientBackdropPlacement.mainScreen
+          ? h * 0.08
+          : 0.0;
+      canvas.save();
+      canvas.translate((w - edge) / 2, (h - edge) / 2 + dy);
+      _CoverPainter(demoArtwork).paint(canvas, Size.square(edge));
+      canvas.restore();
+    }
+    canvas.restore();
+
+    switch (placement) {
+      case AmbientBackdropPlacement.miniPlayer:
+        canvas.drawRect(
+          rect,
+          Paint()
+            ..shader =
+                ui.Gradient.linear(Offset.zero, Offset(w.toDouble(), 0), [
+                  SonePalette.elevated.withValues(alpha: 0.60),
+                  SonePalette.elevated.withValues(alpha: 0.78),
+                ]),
+        );
+      case AmbientBackdropPlacement.fullScreen:
+        canvas.drawRect(
+          rect,
+          Paint()
+            ..shader = ui.Gradient.linear(
+              Offset.zero,
+              Offset(0, h.toDouble()),
+              [
+                SonePalette.background.withValues(alpha: 0.64),
+                SonePalette.background.withValues(alpha: 0.78),
+                SonePalette.background.withValues(alpha: 0.88),
+              ],
+              const [0.0, 0.48, 1.0],
+            ),
+        );
+      case AmbientBackdropPlacement.mainScreen:
+        canvas.drawRect(
+          rect,
+          Paint()..color = SonePalette.background.withValues(alpha: 0.52),
+        );
+        canvas.drawRect(
+          rect,
+          Paint()
+            ..blendMode = ui.BlendMode.dstIn
+            ..shader = ui.Gradient.linear(
+              Offset.zero,
+              Offset(0, h.toDouble()),
+              const [
+                Color(0x8CFFFFFF),
+                Color(0xFFFFFFFF),
+                Color(0x8CFFFFFF),
+                Color(0x00FFFFFF),
+              ],
+              const [0.0, 0.20, 0.46, 0.72],
+            ),
+        );
+      case AmbientBackdropPlacement.playerCentered:
+        canvas.drawRect(
+          rect,
+          Paint()..color = SonePalette.background.withValues(alpha: 0.42),
+        );
+        canvas.drawRect(
+          rect,
+          Paint()
+            ..blendMode = ui.BlendMode.dstIn
+            ..shader = ui.Gradient.radial(
+              Offset(w / 2, h / 2),
+              w / 2,
+              const [
+                Color(0xFFFFFFFF),
+                Color(0xCCFFFFFF),
+                Color(0x52FFFFFF),
+                Color(0x00FFFFFF),
+              ],
+              const [0.0, 0.46, 0.76, 1.0],
+            ),
+        );
+    }
+
+    final picture = recorder.endRecording();
+    try {
+      return picture.toImageSync(w, h);
+    } finally {
+      picture.dispose();
+    }
+  }
+}
+
+final class _SoneAmbientBackdropState extends State<SoneAmbientBackdrop>
+    with
+        SingleTickerProviderStateMixin,
+        _ArtworkResolutionMixin<SoneAmbientBackdrop> {
+  static const _fadeOutDuration = Duration(milliseconds: 240);
+  static const _fadeInDuration = Duration(milliseconds: 280);
+
+  late final AnimationController _opacity = AnimationController(
+    vsync: this,
+    duration: _fadeInDuration,
+  )..addStatusListener(_onStatusChanged);
+  late final CurvedAnimation _curvedOpacity = CurvedAnimation(
+    parent: _opacity,
+    curve: Curves.easeInOutCubic,
+  );
+
+  bool _initialized = false;
+  bool _fadingOut = false;
+  int _bakeEpoch = 0;
+  String? _displayedKey;
+  ui.Image? _displayedImage;
+  String? _pendingKey;
+  ui.Image? _pendingImage;
+
+  @override
+  String? get _targetLocalPath => widget.localPath;
+
+  @override
+  String get _targetTitle => widget.title;
+
+  @override
+  String get _targetArtist => widget.artist;
+
+  @override
+  String get _targetAlbum => widget.album;
+
+  @override
+  bool get _targetPriority => false;
+
+  @override
+  void _onArtworkResolved() => _syncTransition();
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncDependencies();
+    if (!_initialized) {
+      _initialized = true;
+      final target = _resolveTargetSync();
+      _displayedKey = target.key;
+      _displayedImage = target.image;
+      _pendingKey = target.key;
+      _pendingImage = target.image?.clone();
+      _opacity.value = target.key == null ? 0.0 : 1.0;
+    } else {
+      _syncTransition();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant SoneAmbientBackdrop oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final trackChanged =
+        oldWidget.localPath != widget.localPath ||
+        oldWidget.title != widget.title ||
+        oldWidget.artist != widget.artist ||
+        oldWidget.album != widget.album;
+    if (trackChanged) {
+      _resetArtworkResolution();
+    }
+    if (trackChanged ||
+        oldWidget.placement != widget.placement ||
+        oldWidget.enabled != widget.enabled ||
+        oldWidget.demo != widget.demo ||
+        oldWidget.artwork != widget.artwork) {
+      _syncTransition();
+    }
+  }
+
+  @override
+  void dispose() {
+    _bakeEpoch++;
+    _curvedOpacity.dispose();
+    _opacity.dispose();
+    _displayedImage?.dispose();
+    _displayedImage = null;
+    _pendingImage?.dispose();
+    _pendingImage = null;
+    _disposeArtworkResolution();
+    super.dispose();
+  }
+
+  void _onStatusChanged(AnimationStatus status) {
+    if (status == AnimationStatus.dismissed && _fadingOut && mounted) {
+      _fadingOut = false;
+      setState(() {
+        _displayedImage?.dispose();
+        _displayedKey = _pendingKey;
+        _displayedImage = _pendingImage?.clone();
+      });
+      if (_displayedKey != null) {
+        _opacity.duration = _fadeInDuration;
+        unawaited(_opacity.forward(from: 0.0));
+      }
+    }
+  }
+
+  ({String? key, ui.Image? image}) _resolveTargetSync() {
+    if (!widget.enabled) {
+      return (key: null, image: null);
+    }
+    final bytes = _bytes;
+    final loadedKey = _loadedKey;
+    if (bytes != null && loadedKey != null) {
+      final key = 'bytes:$loadedKey:${widget.placement.name}';
+      final cached = _AmbientImageCache.peekClone(key);
+      if (cached != null) return (key: key, image: cached);
+      unawaited(
+        _bakeBytesAndTransition(
+          epoch: ++_bakeEpoch,
+          key: key,
+          bytes: bytes,
+          placement: widget.placement,
+        ),
+      );
+      return (key: null, image: null);
+    }
+    if (widget.demo && widget.artwork != null) {
+      final key = 'demo:${widget.artwork}:${widget.placement.name}';
+      final cached = _AmbientImageCache.peekClone(key);
+      if (cached != null) return (key: key, image: cached);
+      final baked = _AmbientImageCache.bake(
+        placement: widget.placement,
+        demoArtwork: widget.artwork,
+      );
+      _AmbientImageCache.store(key, baked);
+      return (key: key, image: baked.clone());
+    }
+    return (key: null, image: null);
+  }
+
+  Future<void> _bakeBytesAndTransition({
+    required int epoch,
+    required String key,
+    required Uint8List bytes,
+    required AmbientBackdropPlacement placement,
+  }) async {
+    ui.Codec? codec;
+    ui.Image? source;
+    try {
+      codec = await ui.instantiateImageCodec(bytes, targetWidth: 128);
+      final frame = await codec.getNextFrame();
+      source = frame.image;
+      final baked = _AmbientImageCache.bake(
+        placement: placement,
+        sourceImage: source,
+      );
+      _AmbientImageCache.store(key, baked);
+      if (!mounted || epoch != _bakeEpoch) return;
+      final clone = baked.clone();
+      setState(() => _applyTarget(key, clone));
+    } on Object {
+      // Malformed cover bytes fall back cleanly to no ambient layer.
+    } finally {
+      source?.dispose();
+      codec?.dispose();
+    }
+  }
+
+  void _syncTransition() {
+    ++_bakeEpoch;
+    final target = _resolveTargetSync();
+    _applyTarget(target.key, target.image);
+  }
+
+  void _applyTarget(String? key, ui.Image? image) {
+    if (key == _pendingKey) {
+      image?.dispose();
+      return;
+    }
+    _pendingImage?.dispose();
+    _pendingKey = key;
+    _pendingImage = image;
+
+    final reduced = MediaQuery.disableAnimationsOf(context);
+    if (reduced) {
+      _opacity.stop();
+      _fadingOut = false;
+      _displayedImage?.dispose();
+      _displayedKey = key;
+      _displayedImage = image?.clone();
+      _opacity.value = key == null ? 0.0 : 1.0;
+      return;
+    }
+
+    if (_displayedKey == null || _opacity.value == 0.0) {
+      _fadingOut = false;
+      _displayedImage?.dispose();
+      _displayedKey = key;
+      _displayedImage = image?.clone();
+      if (key != null) {
+        _opacity.duration = _fadeInDuration;
+        unawaited(_opacity.forward(from: 0.0));
+      }
+      return;
+    }
+
+    if (key == _displayedKey) {
+      _fadingOut = false;
+      _opacity.duration = _fadeInDuration;
+      unawaited(_opacity.forward());
+      return;
+    }
+
+    _fadingOut = true;
+    _opacity.duration = _fadeOutDuration;
+    unawaited(_opacity.reverse());
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final image = _displayedImage;
+    final key = _displayedKey;
+    return IgnorePointer(
+      child: ExcludeSemantics(
+        child: image == null || key == null
+            ? const SizedBox.shrink()
+            : FadeTransition(
+                opacity: _curvedOpacity,
+                child: KeyedSubtree(
+                  key: ValueKey(key),
+                  child: RawImage(
+                    image: image,
+                    fit: BoxFit.cover,
+                    width: double.infinity,
+                    height: double.infinity,
+                    filterQuality: FilterQuality.low,
+                  ),
+                ),
+              ),
+      ),
+    );
   }
 }
 

@@ -119,6 +119,48 @@ ThemeData buildSoneTheme() {
         overlayColor: SonePalette.accent.withValues(alpha: 0.12),
       ),
     ),
+    switchTheme: SwitchThemeData(
+      thumbColor: WidgetStateProperty.resolveWith((states) {
+        if (states.contains(WidgetState.disabled)) return SonePalette.dim;
+        if (states.contains(WidgetState.selected)) return SonePalette.onAccent;
+        return SonePalette.muted;
+      }),
+      trackColor: WidgetStateProperty.resolveWith((states) {
+        if (states.contains(WidgetState.disabled)) return SonePalette.surface;
+        if (states.contains(WidgetState.selected)) return SonePalette.accent;
+        return SonePalette.surface;
+      }),
+      trackOutlineColor: WidgetStateProperty.resolveWith((states) {
+        if (states.contains(WidgetState.selected)) return Colors.transparent;
+        return SonePalette.border;
+      }),
+    ),
+    checkboxTheme: CheckboxThemeData(
+      fillColor: WidgetStateProperty.resolveWith((states) {
+        if (states.contains(WidgetState.selected)) {
+          return states.contains(WidgetState.disabled)
+              ? SonePalette.border
+              : SonePalette.accent;
+        }
+        return Colors.transparent;
+      }),
+      checkColor: WidgetStateProperty.resolveWith((states) {
+        if (states.contains(WidgetState.disabled)) return SonePalette.dim;
+        return SonePalette.onAccent;
+      }),
+      side: WidgetStateBorderSide.resolveWith((states) {
+        if (states.contains(WidgetState.selected)) return BorderSide.none;
+        return BorderSide(
+          color: states.contains(WidgetState.disabled)
+              ? SonePalette.border
+              : SonePalette.muted,
+          width: 1.5,
+        );
+      }),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.all(Radius.circular(4)),
+      ),
+    ),
     inputDecorationTheme: InputDecorationThemeData(
       hintStyle: SoneType.metadata.copyWith(color: SonePalette.dim),
       filled: true,

@@ -259,11 +259,15 @@ final class _MiniPlayerState extends State<MiniPlayer>
 
   void _endSwipe(DragEndDetails details) {
     if (_dragOffset == 0) return;
-    if (SoneSwipeDismissMotion.shouldDismiss(
-      _dragOffset,
-      details.velocity.pixelsPerSecond.dy,
-      MediaQuery.sizeOf(context).height,
-    )) {
+    // Once the card has travelled its own height it sits behind the navigation
+    // bar, so releasing there finishes the dismissal even without a flick.
+    final hiddenByBar = context.size?.height ?? 0;
+    if (_dragOffset >= hiddenByBar ||
+        SoneSwipeDismissMotion.shouldDismiss(
+          _dragOffset,
+          details.velocity.pixelsPerSecond.dy,
+          MediaQuery.sizeOf(context).height,
+        )) {
       widget.model.dismissMiniPlayer();
     } else {
       _snapBack();
@@ -275,6 +279,68 @@ final class _MiniPlayerState extends State<MiniPlayer>
     final model = widget.model;
     final l10n = AppLocalizations.of(context);
     final track = model.current;
+    final ambientMode = AmbientBackdropScope.of(context);
+    final miniAmbient = AmbientBackdropScope.prefsOf(
+      context,
+    ).activeInMiniPlayer;
+    final cardContent = Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(
+            SoneSpace.sm,
+            SoneSpace.sm,
+            SoneSpace.xs,
+            0,
+          ),
+          child: Row(
+            children: [
+              Expanded(
+                child: Row(
+                  spacing: SoneSpace.sm,
+                  children: [
+                    TrackArtwork(
+                      artwork: track?.artwork,
+                      localPath: track?.localPath,
+                      title: track?.title ?? '',
+                      artist: track?.artist ?? '',
+                      album: track?.album ?? '',
+                      size: 42,
+                      priority: true,
+                      precacheHiRes: true,
+                      crossfade: true,
+                    ),
+                    Expanded(
+                      child: _TrackLabels(
+                        track: track,
+                        playback: model,
+                        marquee: true,
+                        fadeColor: SonePalette.elevated,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              _PlayPauseButton(model: model),
+              SoneIconButton(
+                icon: Icons.skip_next_rounded,
+                tooltip: l10n.nextTrack,
+                onPressed: model.canNext ? model.next : null,
+              ),
+            ],
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(
+            SoneSpace.sm,
+            0,
+            SoneSpace.sm,
+            SoneSpace.xs,
+          ),
+          child: _SeekBar(model: model, desktop: true, compact: true),
+        ),
+      ],
+    );
     return SoneKeyboardVisibility(
       child: GestureDetector(
         behavior: HitTestBehavior.translucent,
@@ -294,7 +360,9 @@ final class _MiniPlayerState extends State<MiniPlayer>
             onDismiss: model.dismissMiniPlayer,
             child: SoneTapCard(
               onTap: widget.onOpen,
-              color: SonePalette.elevated,
+              color: ambientMode == AmbientBackdropMode.fullScreen
+                  ? SonePalette.elevated.withValues(alpha: 0.78)
+                  : SonePalette.elevated,
               radius: SoneRadius.panel + 2,
               pressedScale: 0.982,
               immediatePress: true,
@@ -306,64 +374,25 @@ final class _MiniPlayerState extends State<MiniPlayer>
                   offset: const Offset(0, 6),
                 ),
               ],
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(
-                      SoneSpace.sm,
-                      SoneSpace.sm,
-                      SoneSpace.xs,
-                      0,
-                    ),
-                    child: Row(
+              child: miniAmbient
+                  ? Stack(
                       children: [
-                        Expanded(
-                          child: Row(
-                            spacing: SoneSpace.sm,
-                            children: [
-                              TrackArtwork(
-                                artwork: track?.artwork,
-                                localPath: track?.localPath,
-                                title: track?.title ?? '',
-                                artist: track?.artist ?? '',
-                                album: track?.album ?? '',
-                                size: 42,
-                                priority: true,
-                                precacheHiRes: true,
-                                crossfade: true,
-                              ),
-                              Expanded(
-                                child: _TrackLabels(
-                                  track: track,
-                                  playback: model,
-                                  marquee: true,
-                                  fadeColor: SonePalette.elevated,
-                                ),
-                              ),
-                            ],
+                        Positioned.fill(
+                          child: SoneAmbientBackdrop(
+                            placement: AmbientBackdropPlacement.miniPlayer,
+                            enabled: miniAmbient,
+                            demo: model.demo,
+                            artwork: track?.artwork,
+                            localPath: track?.localPath,
+                            title: track?.title ?? '',
+                            artist: track?.artist ?? '',
+                            album: track?.album ?? '',
                           ),
                         ),
-                        _PlayPauseButton(model: model),
-                        SoneIconButton(
-                          icon: Icons.skip_next_rounded,
-                          tooltip: l10n.nextTrack,
-                          onPressed: model.canNext ? model.next : null,
-                        ),
+                        cardContent,
                       ],
-                    ),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(
-                      SoneSpace.sm,
-                      0,
-                      SoneSpace.sm,
-                      SoneSpace.xs,
-                    ),
-                    child: _SeekBar(model: model, desktop: true, compact: true),
-                  ),
-                ],
-              ),
+                    )
+                  : cardContent,
             ),
           ),
         ),
@@ -519,10 +548,76 @@ final class _NowPlayingPageState extends State<NowPlayingPage> {
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
     final model = widget.model;
+    final showPlayerAmbient = AmbientBackdropScope.prefsOf(
+      context,
+    ).activeInPlayer;
+    final safeTop = MediaQuery.paddingOf(context).top;
+    final textScaler = MediaQuery.textScalerOf(context);
+    final headerHeight =
+        SoneSpace.sm +
+        4.0 +
+        SoneSpace.sm +
+        textScaler.scale(15) * 1.35 +
+        (model.demo ? textScaler.scale(11) * 1.35 : 0.0) +
+        SoneSpace.xs;
+
     return SoneSwipeDismissSheet(
       scrollController: _scrollController,
       title: l10n.nowPlaying,
       subtitle: model.demo ? l10n.demoSilent : null,
+      backdrop: !showPlayerAmbient
+          ? null
+          : LayoutBuilder(
+              builder: (context, constraints) {
+                final artworkEdge = math.min(
+                  420.0,
+                  math.max(0.0, constraints.maxWidth - 2 * SoneSpace.xl),
+                );
+                final glowSize = artworkEdge * 2.1;
+                return AnimatedBuilder(
+                  animation: _scrollController,
+                  builder: (context, child) {
+                    final scrollOffset = _scrollController.hasClients
+                        ? _scrollController.offset
+                        : 0.0;
+                    final centerY =
+                        safeTop +
+                        headerHeight +
+                        SoneSpace.md +
+                        artworkEdge / 2 -
+                        scrollOffset;
+                    return Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        Positioned(
+                          left: (constraints.maxWidth - glowSize) / 2,
+                          top: centerY - glowSize / 2,
+                          width: glowSize,
+                          height: glowSize,
+                          child: child!,
+                        ),
+                      ],
+                    );
+                  },
+                  child: ListenableBuilder(
+                    listenable: model,
+                    builder: (context, _) {
+                      final track = model.current;
+                      return SoneAmbientBackdrop(
+                        placement: AmbientBackdropPlacement.playerCentered,
+                        enabled: showPlayerAmbient,
+                        demo: model.demo,
+                        artwork: track?.artwork,
+                        localPath: track?.localPath,
+                        title: track?.title ?? '',
+                        artist: track?.artist ?? '',
+                        album: track?.album ?? '',
+                      );
+                    },
+                  ),
+                );
+              },
+            ),
       child: SingleChildScrollView(
         controller: _scrollController,
         physics: const ClampingScrollPhysics(),
@@ -818,6 +913,7 @@ class _MarqueeTextState extends State<_MarqueeText> {
         }
 
         _schedule();
+        final textDirection = Directionality.of(context);
         return Semantics(
           label: widget.text,
           child: ExcludeSemantics(
@@ -826,43 +922,37 @@ class _MarqueeTextState extends State<_MarqueeText> {
               opacity: _visible ? 1 : 0,
               duration: _fadeDuration,
               onEnd: _restartAfterFade,
-              child: Stack(
-                children: [
-                  SingleChildScrollView(
-                    controller: _scrollController,
-                    scrollDirection: Axis.horizontal,
-                    physics: const NeverScrollableScrollPhysics(),
-                    padding: const EdgeInsetsDirectional.only(
-                      end: _edgeFadeWidth,
-                    ),
-                    child: Text(
-                      widget.text,
-                      maxLines: 1,
-                      softWrap: false,
-                      style: widget.style,
-                    ),
+              child: ShaderMask(
+                blendMode: BlendMode.dstIn,
+                shaderCallback: (bounds) {
+                  final fadeStop = bounds.width > 0
+                      ? (1 - _edgeFadeWidth / bounds.width).clamp(0.0, 1.0)
+                      : 1.0;
+                  return LinearGradient(
+                    begin: AlignmentDirectional.centerStart,
+                    end: AlignmentDirectional.centerEnd,
+                    colors: const [
+                      Color(0xFFFFFFFF),
+                      Color(0xFFFFFFFF),
+                      Color(0x00FFFFFF),
+                    ],
+                    stops: [0.0, fadeStop, 1.0],
+                  ).createShader(bounds, textDirection: textDirection);
+                },
+                child: SingleChildScrollView(
+                  controller: _scrollController,
+                  scrollDirection: Axis.horizontal,
+                  physics: const NeverScrollableScrollPhysics(),
+                  padding: const EdgeInsetsDirectional.only(
+                    end: _edgeFadeWidth,
                   ),
-                  PositionedDirectional(
-                    end: 0,
-                    top: 0,
-                    bottom: 0,
-                    width: _edgeFadeWidth,
-                    child: IgnorePointer(
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          gradient: LinearGradient(
-                            begin: AlignmentDirectional.centerStart,
-                            end: AlignmentDirectional.centerEnd,
-                            colors: [
-                              widget.fadeColor.withValues(alpha: 0),
-                              widget.fadeColor,
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
+                  child: Text(
+                    widget.text,
+                    maxLines: 1,
+                    softWrap: false,
+                    style: widget.style,
                   ),
-                ],
+                ),
               ),
             ),
           ),

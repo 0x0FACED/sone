@@ -31,7 +31,9 @@ Future<void> showTrackEditor(
       isScrollControlled: true,
       useSafeArea: true,
       showDragHandle: true,
-      builder: (context) => _TrackEditorSheet(model: model, track: track),
+      builder: (context) => SoneSheetKeyboardPadding(
+        child: _TrackEditorSheet(model: model, track: track),
+      ),
     );
     return;
   }
@@ -181,9 +183,6 @@ final class _TrackEditorSheetState extends State<_TrackEditorSheet> {
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
     final track = widget.track;
-    final viewInsets = widget.dialog
-        ? 0.0
-        : MediaQuery.viewInsetsOf(context).bottom;
     final showReset =
         _pendingArtwork != null || (_hasCustomArtwork && !_clearArtwork);
 
@@ -225,7 +224,7 @@ final class _TrackEditorSheetState extends State<_TrackEditorSheet> {
         SoneSpace.xl,
         widget.dialog ? SoneSpace.xl : SoneSpace.xs,
         SoneSpace.xl,
-        SoneSpace.xl + viewInsets,
+        widget.dialog ? SoneSpace.xl : 0,
       ),
       child: SingleChildScrollView(
         child: Column(

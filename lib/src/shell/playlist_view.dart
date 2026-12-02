@@ -1099,78 +1099,96 @@ final class _PlaylistTrackPickerState extends State<_PlaylistTrackPicker> {
           ),
           const SizedBox(height: SoneSpace.sm),
           Expanded(
-            child: filtered.isEmpty
-                ? Center(child: Text(l10n.noResults, style: SoneType.metadata))
-                : ListView.builder(
-                    itemExtent: 58,
-                    itemCount: filtered.length,
-                    itemBuilder: (context, index) {
-                      final track = filtered[index];
-                      final added = model.isTrackInPlaylist(
-                        widget.playlistId,
-                        track,
-                      );
-                      return InkWell(
-                        onTap: () {
-                          if (added) {
-                            model.removeFromPlaylist(widget.playlistId, track);
-                          } else {
-                            model.addToPlaylist(widget.playlistId, track);
-                          }
+            child: Builder(
+              builder: (context) {
+                final listContent = filtered.isEmpty
+                    ? Center(
+                        child: Text(l10n.noResults, style: SoneType.metadata),
+                      )
+                    : ListView.builder(
+                        itemExtent: 58,
+                        itemCount: filtered.length,
+                        itemBuilder: (context, index) {
+                          final track = filtered[index];
+                          final added = model.isTrackInPlaylist(
+                            widget.playlistId,
+                            track,
+                          );
+                          return InkWell(
+                            onTap: () {
+                              if (added) {
+                                model.removeFromPlaylist(
+                                  widget.playlistId,
+                                  track,
+                                );
+                              } else {
+                                model.addToPlaylist(widget.playlistId, track);
+                              }
+                            },
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: SoneSpace.lg,
+                              ),
+                              child: Row(
+                                spacing: SoneSpace.md,
+                                children: [
+                                  TrackArtwork(
+                                    artwork: track.artwork,
+                                    localPath: track.localPath,
+                                    title: track.title,
+                                    artist: track.artist,
+                                    album: track.album,
+                                    size: 40,
+                                  ),
+                                  Expanded(
+                                    child: Column(
+                                      mainAxisAlignment:
+                                          MainAxisAlignment.center,
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          track.title.isEmpty
+                                              ? l10n.untitledTrack
+                                              : track.title,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: SoneType.title,
+                                        ),
+                                        Text(
+                                          track.artist.isEmpty
+                                              ? l10n.unknownArtist
+                                              : track.artist,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: SoneType.caption,
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  Icon(
+                                    added
+                                        ? Icons.check_circle_rounded
+                                        : Icons.add_circle_outline_rounded,
+                                    color: added
+                                        ? SonePalette.accent
+                                        : SonePalette.muted,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
                         },
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: SoneSpace.lg,
-                          ),
-                          child: Row(
-                            spacing: SoneSpace.md,
-                            children: [
-                              TrackArtwork(
-                                artwork: track.artwork,
-                                localPath: track.localPath,
-                                title: track.title,
-                                artist: track.artist,
-                                album: track.album,
-                                size: 40,
-                              ),
-                              Expanded(
-                                child: Column(
-                                  mainAxisAlignment: MainAxisAlignment.center,
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      track.title.isEmpty
-                                          ? l10n.untitledTrack
-                                          : track.title,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: SoneType.title,
-                                    ),
-                                    Text(
-                                      track.artist.isEmpty
-                                          ? l10n.unknownArtist
-                                          : track.artist,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: SoneType.caption,
-                                    ),
-                                  ],
-                                ),
-                              ),
-                              Icon(
-                                added
-                                    ? Icons.check_circle_rounded
-                                    : Icons.add_circle_outline_rounded,
-                                color: added
-                                    ? SonePalette.accent
-                                    : SonePalette.muted,
-                              ),
-                            ],
-                          ),
-                        ),
                       );
-                    },
-                  ),
+                if (!widget.compact) return listContent;
+                return SoneSheetKeyboardPadding(
+                  minBottom: SoneSpace.md,
+                  closedSafeAreaGap: SoneSpace.sm,
+                  keyboardSpacing: SoneSpace.sm,
+                  child: listContent,
+                );
+              },
+            ),
           ),
         ],
       ),

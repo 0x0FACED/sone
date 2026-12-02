@@ -119,7 +119,7 @@ shuffle and repeat are shared with MPRIS; no bounded cache or live change
 reconciliation yet. API credentials and the encryption key reuse the
 diagnostic slice's private keyring entry and data directory.
 
-`--dart-define=SONE_DEMO=true` opts into fixtures only in debug builds. It opens
+`--dart-define=SONE_DEMO=true` opts into fixture data at compile time. It opens
 neither Telegram nor libmpv. The local library and playback also run on
 Android, Windows and macOS; the Telegram session remains Linux-only.
 

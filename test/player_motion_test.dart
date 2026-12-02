@@ -477,6 +477,242 @@ void main() {
       },
     );
   }
+
+  testWidgets(
+    'SoneSheetKeyboardPadding smooths insets without rebuilding child',
+    (tester) async {
+      _usePhoneSize(tester);
+      tester.view.viewPadding = const FakeViewPadding(bottom: 24);
+      tester.view.padding = const FakeViewPadding(bottom: 24);
+      addTearDown(tester.view.resetViewPadding);
+      addTearDown(tester.view.resetPadding);
+      addTearDown(tester.view.resetViewInsets);
+
+      var childBuilds = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            resizeToAvoidBottomInset: false,
+            body: Align(
+              alignment: Alignment.bottomCenter,
+              child: SoneSheetKeyboardPadding(
+                child: Builder(
+                  builder: (context) {
+                    childBuilds++;
+                    expect(MediaQuery.viewInsetsOf(context).bottom, 0);
+                    return const SizedBox(
+                      key: ValueKey('sheet-body'),
+                      height: 120,
+                      width: double.infinity,
+                    );
+                  },
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      final body = find.byKey(const ValueKey('sheet-body'));
+      // Closed: clears bottom gesture bar (24) + closedSafeAreaGap (12) = 36.
+      expect(tester.getRect(body).bottom, 800 - 36);
+      expect(childBuilds, 1);
+
+      // Keyboard opens in steps; child must not rebuild and motion must ease.
+      tester.view.viewInsets = const FakeViewPadding(bottom: 276);
+      tester.view.padding = FakeViewPadding.zero;
+      await tester.pump();
+      expect(childBuilds, 1);
+      expect(tester.getRect(body).bottom, 800 - 36);
+
+      await tester.pump(const Duration(milliseconds: 50));
+      final midBottom = tester.getRect(body).bottom;
+      expect(midBottom, lessThan(800 - 36));
+      expect(midBottom, greaterThan(800 - (276 + SoneSpace.lg)));
+
+      // Late edge-to-edge jump at the end settles smoothly instead of snapping.
+      tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+      await tester.pump();
+      expect(tester.getRect(body).bottom, lessThanOrEqualTo(midBottom));
+      expect(
+        tester.getRect(body).bottom,
+        greaterThan(800 - (300 + SoneSpace.lg)),
+      );
+
+      await tester.pump(const Duration(milliseconds: 140));
+      expect(tester.getRect(body).bottom, 800 - (300 + SoneSpace.lg));
+      expect(childBuilds, 1);
+    },
+  );
+
+  testWidgets('Modal route keeps background phone workspace stable on IME', (
+    tester,
+  ) async {
+    _usePhoneSize(tester);
+    tester.view.viewPadding = const FakeViewPadding(bottom: 24);
+    tester.view.padding = const FakeViewPadding(bottom: 24);
+    addTearDown(tester.view.resetViewPadding);
+    addTearDown(tester.view.resetPadding);
+    addTearDown(tester.view.resetViewInsets);
+
+    final playback = PlaybackController(DemoAudioEngine());
+    await tester.pumpWidget(SoneApp(playback: playback, demo: true));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+
+    final viewport = find.byKey(const ValueKey('phone-library-viewport'));
+    final navigation = find.byKey(const ValueKey('phone-navigation'));
+    final initialViewport = tester.getRect(viewport);
+    final navOpacity = find
+        .descendant(of: navigation, matching: find.byType(AnimatedOpacity))
+        .first;
+
+    final BuildContext rootContext = tester.element(viewport);
+    unawaited(
+      showModalBottomSheet<void>(
+        context: rootContext,
+        isScrollControlled: true,
+        builder: (_) => const SoneSheetKeyboardPadding(
+          child: SizedBox(height: 140, width: double.infinity),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+    tester.view.padding = FakeViewPadding.zero;
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 240));
+
+    expect(tester.getRect(viewport), initialViewport);
+    expect(tester.widget<AnimatedOpacity>(navOpacity).opacity, 1);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    unawaited(playback.dispose());
+    await tester.pump();
+  });
+
+  testWidgets('SoneAmbientBackdrop renders only when active and track has art', (
+    tester,
+  ) async {
+    _usePhoneSize(tester);
+
+    for (final mode in AmbientBackdropMode.values) {
+      final playback = PlaybackController(DemoAudioEngine());
+      await tester.pumpWidget(
+        SoneApp(demo: true, playback: playback, ambientMode: mode),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+
+      final backdrop = find.byType(SoneAmbientBackdrop);
+      if (mode == AmbientBackdropMode.off) {
+        expect(backdrop, findsNothing);
+      } else {
+        expect(backdrop, findsWidgets);
+        // Active demo track (Low Tide) has artwork -> pre-baked RawImage is present.
+        expect(
+          find.descendant(of: backdrop.first, matching: find.byType(RawImage)),
+          findsOneWidget,
+        );
+      }
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      unawaited(playback.dispose());
+      await tester.pump();
+    }
+  });
+
+  testWidgets('SoneAmbientBackdrop fades old cover out before fading new in', (
+    tester,
+  ) async {
+    _usePhoneSize(tester);
+
+    Widget buildBackdrop(int? artwork) => MaterialApp(
+      home: SizedBox.expand(
+        child: SoneAmbientBackdrop(
+          placement: AmbientBackdropPlacement.mainScreen,
+          demo: true,
+          artwork: artwork,
+          title: 'Track $artwork',
+        ),
+      ),
+    );
+
+    await tester.pumpWidget(buildBackdrop(0));
+    await tester.pump();
+    FadeTransition fade() => tester.widget<FadeTransition>(
+      find.descendant(
+        of: find.byType(SoneAmbientBackdrop),
+        matching: find.byType(FadeTransition),
+      ),
+    );
+    expect(fade().opacity.value, 1.0);
+    expect(find.byKey(const ValueKey('demo:0:mainScreen')), findsOneWidget);
+
+    // Switching to cover 2 must first fade cover 0 down before swapping.
+    await tester.pumpWidget(buildBackdrop(2));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(fade().opacity.value, inExclusiveRange(0.0, 1.0));
+    expect(find.byKey(const ValueKey('demo:0:mainScreen')), findsOneWidget);
+    expect(find.byKey(const ValueKey('demo:2:mainScreen')), findsNothing);
+
+    // Once fade-out finishes (240ms total), cover 2 swaps in and fades up.
+    await tester.pump(const Duration(milliseconds: 130));
+    expect(find.byKey(const ValueKey('demo:0:mainScreen')), findsNothing);
+    expect(find.byKey(const ValueKey('demo:2:mainScreen')), findsOneWidget);
+
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(fade().opacity.value, 1.0);
+  });
+
+  testWidgets('Settings ambient switch gates and controls the three targets', (
+    tester,
+  ) async {
+    _usePhoneSize(tester);
+    final playback = PlaybackController(DemoAudioEngine());
+    await tester.pumpWidget(SoneApp(demo: true, playback: playback));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+
+    // All ambient targets enabled by default -> main screen + mini player active.
+    expect(find.byType(SoneAmbientBackdrop), findsNWidgets(2));
+
+    await tester.tap(find.byIcon(Icons.settings_outlined));
+    await tester.pumpAndSettle();
+
+    final master = find.byKey(const ValueKey('ambient-artwork-switch'));
+    final checkMain = find.byKey(const ValueKey('ambient-check-main'));
+    final checkMini = find.byKey(const ValueKey('ambient-check-mini'));
+    final checkPlayer = find.byKey(const ValueKey('ambient-check-player'));
+
+    expect(tester.widget<Switch>(master).value, isTrue);
+    expect(tester.widget<Checkbox>(checkMain).onChanged, isNotNull);
+    expect(tester.widget<Checkbox>(checkMini).onChanged, isNotNull);
+    expect(tester.widget<Checkbox>(checkPlayer).onChanged, isNotNull);
+
+    // Unchecking main removes the main screen backdrop while keeping mini.
+    await tester.ensureVisible(checkMain);
+    await tester.tap(checkMain);
+    await tester.pumpAndSettle();
+    expect(tester.widget<Checkbox>(checkMain).value, isFalse);
+    expect(find.byType(SoneAmbientBackdrop), findsOneWidget);
+
+    // Turning off master disables all 3 checkboxes and hides all backdrops.
+    await tester.ensureVisible(master);
+    await tester.tap(master);
+    await tester.pumpAndSettle();
+    expect(tester.widget<Switch>(master).value, isFalse);
+    expect(tester.widget<Checkbox>(checkMain).onChanged, isNull);
+    expect(tester.widget<Checkbox>(checkMini).onChanged, isNull);
+    expect(tester.widget<Checkbox>(checkPlayer).onChanged, isNull);
+    expect(find.byType(SoneAmbientBackdrop), findsNothing);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    unawaited(playback.dispose());
+    await tester.pump();
+  });
 }
 
 void _usePhoneSize(WidgetTester tester) {

@@ -3,6 +3,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import 'artwork.dart';
 import 'design.dart';
 
 /// Animates a uniform tactile press scale across any interactive block.
@@ -125,12 +126,25 @@ final class SoneSurface extends StatelessWidget {
   final Clip clipBehavior;
 
   @override
-  Widget build(BuildContext context) => Material(
-    color: color ?? Theme.of(context).colorScheme.surface,
-    borderRadius: BorderRadius.circular(radius),
-    clipBehavior: clipBehavior,
-    child: child,
-  );
+  Widget build(BuildContext context) {
+    final baseColor = color ?? Theme.of(context).colorScheme.surface;
+    final resolvedColor = color != null
+        ? baseColor
+        : switch (AmbientBackdropScope.of(context)) {
+            AmbientBackdropMode.off => baseColor,
+            AmbientBackdropMode.fullScreen => baseColor.withValues(alpha: 0.76),
+            AmbientBackdropMode.topGlow ||
+            AmbientBackdropMode.topAndMiniPlayer => baseColor.withValues(
+              alpha: 0.86,
+            ),
+          };
+    return Material(
+      color: resolvedColor,
+      borderRadius: BorderRadius.circular(radius),
+      clipBehavior: clipBehavior,
+      child: child,
+    );
+  }
 }
 
 final class SoneIconButton extends StatefulWidget {
@@ -299,8 +313,8 @@ final class SoneSearchField extends StatelessWidget {
         boxShadow: [
           BoxShadow(
             color: Colors.black.withValues(alpha: 0.42),
-            blurRadius: 18,
-            offset: const Offset(0, 6),
+            blurRadius: 14,
+            offset: const Offset(0, 4),
           ),
         ],
       ),
@@ -505,7 +519,8 @@ Future<T?> openSoneSheetRoute<T>(
   );
 }
 
-/// Keeps bottom chrome in its layout slot while the software keyboard is open.
+/// Keeps bottom chrome in its layout slot while the software keyboard is open
+/// on the active route.
 final class SoneKeyboardVisibility extends StatelessWidget {
   const SoneKeyboardVisibility({required this.child, super.key});
 
@@ -513,7 +528,9 @@ final class SoneKeyboardVisibility extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final visible = MediaQuery.viewInsetsOf(context).bottom == 0;
+    final routeActive = ModalRoute.isCurrentOf(context) ?? true;
+    final visible =
+        !routeActive || MediaQuery.viewInsetsOf(context).bottom == 0;
     final duration = MediaQuery.disableAnimationsOf(context)
         ? Duration.zero
         : const Duration(milliseconds: 180);
@@ -540,6 +557,55 @@ final class SoneKeyboardVisibility extends StatelessWidget {
   }
 }
 
+/// Smoothly pads bottom-sheet content above the bottom safe area and software
+/// keyboard without rebuilding [child] on every inset tick.
+final class SoneSheetKeyboardPadding extends StatelessWidget {
+  const SoneSheetKeyboardPadding({
+    required this.child,
+    this.minBottom = SoneSpace.xl,
+    this.closedSafeAreaGap = SoneSpace.md,
+    this.keyboardSpacing = SoneSpace.lg,
+    this.duration = const Duration(milliseconds: 110),
+    super.key,
+  });
+
+  final Widget child;
+  final double minBottom;
+  final double closedSafeAreaGap;
+  final double keyboardSpacing;
+  final Duration duration;
+
+  @override
+  Widget build(BuildContext context) {
+    final viewPaddingBottom = MediaQuery.viewPaddingOf(context).bottom;
+    final viewInsetsBottom = MediaQuery.viewInsetsOf(context).bottom;
+    final closedBottom = math.max(
+      minBottom,
+      viewPaddingBottom + closedSafeAreaGap,
+    );
+    final targetBottom = viewInsetsBottom > 0
+        ? math.max(closedBottom, viewInsetsBottom + keyboardSpacing)
+        : closedBottom;
+    final effectiveDuration = MediaQuery.disableAnimationsOf(context)
+        ? Duration.zero
+        : duration;
+    return TweenAnimationBuilder<double>(
+      tween: Tween<double>(end: targetBottom),
+      duration: effectiveDuration,
+      curve: Curves.easeOutCubic,
+      child: MediaQuery.removeViewInsets(
+        removeBottom: true,
+        context: context,
+        child: child,
+      ),
+      builder: (context, bottom, child) => Padding(
+        padding: EdgeInsets.only(bottom: bottom),
+        child: child,
+      ),
+    );
+  }
+}
+
 abstract final class SoneSwipeDismissMotion {
   static const snapDuration = Duration(milliseconds: 180);
 
@@ -557,6 +623,7 @@ final class SoneSwipeDismissSheet extends StatefulWidget {
     this.title,
     this.subtitle,
     this.overlay,
+    this.backdrop,
     super.key,
   });
 
@@ -565,6 +632,7 @@ final class SoneSwipeDismissSheet extends StatefulWidget {
   final String? title;
   final String? subtitle;
   final Widget? overlay;
+  final Widget? backdrop;
 
   @override
   State<SoneSwipeDismissSheet> createState() => _SoneSwipeDismissSheetState();
@@ -667,24 +735,19 @@ final class _SoneSwipeDismissSheetState extends State<SoneSwipeDismissSheet>
     final scrimOpacity = (1 - (_dragOffset / 340)).clamp(0.0, 1.0) * 0.55;
     final topRadius = _dragOffset > 0 ? SoneRadius.panel + 10 : 0.0;
 
-    return Stack(
-      fit: StackFit.expand,
-      children: [
-        IgnorePointer(
-          child: ColoredBox(
-            color: Colors.black.withValues(alpha: scrimOpacity),
-          ),
-        ),
-        Transform.translate(
-          offset: Offset(0, _dragOffset),
-          child: ClipRRect(
-            borderRadius: BorderRadius.vertical(
-              top: Radius.circular(topRadius),
-            ),
-            child: Scaffold(
+    final sheetBody = RepaintBoundary(
+      child: ColoredBox(
+        color: SonePalette.background,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            if (widget.backdrop != null) widget.backdrop!,
+            Scaffold(
               // Editors own their IME insets; keep the sheet behind them stable.
               resizeToAvoidBottomInset: false,
-              backgroundColor: SonePalette.background,
+              backgroundColor: widget.backdrop == null
+                  ? SonePalette.background
+                  : Colors.transparent,
               body: SafeArea(
                 maintainBottomViewPadding: true,
                 child: Column(
@@ -760,6 +823,27 @@ final class _SoneSwipeDismissSheetState extends State<SoneSwipeDismissSheet>
                 ),
               ),
             ),
+          ],
+        ),
+      ),
+    );
+
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        IgnorePointer(
+          child: ColoredBox(
+            color: Colors.black.withValues(alpha: scrimOpacity),
+          ),
+        ),
+        Transform.translate(
+          offset: Offset(0, _dragOffset),
+          child: ClipRRect(
+            borderRadius: BorderRadius.vertical(
+              top: Radius.circular(topRadius),
+            ),
+            clipBehavior: topRadius > 0 ? Clip.antiAlias : Clip.none,
+            child: sheetBody,
           ),
         ),
       ],

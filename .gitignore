@@ -51,3 +51,5 @@ app.*.map.json
 # Android release signing materials (restored from CI secrets only).
 /android/key.properties
 /android/*.jks
+
+/test_data

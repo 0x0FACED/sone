@@ -175,6 +175,63 @@ final class _CachedEntry {
   final String audioSig;
 }
 
+/// Persisted configuration for blurred now-playing artwork backdrops.
+final class AmbientArtworkPrefs {
+  const AmbientArtworkPrefs({
+    this.enabled = true,
+    this.onMain = true,
+    this.inMiniPlayer = true,
+    this.inPlayer = true,
+  });
+
+  final bool enabled;
+  final bool onMain;
+  final bool inMiniPlayer;
+  final bool inPlayer;
+
+  bool get activeOnMain => enabled && onMain;
+  bool get activeInMiniPlayer => enabled && inMiniPlayer;
+  bool get activeInPlayer => enabled && inPlayer;
+  bool get anyActive => activeOnMain || activeInMiniPlayer || activeInPlayer;
+
+  AmbientArtworkPrefs copyWith({
+    bool? enabled,
+    bool? onMain,
+    bool? inMiniPlayer,
+    bool? inPlayer,
+  }) => AmbientArtworkPrefs(
+    enabled: enabled ?? this.enabled,
+    onMain: onMain ?? this.onMain,
+    inMiniPlayer: inMiniPlayer ?? this.inMiniPlayer,
+    inPlayer: inPlayer ?? this.inPlayer,
+  );
+
+  String encode() =>
+      '${enabled ? 1 : 0},${onMain ? 1 : 0},${inMiniPlayer ? 1 : 0},${inPlayer ? 1 : 0}';
+
+  static AmbientArtworkPrefs decode(String raw) {
+    final parts = raw.split(',');
+    if (parts.length != 4) return const AmbientArtworkPrefs();
+    return AmbientArtworkPrefs(
+      enabled: parts[0] != '0',
+      onMain: parts[1] != '0',
+      inMiniPlayer: parts[2] != '0',
+      inPlayer: parts[3] != '0',
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is AmbientArtworkPrefs &&
+      other.enabled == enabled &&
+      other.onMain == onMain &&
+      other.inMiniPlayer == inMiniPlayer &&
+      other.inPlayer == inPlayer;
+
+  @override
+  int get hashCode => Object.hash(enabled, onMain, inMiniPlayer, inPlayer);
+}
+
 /// Abstract lookup contract consumed by UI artwork widgets without coupling
 /// widgets to SQLite or HTTP details.
 abstract interface class RemoteArtworkResolver implements Listenable {
@@ -320,6 +377,7 @@ final class LocalLibraryController extends ChangeNotifier
   bool _disposed = false;
   bool _scanning = false;
   bool _remoteArtworkEnabled = true;
+  AmbientArtworkPrefs _ambientArtworkPrefs = const AmbientArtworkPrefs();
   String? _error;
   int _generation = 0;
   int _artworkRevision = 0;
@@ -339,6 +397,7 @@ final class LocalLibraryController extends ChangeNotifier
   String? get error => _error;
   @override
   bool get remoteArtworkEnabled => _remoteArtworkEnabled;
+  AmbientArtworkPrefs get ambientArtworkPrefs => _ambientArtworkPrefs;
   @override
   int get artworkRevision => _artworkRevision;
 
@@ -480,6 +539,14 @@ final class LocalLibraryController extends ChangeNotifier
     if (rows.isNotEmpty) {
       _remoteArtworkEnabled = rows.first['value'] != '0';
     }
+    final ambientRows = _db.select(
+      "SELECT value FROM local_meta WHERE key = 'ambient_artwork'",
+    );
+    if (ambientRows.isNotEmpty) {
+      _ambientArtworkPrefs = AmbientArtworkPrefs.decode(
+        ambientRows.first['value'] as String,
+      );
+    }
     _knownEmbeddedArt.clear();
     final embeddedRows = _db.select(
       'SELECT path, has_embedded FROM local_embedded_art',
@@ -514,6 +581,16 @@ final class LocalLibraryController extends ChangeNotifier
     _db.execute(
       "INSERT OR REPLACE INTO local_meta (key, value) VALUES ('remote_artwork_enabled', ?)",
       [enabled ? '1' : '0'],
+    );
+    notifyListeners();
+  }
+
+  Future<void> setAmbientArtworkPrefs(AmbientArtworkPrefs prefs) async {
+    if (_disposed || _ambientArtworkPrefs == prefs) return;
+    _ambientArtworkPrefs = prefs;
+    _db.execute(
+      "INSERT OR REPLACE INTO local_meta (key, value) VALUES ('ambient_artwork', ?)",
+      [prefs.encode()],
     );
     notifyListeners();
   }

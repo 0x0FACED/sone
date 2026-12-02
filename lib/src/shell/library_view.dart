@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 
 import '../../l10n/generated/app_localizations.dart';
@@ -15,6 +17,10 @@ import 'playlist_view.dart';
 import 'player_view.dart';
 import 'shell_labels.dart';
 import 'track_editor_sheet.dart';
+
+/// Holds the wash through the first third, then eases out over a long tail so
+/// neither edge of the phone's top fade reads as a line.
+const _topFadeStops = <double>[0, 0.32, 0.66, 1];
 
 final class LibraryView extends StatefulWidget {
   const LibraryView({
@@ -597,377 +603,398 @@ class _LibraryViewState extends State<LibraryView> {
             section == LibrarySection.library &&
             mode != CollectionMode.playlists &&
             _floatingSearch;
-        final floatingBottomClearance = compact && model.miniPlayerVisible
-            ? 92.0
-            : SoneSpace.sm;
+        final floatingBottomClearance = compact ? 92.0 : SoneSpace.sm;
         final fadeColor = compact
             ? SonePalette.background
             : SonePalette.surface;
-        return Stack(
-          fit: StackFit.expand,
-          children: [
-            NotificationListener<ScrollNotification>(
-              onNotification: (notification) {
-                if (notification is ScrollUpdateNotification) {
-                  _updateFloatingSearch(
-                    notification.metrics.pixels,
-                    userDragged: notification.dragDetails != null,
-                  );
-                } else if (notification is ScrollEndNotification) {
-                  _updateFloatingSearch(notification.metrics.pixels);
-                }
-                return false;
-              },
-              child: CustomScrollView(
-                key: ValueKey((section, sectionValue)),
-                controller: scrollController,
-                physics: scrollController == null
-                    ? null
-                    : const ClampingScrollPhysics(
-                        parent: AlwaysScrollableScrollPhysics(),
-                      ),
-                primary: false,
-                cacheExtent: 900,
-                slivers: [
-                  SliverToBoxAdapter(
-                    child: Padding(
-                      padding: EdgeInsets.fromLTRB(
-                        headerInset,
-                        pageInset,
-                        headerInset,
-                        SoneSpace.lg,
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          if (playlistId != null)
-                            PlaylistDetailHeader(
-                              model: model,
-                              playlistId: playlistId,
-                              tracks: tracks,
-                              compact: compact,
-                              onBack: _closeGroup,
-                            )
-                          else ...[
-                            if (drillDown) ...[
-                              TextButton.icon(
-                                autofocus: !compact,
-                                onPressed: _closeGroup,
-                                icon: const Icon(
-                                  Icons.arrow_back_rounded,
-                                  size: 17,
-                                ),
-                                label: Text(
-                                  scrollController != null
-                                      ? l10n.back
-                                      : section == LibrarySection.album
-                                      ? l10n.backToAlbums
-                                      : l10n.backToArtists,
-                                ),
-                                style: TextButton.styleFrom(
-                                  foregroundColor: SonePalette.muted,
-                                  minimumSize: Size(0, compact ? 44 : 32),
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: SoneSpace.sm,
-                                  ),
-                                  tapTargetSize:
-                                      MaterialTapTargetSize.shrinkWrap,
-                                ),
-                              ),
-                              const SizedBox(height: SoneSpace.sm),
-                            ],
-                            Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Flexible(
-                                  child: Semantics(
-                                    header: true,
-                                    child: Text(
-                                      title,
-                                      maxLines: 2,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: compact
-                                          ? _compactHeadline
-                                          : SoneType.headline,
-                                    ),
-                                  ),
-                                ),
-                                ?widget.titleActions,
-                              ],
-                            ),
-                            const SizedBox(height: SoneSpace.sm),
-                            Text(
-                              section == LibrarySection.library
-                                  ? l10n.trackCountAllSources(tracks.length)
-                                  : l10n.trackCount(tracks.length),
-                              style: SoneType.metadata,
-                            ),
-                            ?widget.sourceControls,
-                            if (section == LibrarySection.library &&
-                                mode != CollectionMode.playlists) ...[
-                              SizedBox(
-                                height: short ? SoneSpace.md : SoneSpace.lg,
-                              ),
-                              KeyedSubtree(
-                                key: _inlineSearchKey,
-                                child: ExcludeFocus(
-                                  excluding: showFloatingSearch,
-                                  child: ExcludeSemantics(
-                                    excluding: showFloatingSearch,
-                                    child: IgnorePointer(
-                                      ignoring: showFloatingSearch,
-                                      child: Opacity(
-                                        opacity: showFloatingSearch ? 0 : 1,
-                                        child: SoneSearchField(
-                                          controller: _searchText,
-                                          focusNode: showFloatingSearch
-                                              ? null
-                                              : _searchFocus,
-                                          hint: l10n.searchHint,
-                                          label: l10n.searchLibrary,
-                                          clearLabel: l10n.clearSearch,
-                                          onChanged: _onQueryChanged,
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ],
-                            if (section == LibrarySection.library &&
-                                mode != CollectionMode.playlists &&
-                                model.pendingDuplicateGroups.isNotEmpty) ...[
-                              SizedBox(
-                                height: short ? SoneSpace.sm : SoneSpace.md,
-                              ),
-                              DuplicatesNoticeBanner(
-                                count: model.pendingDuplicateGroups.length,
-                                onReview: () => unawaited(
-                                  showDuplicatesReviewSheet(context, model),
-                                ),
-                              ),
-                            ],
-                            if (!drillDown) ...[
-                              SizedBox(
-                                height: short ? SoneSpace.md : SoneSpace.lg,
-                              ),
-                              _CollectionTabs(
-                                mode: mode,
-                                compact: compact,
-                                showPlaylists:
-                                    section == LibrarySection.library &&
-                                    model.canManagePlaylists,
-                                onChanged: model.setMode,
-                              ),
-                            ],
-                          ],
-                        ],
-                      ),
-                    ),
+        final ambientActive =
+            compact &&
+            AmbientBackdropScope.of(context) != AmbientBackdropMode.off;
+        final fadeIntoArtwork =
+            compact && AmbientBackdropScope.prefsOf(context).activeOnMain;
+        final topFadeDuration = MediaQuery.disableAnimationsOf(context)
+            ? Duration.zero
+            : const Duration(milliseconds: 160);
+        final topFadeHeight = compact ? 64.0 : 28.0;
+        // The phone keeps the same bottom wash with or without the mini player,
+        // so the list end never jumps in height.
+        final bottomFadeHeight = compact ? 96.0 : 34.0;
+        final scrollBody = NotificationListener<ScrollNotification>(
+          onNotification: (notification) {
+            if (notification is ScrollUpdateNotification) {
+              _updateFloatingSearch(
+                notification.metrics.pixels,
+                userDragged: notification.dragDetails != null,
+              );
+            } else if (notification is ScrollEndNotification) {
+              _updateFloatingSearch(notification.metrics.pixels);
+            }
+            return false;
+          },
+          child: CustomScrollView(
+            key: ValueKey((section, sectionValue)),
+            controller: scrollController,
+            physics: scrollController == null
+                ? null
+                : const ClampingScrollPhysics(
+                    parent: AlwaysScrollableScrollPhysics(),
                   ),
-                  if (mode == CollectionMode.playlists)
-                    PlaylistCollectionSliver(
-                      model: model,
-                      compact: compact,
-                      width: width,
-                      inset: gridInset,
-                      bottomPadding: compact && model.miniPlayerVisible
-                          ? 92.0
-                          : SoneSpace.lg,
-                      onOpen: _openPlaylist,
-                    )
-                  else if (tracks.isEmpty)
-                    SliverFillRemaining(
-                      hasScrollBody: false,
-                      child: playlistId != null && model.canManagePlaylists
-                          ? Padding(
-                              padding: const EdgeInsets.all(SoneSpace.xl),
-                              child: Center(
-                                child: Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Text(
-                                      l10n.playlistEmpty,
-                                      style: SoneType.sectionTitle,
-                                    ),
-                                    const SizedBox(height: SoneSpace.xs),
-                                    Text(
-                                      l10n.playlistEmptyHint,
-                                      textAlign: TextAlign.center,
-                                      style: SoneType.metadata,
-                                    ),
-                                    const SizedBox(height: SoneSpace.lg),
-                                    FilledButton.icon(
-                                      onPressed: () => unawaited(
-                                        showPlaylistTrackPicker(
-                                          context,
-                                          model,
-                                          playlistId,
-                                        ),
-                                      ),
-                                      icon: const Icon(Icons.add_rounded),
-                                      label: Text(l10n.addTracks),
-                                    ),
-                                  ],
+            primary: false,
+            cacheExtent: 900,
+            slivers: [
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: EdgeInsets.fromLTRB(
+                    headerInset,
+                    pageInset,
+                    headerInset,
+                    SoneSpace.lg,
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (playlistId != null)
+                        PlaylistDetailHeader(
+                          model: model,
+                          playlistId: playlistId,
+                          tracks: tracks,
+                          compact: compact,
+                          onBack: _closeGroup,
+                        )
+                      else ...[
+                        if (drillDown) ...[
+                          TextButton.icon(
+                            autofocus: !compact,
+                            onPressed: _closeGroup,
+                            icon: const Icon(
+                              Icons.arrow_back_rounded,
+                              size: 17,
+                            ),
+                            label: Text(
+                              scrollController != null
+                                  ? l10n.back
+                                  : section == LibrarySection.album
+                                  ? l10n.backToAlbums
+                                  : l10n.backToArtists,
+                            ),
+                            style: TextButton.styleFrom(
+                              foregroundColor: SonePalette.muted,
+                              minimumSize: Size(0, compact ? 44 : 32),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: SoneSpace.sm,
+                              ),
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            ),
+                          ),
+                          const SizedBox(height: SoneSpace.sm),
+                        ],
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Flexible(
+                              child: Semantics(
+                                header: true,
+                                child: Text(
+                                  title,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: compact
+                                      ? _compactHeadline
+                                      : SoneType.headline,
                                 ),
                               ),
-                            )
-                          : _LibraryEmpty(
-                              section: section,
-                              sourceConnected: model.hasSources,
-                              searching:
-                                  section == LibrarySection.library &&
-                                  model.hasTracks &&
-                                  model.query.trim().isNotEmpty,
                             ),
-                    )
-                  else if (mode == CollectionMode.tracks) ...[
-                    if (!compact)
-                      SliverPadding(
-                        padding: inset,
-                        sliver: SliverToBoxAdapter(
-                          child: Container(
-                            padding: const EdgeInsets.fromLTRB(
-                              _rowInset,
-                              SoneSpace.xs,
-                              _menuWidth,
-                              SoneSpace.sm,
-                            ),
-                            decoration: const BoxDecoration(
-                              border: Border(
-                                bottom: BorderSide(color: SonePalette.border),
-                              ),
-                            ),
-                            child: DefaultTextStyle(
-                              style: SoneType.eyebrow,
-                              child: _TrackColumns(
-                                title: Text(l10n.columnTitle),
-                                artist: artistColumn
-                                    ? Text(l10n.columnArtist)
-                                    : null,
-                                time: timeColumn
-                                    ? Tooltip(
-                                        message: l10n.duration,
-                                        child: const Icon(
-                                          Icons.schedule_rounded,
-                                          size: 15,
-                                          color: SonePalette.dim,
-                                        ),
-                                      )
-                                    : null,
-                                timeWidth: timeWidth,
+                            ?widget.titleActions,
+                          ],
+                        ),
+                        const SizedBox(height: SoneSpace.sm),
+                        Text(
+                          section == LibrarySection.library
+                              ? l10n.trackCountAllSources(tracks.length)
+                              : l10n.trackCount(tracks.length),
+                          style: SoneType.metadata,
+                        ),
+                        ?widget.sourceControls,
+                        if (section == LibrarySection.library &&
+                            mode != CollectionMode.playlists) ...[
+                          SizedBox(height: short ? SoneSpace.md : SoneSpace.lg),
+                          KeyedSubtree(
+                            key: _inlineSearchKey,
+                            child: ExcludeFocus(
+                              excluding: showFloatingSearch,
+                              child: ExcludeSemantics(
+                                excluding: showFloatingSearch,
+                                child: IgnorePointer(
+                                  ignoring: showFloatingSearch,
+                                  child: Opacity(
+                                    opacity: showFloatingSearch ? 0 : 1,
+                                    child: SoneSearchField(
+                                      controller: _searchText,
+                                      focusNode: showFloatingSearch
+                                          ? null
+                                          : _searchFocus,
+                                      hint: l10n.searchHint,
+                                      label: l10n.searchLibrary,
+                                      clearLabel: l10n.clearSearch,
+                                      onChanged: _onQueryChanged,
+                                    ),
+                                  ),
+                                ),
                               ),
                             ),
                           ),
+                        ],
+                        if (section == LibrarySection.library &&
+                            mode != CollectionMode.playlists &&
+                            model.pendingDuplicateGroups.isNotEmpty) ...[
+                          SizedBox(height: short ? SoneSpace.sm : SoneSpace.md),
+                          DuplicatesNoticeBanner(
+                            count: model.pendingDuplicateGroups.length,
+                            onReview: () => unawaited(
+                              showDuplicatesReviewSheet(context, model),
+                            ),
+                          ),
+                        ],
+                        if (!drillDown) ...[
+                          SizedBox(height: short ? SoneSpace.md : SoneSpace.lg),
+                          _CollectionTabs(
+                            mode: mode,
+                            compact: compact,
+                            showPlaylists:
+                                section == LibrarySection.library &&
+                                model.canManagePlaylists,
+                            onChanged: model.setMode,
+                          ),
+                        ],
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+              if (mode == CollectionMode.playlists)
+                PlaylistCollectionSliver(
+                  model: model,
+                  compact: compact,
+                  width: width,
+                  inset: gridInset,
+                  bottomPadding: compact ? 92.0 : SoneSpace.lg,
+                  onOpen: _openPlaylist,
+                )
+              else if (tracks.isEmpty)
+                SliverFillRemaining(
+                  hasScrollBody: false,
+                  child: playlistId != null && model.canManagePlaylists
+                      ? Padding(
+                          padding: const EdgeInsets.all(SoneSpace.xl),
+                          child: Center(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  l10n.playlistEmpty,
+                                  style: SoneType.sectionTitle,
+                                ),
+                                const SizedBox(height: SoneSpace.xs),
+                                Text(
+                                  l10n.playlistEmptyHint,
+                                  textAlign: TextAlign.center,
+                                  style: SoneType.metadata,
+                                ),
+                                const SizedBox(height: SoneSpace.lg),
+                                FilledButton.icon(
+                                  onPressed: () => unawaited(
+                                    showPlaylistTrackPicker(
+                                      context,
+                                      model,
+                                      playlistId,
+                                    ),
+                                  ),
+                                  icon: const Icon(Icons.add_rounded),
+                                  label: Text(l10n.addTracks),
+                                ),
+                              ],
+                            ),
+                          ),
+                        )
+                      : _LibraryEmpty(
+                          section: section,
+                          sourceConnected: model.hasSources,
+                          searching:
+                              section == LibrarySection.library &&
+                              model.hasTracks &&
+                              model.query.trim().isNotEmpty,
+                        ),
+                )
+              else if (mode == CollectionMode.tracks) ...[
+                if (!compact)
+                  SliverPadding(
+                    padding: inset,
+                    sliver: SliverToBoxAdapter(
+                      child: Container(
+                        padding: const EdgeInsets.fromLTRB(
+                          _rowInset,
+                          SoneSpace.xs,
+                          _menuWidth,
+                          SoneSpace.sm,
+                        ),
+                        decoration: const BoxDecoration(
+                          border: Border(
+                            bottom: BorderSide(color: SonePalette.border),
+                          ),
+                        ),
+                        child: DefaultTextStyle(
+                          style: SoneType.eyebrow,
+                          child: _TrackColumns(
+                            title: Text(l10n.columnTitle),
+                            artist: artistColumn
+                                ? Text(l10n.columnArtist)
+                                : null,
+                            time: timeColumn
+                                ? Tooltip(
+                                    message: l10n.duration,
+                                    child: const Icon(
+                                      Icons.schedule_rounded,
+                                      size: 15,
+                                      color: SonePalette.dim,
+                                    ),
+                                  )
+                                : null,
+                            timeWidth: timeWidth,
+                          ),
                         ),
                       ),
-                    SliverPadding(
-                      padding: inset.copyWith(
-                        top: compact ? 0 : SoneSpace.xs,
-                        bottom: floatingBottomClearance,
-                      ),
-                      sliver: SliverFixedExtentList.builder(
-                        itemExtent: rowHeight,
-                        itemCount: tracks.length,
-                        itemBuilder: (context, index) {
-                          final track = tracks[index];
-                          return LibraryTrackRow(
-                            key: ValueKey(track.id),
-                            model: model,
-                            track: track,
-                            compact: compact,
-                            selected: model.selectedId == track.id,
-                            current: model.current?.id == track.id,
-                            artistColumn: artistColumn,
-                            timeColumn: timeColumn,
-                            timeWidth: timeWidth,
-                            selectionMode: _selectionMode,
-                            checked: _selectedTracks.containsKey(
-                              track.localPath,
-                            ),
-                            onStartSelection:
-                                !_deletionPending &&
-                                    playlistId == null &&
-                                    model.canRemoveLocalTrack(track)
-                                ? () => _startSelection(track)
-                                : null,
-                            onToggleSelection:
-                                !_deletionPending &&
-                                    model.canRemoveLocalTrack(track)
-                                ? () => _toggleSelection(track)
-                                : null,
-                            playlistId: playlistId,
-                            onPlay: scrollController == null
-                                ? null
-                                : () => model.playTrack(
-                                    track,
-                                    groupTracks: tracks,
-                                  ),
-                          );
-                        },
+                    ),
+                  ),
+                SliverPadding(
+                  padding: inset.copyWith(
+                    top: compact ? 0 : SoneSpace.xs,
+                    bottom: floatingBottomClearance,
+                  ),
+                  sliver: SliverFixedExtentList.builder(
+                    itemExtent: rowHeight,
+                    itemCount: tracks.length,
+                    itemBuilder: (context, index) {
+                      final track = tracks[index];
+                      return LibraryTrackRow(
+                        key: ValueKey(track.id),
+                        model: model,
+                        track: track,
+                        compact: compact,
+                        selected: model.selectedId == track.id,
+                        current: model.current?.id == track.id,
+                        artistColumn: artistColumn,
+                        timeColumn: timeColumn,
+                        timeWidth: timeWidth,
+                        selectionMode: _selectionMode,
+                        checked: _selectedTracks.containsKey(track.localPath),
+                        onStartSelection:
+                            !_deletionPending &&
+                                playlistId == null &&
+                                model.canRemoveLocalTrack(track)
+                            ? () => _startSelection(track)
+                            : null,
+                        onToggleSelection:
+                            !_deletionPending &&
+                                model.canRemoveLocalTrack(track)
+                            ? () => _toggleSelection(track)
+                            : null,
+                        playlistId: playlistId,
+                        onPlay: scrollController == null
+                            ? null
+                            : () => model.playTrack(track, groupTracks: tracks),
+                      );
+                    },
+                  ),
+                ),
+              ] else
+                _GroupGrid(
+                  groups: _groupsFor(tracks, mode),
+                  albums: mode == CollectionMode.albums,
+                  width: width,
+                  compact: compact,
+                  inset: gridInset,
+                  bottomPadding: compact ? 92.0 : SoneSpace.lg,
+                  onOpen: (group) => _openGroup(mode, group),
+                ),
+            ],
+          ),
+        );
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            if (fadeIntoArtwork)
+              TweenAnimationBuilder<double>(
+                tween: Tween(end: _scrolledFromTop ? 1.0 : 0.0),
+                duration: topFadeDuration,
+                child: scrollBody,
+                builder: (_, amount, child) => _ScrollTopFade(
+                  height: topFadeHeight,
+                  amount: amount,
+                  child: child,
+                ),
+              )
+            else ...[
+              scrollBody,
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                height: topFadeHeight,
+                child: IgnorePointer(
+                  child: AnimatedOpacity(
+                    opacity: _scrolledFromTop ? 1 : 0,
+                    duration: topFadeDuration,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: compact
+                              ? [
+                                  fadeColor,
+                                  fadeColor.withValues(alpha: 0.78),
+                                  fadeColor.withValues(alpha: 0.34),
+                                  fadeColor.withValues(alpha: 0),
+                                ]
+                              : [fadeColor, fadeColor.withValues(alpha: 0)],
+                          stops: compact ? _topFadeStops : null,
+                        ),
                       ),
                     ),
-                  ] else
-                    _GroupGrid(
-                      groups: _groupsFor(tracks, mode),
-                      albums: mode == CollectionMode.albums,
-                      width: width,
-                      compact: compact,
-                      inset: gridInset,
-                      bottomPadding: compact && model.miniPlayerVisible
-                          ? 92.0
-                          : SoneSpace.lg,
-                      onOpen: (group) => _openGroup(mode, group),
-                    ),
-                ],
+                  ),
+                ),
               ),
-            ),
-            Positioned(
-              top: 0,
-              left: 0,
-              right: 0,
-              height: 28,
-              child: IgnorePointer(
-                child: AnimatedOpacity(
-                  opacity: _scrolledFromTop ? 1 : 0,
-                  duration: const Duration(milliseconds: 160),
+            ],
+            if (!ambientActive ||
+                AmbientBackdropScope.of(context) !=
+                    AmbientBackdropMode.fullScreen)
+              Positioned(
+                bottom: 0,
+                left: 0,
+                right: 0,
+                height: bottomFadeHeight,
+                child: IgnorePointer(
                   child: DecoratedBox(
                     decoration: BoxDecoration(
                       gradient: LinearGradient(
-                        begin: Alignment.topCenter,
-                        end: Alignment.bottomCenter,
-                        colors: [fadeColor, fadeColor.withValues(alpha: 0)],
+                        begin: Alignment.bottomCenter,
+                        end: Alignment.topCenter,
+                        colors: [
+                          fadeColor,
+                          fadeColor.withValues(alpha: 0.72),
+                          fadeColor.withValues(alpha: 0),
+                        ],
+                        stops: const [0, 0.45, 1],
                       ),
                     ),
                   ),
                 ),
               ),
-            ),
-            Positioned(
-              bottom: 0,
-              left: 0,
-              right: 0,
-              height: compact && model.miniPlayerVisible ? 96 : 34,
-              child: IgnorePointer(
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.bottomCenter,
-                      end: Alignment.topCenter,
-                      colors: [
-                        fadeColor,
-                        fadeColor.withValues(alpha: 0.72),
-                        fadeColor.withValues(alpha: 0),
-                      ],
-                      stops: const [0, 0.45, 1],
-                    ),
-                  ),
-                ),
-              ),
-            ),
             if (section == LibrarySection.library)
               Positioned(
-                top: SoneSpace.sm,
+                // Clear the floating field's shadow: clipped at the viewport
+                // top it read as a border under the Sone header.
+                top: SoneSpace.lg,
                 left: headerInset,
                 right: headerInset,
                 child: IgnorePointer(
@@ -1011,6 +1038,84 @@ class _LibraryViewState extends State<LibraryView> {
         );
       },
     );
+  }
+}
+
+/// Fade the rows, not the artwork behind them, so the top edge continues the
+/// same backdrop as the wordmark instead of adding a dark stripe.
+final class _ScrollTopFade extends SingleChildRenderObjectWidget {
+  const _ScrollTopFade({
+    required this.height,
+    required this.amount,
+    super.child,
+  });
+
+  final double height;
+  final double amount;
+
+  @override
+  _RenderScrollTopFade createRenderObject(BuildContext context) =>
+      _RenderScrollTopFade()
+        ..height = height
+        ..amount = amount;
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _RenderScrollTopFade renderObject,
+  ) => renderObject
+    ..height = height
+    ..amount = amount;
+}
+
+final class _RenderScrollTopFade extends RenderProxyBox {
+  double _height = 0;
+  double _amount = 0;
+  ui.Shader? _shader;
+
+  set height(double value) {
+    if (_height == value) return;
+    _height = value;
+    _updateShader();
+  }
+
+  set amount(double value) {
+    if (_amount == value) return;
+    if ((_amount == 0) != (value == 0)) markNeedsCompositingBitsUpdate();
+    _amount = value;
+    _updateShader();
+  }
+
+  void _updateShader() {
+    _shader = _amount == 0 || _height <= 0
+        ? null
+        : ui.Gradient.linear(Offset.zero, Offset(0, _height), [
+            Colors.white.withValues(alpha: _amount),
+            Colors.white.withValues(alpha: _amount * 0.78),
+            Colors.white.withValues(alpha: _amount * 0.34),
+            const Color(0x00FFFFFF),
+          ], _topFadeStops);
+    markNeedsPaint();
+  }
+
+  @override
+  bool get alwaysNeedsCompositing => _shader != null && child != null;
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    final shader = _shader;
+    if (shader == null || child == null) {
+      layer = null;
+      super.paint(context, offset);
+      return;
+    }
+    final mask = (layer as ShaderMaskLayer?) ?? ShaderMaskLayer();
+    mask
+      ..shader = shader
+      ..maskRect = offset & Size(size.width, math.min(size.height, _height))
+      ..blendMode = BlendMode.dstOut;
+    layer = mask;
+    context.pushLayer(mask, super.paint, offset);
   }
 }
 
