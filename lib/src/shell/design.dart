@@ -186,6 +186,15 @@ ThemeData buildSoneTheme() {
       overlayColor: SonePalette.focusOverlay,
       showValueIndicator: ShowValueIndicator.onDrag,
     ),
+    progressIndicatorTheme: const ProgressIndicatorThemeData(
+      color: SonePalette.accent,
+      linearTrackColor: SonePalette.border,
+      circularTrackColor: SonePalette.border,
+      linearMinHeight: 5,
+      stopIndicatorColor: Colors.transparent,
+      trackGap: 0,
+      borderRadius: BorderRadius.all(Radius.circular(999)),
+    ),
   );
   return theme.copyWith(
     textTheme: theme.textTheme.apply(

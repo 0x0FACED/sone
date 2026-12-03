@@ -956,6 +956,48 @@ void main() {
       expect((await readAudioMetadata(file.path)).artist, 'Автор');
     });
   }
+
+  test(
+    'preserves albumArtist separately and accumulates multiple Vorbis artists',
+    () async {
+      final comments = _vorbisCommentBlock([
+        'TITLE=Collab Track',
+        'ARTIST=Tyler, The Creator',
+        'ARTIST=Kali Uchis',
+        'ALBUM=IGOR',
+        'ALBUMARTIST=Tyler, The Creator',
+      ]);
+      final flac = File('${tempDir.path}/multi_artist.flac')
+        ..writeAsBytesSync([
+          ...ascii.encode('fLaC'),
+          ..._flacBlockHeader(type: 4, isLast: true, length: comments.length),
+          ...comments,
+        ]);
+
+      final meta = await readAudioMetadata(flac.path);
+      expect(meta.artist, 'Tyler, The Creator / Kali Uchis');
+      expect(meta.artists, ['Tyler, The Creator', 'Kali Uchis']);
+      expect(meta.albumArtist, 'Tyler, The Creator');
+
+      final id3Frames = [
+        ..._id3v2Frame('TIT2', [3, ...utf8.encode('Track')]),
+        ..._id3v2Frame('TPE1', [3, ...utf8.encode('Artist A feat. Artist B')]),
+        ..._id3v2Frame('TPE2', [3, ...utf8.encode('Artist A')]),
+      ];
+      final mp3 = File('${tempDir.path}/album_artist.mp3')
+        ..writeAsBytesSync([
+          ...ascii.encode('ID3'),
+          3,
+          0,
+          0,
+          ..._synchsafe(id3Frames.length),
+          ...id3Frames,
+        ]);
+      final mp3Meta = await readAudioMetadata(mp3.path);
+      expect(mp3Meta.artist, 'Artist A feat. Artist B');
+      expect(mp3Meta.albumArtist, 'Artist A');
+    },
+  );
 }
 
 List<int> _synchsafe(int value) => [

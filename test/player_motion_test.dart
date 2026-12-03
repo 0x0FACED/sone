@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sone/l10n/generated/app_localizations.dart';
 import 'package:sone/src/library.dart';
@@ -386,6 +387,62 @@ void main() {
       await tester.pump();
     },
   );
+
+  testWidgets('Dragging the mini player cannot paint into the system inset', (
+    tester,
+  ) async {
+    _usePhoneSize(tester);
+    tester.view.viewPadding = const FakeViewPadding(bottom: 24);
+    tester.view.padding = const FakeViewPadding(bottom: 24);
+    addTearDown(tester.view.resetViewPadding);
+    addTearDown(tester.view.resetPadding);
+    final playback = PlaybackController(DemoAudioEngine());
+    final capture = GlobalKey();
+    await tester.pumpWidget(
+      RepaintBoundary(
+        key: capture,
+        child: SoneApp(
+          playback: playback,
+          demo: true,
+          ambientMode: AmbientBackdropMode.off,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final mini = find.byType(MiniPlayer);
+    final card = find.descendant(of: mini, matching: find.byType(SoneTapCard));
+    final boundary = tester.renderObject<RenderRepaintBoundary>(
+      find.byKey(capture),
+    );
+    Future<List<int>> insetPixels() async => (await tester.runAsync(() async {
+      final image = await boundary.toImage();
+      try {
+        final rgba = (await image.toByteData())!;
+        return [
+          for (var y = 776; y < 800; y++)
+            for (var x = 70; x < 280; x++)
+              rgba.getUint32((y * image.width + x) * 4),
+        ];
+      } finally {
+        image.dispose();
+      }
+    }))!;
+
+    final before = await insetPixels();
+    final start = tester.getTopLeft(card);
+    final gesture = await tester.startGesture(start + const Offset(56, 20));
+    await gesture.moveBy(const Offset(0, 24));
+    await gesture.moveBy(const Offset(0, 105));
+    await tester.pump();
+    expect(tester.getRect(card).bottom, greaterThan(790));
+    expect(await insetPixels(), orderedEquals(before));
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(mini, findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+    unawaited(playback.dispose());
+    await tester.pump();
+  });
 
   for (final reduced in [false, true]) {
     testWidgets(

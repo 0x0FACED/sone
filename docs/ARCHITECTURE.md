@@ -114,10 +114,11 @@ only the signed-in account's catalog, and does not restore Telegram entries
 from the previous playback queue.
 
 Scope: one selected Telegram source, background scans from the start (no
-resumable cursor), session-local favorites and recent history. Queue edits,
-shuffle and repeat are shared with MPRIS; no bounded cache or live change
-reconciliation yet. API credentials and the encryption key reuse the
-diagnostic slice's private keyring entry and data directory.
+resumable cursor), persistent local favorites and session-local Telegram
+favorites. Playback history is the prefix of the current in-memory queue, not
+a separate log. Queue edits, shuffle and repeat are shared with MPRIS; no
+bounded cache or live change reconciliation yet. API credentials and the
+encryption key reuse the diagnostic slice's private keyring entry and data directory.
 
 `--dart-define=SONE_DEMO=true` opts into fixture data at compile time. It opens
 neither Telegram nor libmpv. The local library and playback also run on
@@ -204,6 +205,40 @@ request media. The first playback download can fill missing artist, album
 and duration, then update the saved catalog and the selected track. A
 title supplied by the file in place of a filename fallback is picked up on
 the next source scan.
+
+### Local library transfer
+
+Android sends; Linux, Windows and macOS receive from
+**Settings → Local network transfer**.
+`LanReceiver` binds an ephemeral IPv4 port, accepts one authenticated peer and
+stops listening once paired. The QR carries private endpoints and a random
+256-bit secret; unclaimed codes expire after two minutes. Both peers prove
+knowledge of the secret using HKDF-SHA-256 and HMAC-SHA-256 with fresh
+challenges. Ordered ChaCha20-Poly1305 frames authenticate the data, completion
+and acknowledgement; the receiver acknowledges only after catalog publication.
+The transport and archive are independently versioned.
+
+The archive is an explicit catalog snapshot, not a copied database or
+an archive of arbitrary paths. It streams audio and validated custom images.
+SQLite remaps playlist, local favorite and playback references to receiver
+paths, updates matching records, and retains receiver-only records. Full
+SHA-256 matches reuse receiver files without rewriting them. New audio is
+staged and verified before publication in `transferred_music/` next to the
+local database. Telegram credentials, source state, device settings and caches
+stay local. Queue order, selected track and seek position are session state;
+they never start audio automatically on import.
+
+All desktop targets run the same Dart listener. macOS needs
+`com.apple.security.network.server` in both entitlement files because the app is
+sandboxed; Windows lets the OS firewall prompt on the first bind. Sending needs
+the Android camera scanner, so no desktop target offers it.
+
+Dependencies: [`cryptography` 2.9.0](https://pub.dev/packages/cryptography/versions/2.9.0)
+(Apache-2.0) provides the cross-platform primitives. [`qr_flutter` 4.1.0](https://pub.dev/packages/qr_flutter/versions/4.1.0)
+and [`qr` 3.0.3](https://pub.dev/packages/qr/versions/3.0.3) (both BSD-3-Clause)
+render the pairing QR. [`mobile_scanner` 7.1.4](https://pub.dev/packages/mobile_scanner/versions/7.1.4)
+(BSD-3-Clause) uses Android CameraX and bundled ML Kit for offline scan.
+ML Kit is subject to [Google's terms and metrics disclosure](https://developers.google.com/ml-kit/terms).
 
 ### Local cover-art enrichment
 

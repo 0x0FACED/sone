@@ -106,6 +106,38 @@ files on disk: **Rescan folders** brings them back. **Delete from device**
 removes the files themselves after confirmation, if the system allows it. Android
 may show an additional system confirmation.
 
+### Transfer a local library from your phone to a computer
+
+1. Connect the phone and computer to the same local network.
+2. In Sone on Linux, Windows or macOS, open
+   **Settings → Local network transfer → Receive library**.
+3. On Android, open **Settings → Local network transfer → Send library**,
+   scan the code, and confirm.
+
+Windows asks to allow incoming connections the first time; allow Sone on private
+networks. macOS is sandboxed, so received files stay inside the app container.
+Sending needs the Android camera scanner, so desktop builds only receive.
+
+The QR code is a temporary pairing secret, not a copy of the library. Don't
+share it. Audio and library data travel directly over an encrypted connection.
+Sone updates tracks that match by file contents, even if the filenames differ,
+and leaves computer-only tracks and playlists in place. Edits made *in Sone*
+don't change the audio file, so they'll still match. If the file itself changed,
+the new version is imported separately.
+
+New audio appears under **Transferred music**, in `transferred_music/` next to
+the local database: `~/.local/share/sone/` on Linux, `%LOCALAPPDATA%\sone\` on
+Windows, and
+`~/Library/Containers/dev.sone.sone/Data/Library/Application Support/sone/` on
+macOS. Manage it from
+the library like other tracks. The transfer includes title and artist edits,
+custom covers, playlists and local favorites. A nonempty local playback queue
+is restored paused for the current session. Telegram sessions and credentials,
+device settings, and files outside the indexed local library aren't transferred.
+
+Android decodes QR images on-device using bundled ML Kit. No Internet connection
+is required for the transfer. See [Google's ML Kit terms and metrics disclosure](https://developers.google.com/ml-kit/terms).
+
 ### Music from Telegram
 
 **Linux only.** To add music from Telegram Saved Messages or another chat:

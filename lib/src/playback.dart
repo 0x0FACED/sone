@@ -167,6 +167,32 @@ final class PlaybackController {
     );
   }
 
+  /// Captures the actual play order, including entries before the selection.
+  ({List<Track> tracks, int index, Duration position}) snapshotQueue() => (
+    tracks: [for (final entry in _queue) entry.track],
+    index: _index,
+    position: state.position,
+  );
+
+  /// Restores the supplied order without reshuffling or playing audio.
+  Future<void> restoreQueue(
+    List<PlayableTrack> queue, {
+    required int index,
+    required Duration position,
+  }) async {
+    if (_disposed) return;
+    RangeError.checkValidIndex(index, queue);
+    _queue = List.of(queue);
+    final restoring = _select(index, PlaybackStatus.paused, queueChanged: true);
+    final session = _session;
+    await restoring;
+    if (_isCurrent(session) &&
+        state.status == PlaybackStatus.paused &&
+        position > Duration.zero) {
+      await seek(position);
+    }
+  }
+
   /// Adds to the actual playback order. An empty queue selects the entry
   /// without fetching media until playback is requested.
   Future<void> addToQueue(PlayableTrack entry, {bool playNext = false}) async {
@@ -238,26 +264,35 @@ final class PlaybackController {
     }
   }
 
-  /// Replaces metadata on matching queued/current tracks without interrupting playback.
-  void refreshTrackMetadata(Track updated) {
+  /// Replaces metadata without interrupting playback or changing order.
+  void refreshTrackMetadata(Track updated) =>
+      _refreshMetadata(updated: updated);
+
+  void refreshQueueMetadata(Map<Object, Track> updates) {
+    if (updates.isNotEmpty) _refreshMetadata(updates: updates);
+  }
+
+  void _refreshMetadata({Track? updated, Map<Object, Track>? updates}) {
     if (_disposed) return;
+    final identity = updated?.identity;
     var changed = false;
+    Track? current;
     for (var i = 0; i < _queue.length; i++) {
       final entry = _queue[i];
-      if (entry.track.identity == updated.identity) {
-        _queue[i] = PlayableTrack(updated, entry.localPath);
-        changed = true;
-      }
+      final key = entry.track.identity;
+      final next = updates?[key] ?? (key == identity ? updated : null);
+      if (next == null || identical(entry.track, next)) continue;
+      _queue[i] = PlayableTrack(next, entry.localPath);
+      if (i == _index) current = next;
+      changed = true;
     }
-    if (!changed) return;
-    final current = state.track;
-    _publish(
-      replaceTrack: current != null && current.identity == updated.identity,
-      track: current != null && current.identity == updated.identity
-          ? updated
-          : current,
-      upcoming: _upcoming(),
-    );
+    if (changed) {
+      _publish(
+        replaceTrack: current != null,
+        track: current,
+        upcoming: _upcoming(),
+      );
+    }
   }
 
   /// Shuffles the unplayed suffix while preserving the track and history.

@@ -4,6 +4,7 @@ import 'dart:math' show Random;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart' show Locale;
 
+import '../artist_parser.dart';
 import '../library.dart';
 import '../local/local_library.dart';
 import '../playback.dart';
@@ -31,26 +32,57 @@ typedef _TrackId = Object;
 
 @immutable
 final class ShellTrack {
-  ShellTrack._(
+  factory ShellTrack._(
+    Track track, {
+    required String album,
+    required String source,
+    String? sourceTitle,
+    int? artwork,
+  }) {
+    final artists = track.effectiveArtists;
+    final albumArtist = track.effectiveAlbumArtist;
+    return ShellTrack._raw(
+      track,
+      album: album,
+      source: source,
+      sourceTitle: sourceTitle,
+      artwork: artwork,
+      artists: artists,
+      artistKeys: Set.unmodifiable({
+        for (final name in artists) normalizeArtistKey(name),
+      }),
+      albumArtist: albumArtist,
+      albumKey:
+          '${normalizeArtistKey(albumArtist)}\u0000${album.trim().toLowerCase()}',
+    );
+  }
+
+  ShellTrack._raw(
     this._track, {
     required this.album,
     required this.source,
     this.sourceTitle,
     this.artwork,
+    required this.artists,
+    required this.artistKeys,
+    required this.albumArtist,
+    required this.albumKey,
   }) : id = _track.identity;
 
   final Track _track;
   final String album, source;
   final String? sourceTitle;
   final int? artwork;
+  final List<String> artists;
+  final Set<String> artistKeys;
+  final String albumArtist;
+  final String albumKey;
 
   final Object id;
   String get title => _track.title;
   String get artist => _track.artist;
   Duration get duration => _track.duration;
   String? get localPath => _track.localPath;
-
-  String get albumKey => '$artist\u0000$album';
 
   String get storageKey =>
       _track.localPath ?? '${_track.chatId}:${_track.messageId}';
@@ -86,6 +118,7 @@ final class ShellController extends ChangeNotifier {
       _playlists['focus'] = {
         for (final index in [1, 3, 5, 7, 8]) _tracks[index].id,
       };
+      _indexGroupTitles();
       _run(_seedDemo());
     }
     _rebuildLibrary(notify: false);
@@ -110,9 +143,12 @@ final class ShellController extends ChangeNotifier {
   List<Track> _localCatalog = const [];
   Set<String> _localTrackPaths = const {};
   List<LocalFolder> _localFolders = const [];
+  Set<String> _localFavoritePaths = const {};
   List<UserPlaylist> _localPlaylists = const [];
   List<DuplicateGroup> _localDuplicateGroups = const [];
   final _sourceTitles = <String, String>{};
+  final _albumTitles = <String, String>{};
+  final _artistTitles = <String, String>{};
   List<String> _sources = const [];
   SourceChat? _source;
   final _favorites = <_TrackId, ShellTrack>{};
@@ -155,13 +191,19 @@ final class ShellController extends ChangeNotifier {
   List<ShellTrack> get visibleTracks => _visible;
   List<ShellTrack> get allTracks => List.unmodifiable(_tracks);
 
+  String? albumTitle(String key) => _albumTitles[key];
+  String? artistTitle(String key) => _artistTitles[key];
+
   List<ShellTrack> tracksInGroup(
     LibrarySection section,
     String value,
   ) => _groupTracks.putIfAbsent((section, value), () {
     final filtered = switch (section) {
       LibrarySection.album => _tracks.where((track) => track.albumKey == value),
-      LibrarySection.artist => _tracks.where((track) => track.artist == value),
+      LibrarySection.artist =>
+        value.isEmpty
+            ? _tracks.where((track) => track.artists.isEmpty)
+            : _tracks.where((track) => track.artistKeys.contains(value)),
       _ => throw ArgumentError.value(section, 'section', 'Not a track group'),
     };
     return List.unmodifiable(filtered);
@@ -471,6 +513,12 @@ final class ShellController extends ChangeNotifier {
   /// Real source titles are literal text; demo keys are localized in the view.
   String? sourceTitle(String source) => _sourceTitles[source];
 
+  bool isTransferredSource(String source) {
+    final folder = localFolderForSource(source);
+    return folder != null &&
+        _localLibrary?.isTransferredFolder(folder.path) == true;
+  }
+
   void setScope(LibrarySection section, [String? value]) {
     if (_section == section && _sectionValue == value) return;
     _section = section;
@@ -499,12 +547,69 @@ final class ShellController extends ChangeNotifier {
     notifyListeners();
   }
 
-  bool isFavorite(ShellTrack track) => _favorites.containsKey(track.id);
+  bool isFavorite(ShellTrack track) =>
+      _favorites.containsKey(track.id) ||
+      _localFavoritePaths.contains(track.localPath);
 
   void toggleFavorite(ShellTrack track) {
+    final path = track.localPath;
+    final local = _localLibrary;
+    if (!demo && path != null && local != null) {
+      local.setFavorite(path, !isFavorite(track));
+      return;
+    }
     if (_favorites.remove(track.id) == null) _favorites[track.id] = track;
     if (_section == LibrarySection.favorites) _refreshVisible();
     notifyListeners();
+  }
+
+  Stream<List<int>> exportLocalLibrary() {
+    final queue = _playback.snapshotQueue();
+    return _localLibrary!.exportLibrary(
+      queue: [for (final track in queue.tracks) track.localPath ?? ''],
+      queueIndex: queue.index < 0 ? null : queue.index,
+      positionMs: queue.position.inMilliseconds,
+    );
+  }
+
+  Future<void> importLocalLibrary(
+    Stream<List<int>> data,
+    bool Function() isCancelled,
+  ) async {
+    final local = _localLibrary!;
+    final imported = await local.importLibrary(data, isCancelled: isCancelled);
+    if (_disposed || isCancelled()) return;
+    final queue = <PlayableTrack>[];
+    var selected = 0;
+    for (var i = 0; i < imported.queue.length; i++) {
+      final track = local.trackForPath(imported.queue[i]);
+      if (track == null) continue;
+      if (i == imported.queueIndex) selected = queue.length;
+      queue.add(_playable(_project(track)));
+    }
+    if (queue.isEmpty) {
+      final touched = imported.touchedTracks.toSet();
+      final updates = <Object, Track>{};
+      for (final entry in _playback.snapshotQueue().tracks) {
+        final path = entry.localPath;
+        if (path == null || !touched.contains(path)) continue;
+        if (local.trackForPath(path) case final track?) {
+          updates[track.identity] = track;
+        }
+      }
+      _playback.refreshQueueMetadata(updates);
+      return;
+    }
+    _activePlaylistId = null;
+    // Audio-engine failures surface in the player, not as a failed transfer
+    // after the catalog and media have already been committed.
+    _run(
+      _playback.restoreQueue(
+        queue,
+        index: selected,
+        position: Duration(milliseconds: imported.positionMs),
+      ),
+    );
   }
 
   void addToPlaylist(String playlist, ShellTrack track) =>
@@ -638,6 +743,7 @@ final class ShellController extends ChangeNotifier {
 
     final nextFolders = local?.folders ?? const <LocalFolder>[];
     final nextLocalCatalog = local?.tracks ?? const <Track>[];
+    final nextLocalFavorites = local?.favoritePaths ?? const <String>{};
     final nextPlaylists = local?.userPlaylists ?? const <UserPlaylist>[];
     final nextDuplicates =
         local?.pendingDuplicateGroups ?? const <DuplicateGroup>[];
@@ -651,6 +757,10 @@ final class ShellController extends ChangeNotifier {
 
     final foldersChanged = !_sameFolders(_localFolders, nextFolders);
     final localTracksChanged = !identical(nextLocalCatalog, _localCatalog);
+    final favoritesChanged = !setEquals(
+      nextLocalFavorites,
+      _localFavoritePaths,
+    );
     final playlistsChanged = !identical(nextPlaylists, _localPlaylists);
     final duplicatesChanged = !identical(nextDuplicates, _localDuplicateGroups);
     final telegramTracksChanged = !identical(
@@ -665,6 +775,11 @@ final class ShellController extends ChangeNotifier {
         !playlistsChanged &&
         !duplicatesChanged &&
         !telegramTracksChanged) {
+      if (favoritesChanged) {
+        _localFavoritePaths = nextLocalFavorites;
+        if (_section == LibrarySection.favorites) _refreshVisible();
+        if (notify) notifyListeners();
+      }
       return;
     }
 
@@ -675,6 +790,7 @@ final class ShellController extends ChangeNotifier {
 
     _localFolders = nextFolders;
     _localCatalog = nextLocalCatalog;
+    _localFavoritePaths = nextLocalFavorites;
     if (localTracksChanged) {
       _localTrackPaths = {
         for (final track in nextLocalCatalog)
@@ -710,10 +826,31 @@ final class ShellController extends ChangeNotifier {
       for (final track in _localCatalog) _project(track),
       for (final track in _telegramCatalog) _project(track),
     ];
+    _indexGroupTitles();
     _groupTracks.clear();
     _refreshVisible();
     if (sessionReset) _readPlayback(_playback.state);
     if (notify) notifyListeners();
+  }
+
+  void _indexGroupTitles() {
+    _albumTitles.clear();
+    _artistTitles.clear();
+    for (final track in _tracks) {
+      if (track.album.isNotEmpty) {
+        _albumTitles[track.albumKey] = preferredArtistLabel(
+          _albumTitles[track.albumKey] ?? '',
+          track.album,
+        );
+      }
+      for (final name in track.artists) {
+        final key = normalizeArtistKey(name);
+        _artistTitles[key] = preferredArtistLabel(
+          _artistTitles[key] ?? '',
+          name,
+        );
+      }
+    }
   }
 
   static bool _sameFolders(List<LocalFolder> a, List<LocalFolder> b) {
@@ -797,7 +934,12 @@ final class ShellController extends ChangeNotifier {
     }
     final filtered = switch (_section) {
       LibrarySection.library => _matchingTracks(_query),
-      LibrarySection.favorites => _favorites.values,
+      LibrarySection.favorites => [
+        ..._favorites.values,
+        if (_localLibrary case final local?)
+          for (final path in _localFavoritePaths)
+            if (local.trackForPath(path) case final track?) _project(track),
+      ],
       LibrarySection.source => _tracks.where((track) => track.source == value),
       LibrarySection.playlist =>
         value == null ? const <ShellTrack>[] : playlistTracks(value),
@@ -814,8 +956,9 @@ final class ShellController extends ChangeNotifier {
     if (normalized.isEmpty) return _tracks;
     final terms = normalized.split(_wordSeparator);
     return _tracks.where((track) {
-      final search = '${track.title} ${track.artist} ${track.album}'
-          .toLowerCase();
+      final search =
+          '${track.title} ${track.artist} ${track.albumArtist} ${track.album}'
+              .toLowerCase();
       return terms.every(search.contains);
     });
   }

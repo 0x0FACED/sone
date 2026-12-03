@@ -743,8 +743,8 @@ final class _SourcePickerState extends State<_SourcePicker> {
   }
 }
 
-final class SyncNotice extends StatelessWidget {
-  const SyncNotice({required this.session, super.key});
+final class TelegramSyncError extends StatelessWidget {
+  const TelegramSyncError({required this.session, super.key});
 
   final MusicSession session;
 
@@ -752,8 +752,9 @@ final class SyncNotice extends StatelessWidget {
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: session,
     builder: (context, _) {
-      final syncing = session.syncing;
-      if (!syncing && !session.syncFailed) return const SizedBox.shrink();
+      if (!session.syncFailed || session.syncing) {
+        return const SizedBox.shrink();
+      }
       final l10n = AppLocalizations.of(context);
       return SoneSurface(
         color: SonePalette.elevated,
@@ -763,24 +764,17 @@ final class SyncNotice extends StatelessWidget {
           child: Row(
             spacing: SoneSpace.sm,
             children: [
-              if (syncing)
-                const _PendingIcon()
-              else
-                const Icon(Icons.error_outline_rounded, size: 18),
+              const Icon(Icons.error_outline_rounded, size: 18),
               Expanded(
                 child: Semantics(
                   liveRegion: true,
-                  child: Text(
-                    syncing ? l10n.syncingTelegram : l10n.syncFailed,
-                    style: SoneType.metadata,
-                  ),
+                  child: Text(l10n.syncFailed, style: SoneType.metadata),
                 ),
               ),
-              if (!syncing)
-                TextButton(
-                  onPressed: () => unawaited(session.sync()),
-                  child: Text(l10n.tryAgain),
-                ),
+              TextButton(
+                onPressed: () => unawaited(session.sync()),
+                child: Text(l10n.tryAgain),
+              ),
             ],
           ),
         ),

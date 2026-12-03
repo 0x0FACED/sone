@@ -8,6 +8,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 
 import '../../l10n/generated/app_localizations.dart';
+import '../artist_parser.dart';
 import 'artwork.dart';
 import 'components.dart';
 import 'design.dart';
@@ -472,19 +473,39 @@ class _LibraryViewState extends State<LibraryView> {
     if (!identical(tracks, _groupedTracks) || mode != _groupedMode) {
       final albums = mode == CollectionMode.albums;
       final groups = <String, _TrackGroup>{};
-      for (final track in tracks) {
-        final key = albums ? track.albumKey : track.artist;
+      void addToGroup(
+        String key,
+        String title,
+        String? artist,
+        ShellTrack track,
+      ) {
         final group = groups.putIfAbsent(
           key,
-          () => _TrackGroup(
-            key,
-            albums ? track.album : track.artist,
-            albums ? track.artist : null,
-          ),
+          () => _TrackGroup(key, title, artist),
         );
         group.count++;
         group.artwork ??= track.artwork;
         group.artworkPath ??= track.localPath;
+      }
+
+      for (final track in tracks) {
+        if (albums) {
+          addToGroup(
+            track.albumKey,
+            widget.model.albumTitle(track.albumKey) ?? track.album,
+            track.albumArtist,
+            track,
+          );
+          continue;
+        }
+        if (track.artists.isEmpty) {
+          addToGroup('', '', null, track);
+          continue;
+        }
+        for (final name in track.artists) {
+          final key = normalizeArtistKey(name);
+          addToGroup(key, widget.model.artistTitle(key) ?? name, null, track);
+        }
       }
       _groupedTracks = tracks;
       _groupedMode = mode;
@@ -618,7 +639,7 @@ class _LibraryViewState extends State<LibraryView> {
         final topFadeHeight = compact ? 64.0 : 28.0;
         // The phone keeps the same bottom wash with or without the mini player,
         // so the list end never jumps in height.
-        final bottomFadeHeight = compact ? 96.0 : 34.0;
+        final bottomFadeHeight = compact ? 48.0 : 34.0;
         final scrollBody = NotificationListener<ScrollNotification>(
           onNotification: (notification) {
             if (notification is ScrollUpdateNotification) {
@@ -2007,7 +2028,11 @@ class _GroupGrid extends StatelessWidget {
           final group = groups[index];
           final artist = group.artist;
           return SoneTapCard(
-            key: ValueKey(group.key),
+            key: ValueKey(
+              albums
+                  ? '${group.artist ?? ''}\u0000${group.title}'
+                  : group.title,
+            ),
             color: SonePalette.elevated,
             pressedScale: 0.97,
             onTap: () => onOpen(group),

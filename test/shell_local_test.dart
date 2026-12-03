@@ -22,8 +22,66 @@ import 'package:sone/src/shell/player_view.dart';
 import 'package:sone/src/shell/playlist_view.dart';
 import 'package:sone/src/shell/search_view.dart';
 import 'package:sone/src/shell/workspace.dart';
+import 'package:sone/src/update/github_release.dart';
+import 'package:sone/src/update/update_controller.dart';
 
 void main() {
+  testWidgets('Scanning leaves the library header and search in place', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(360, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final dir = Directory.systemTemp.createTempSync('sone_scan_status_');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final music = Directory('${dir.path}/Music')..createSync();
+    File('${music.path}/signal.mp3').writeAsStringSync('audio');
+    late Completer<AudioMetadata> gate;
+    final local = LocalLibraryController.openSync(
+      databasePath: '${dir.path}/local.sqlite',
+      defaultFolders: [
+        LocalFolder(path: music.path, label: 'Music', addedAtMs: 0),
+      ],
+      readMetadata: (_) => gate.future,
+    );
+    final playback = PlaybackController(_FakeAudioEngine());
+    await tester.pumpWidget(SoneApp(playback: playback, localLibrary: local));
+    await tester.pumpAndSettle();
+    final search = find.byType(SoneSearchField);
+    final title = find.text('My Music');
+    final searchBefore = tester.getRect(search);
+    final titleBefore = tester.getRect(title);
+
+    await tester.runAsync(() async {
+      gate = Completer<AudioMetadata>();
+      final scan = local.rescan();
+      try {
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 220));
+        expect(tester.getRect(search), searchBefore);
+        expect(tester.getRect(title), titleBefore);
+        final notice = find.text('Scanning…');
+        expect(tester.getCenter(notice).dy, tester.getCenter(title).dy);
+      } finally {
+        gate.complete(
+          const AudioMetadata(
+            title: 'Signal',
+            artist: '',
+            album: '',
+            duration: Duration(seconds: 10),
+          ),
+        );
+        await scan.timeout(const Duration(seconds: 5));
+      }
+    });
+    await tester.pumpAndSettle();
+    expect(tester.getRect(search), searchBefore);
+    expect(find.text('Signal'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(local.close);
+  });
+
   testWidgets(
     'opens local library without Telegram blocking and plays local tracks',
     (tester) async {
@@ -1036,6 +1094,180 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pumpAndSettle();
       await tester.runAsync(() => local.close());
+    },
+  );
+
+  testWidgets(
+    'Artists tab groups featured tracks under each artist and Albums uses albumArtist',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final dir = Directory.systemTemp.createTempSync('sone_multi_artist_');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final music = Directory('${dir.path}/Music')..createSync();
+      final f1 = File('${music.path}/01.mp3')..writeAsStringSync('a');
+      final f2 = File('${music.path}/02.mp3')..writeAsStringSync('b');
+      File('${music.path}/03.mp3').writeAsStringSync('c');
+
+      final local = LocalLibraryController.openSync(
+        databasePath: '${dir.path}/local.sqlite',
+        defaultFolders: [
+          LocalFolder(path: music.path, label: 'Music', addedAtMs: 0),
+        ],
+        readMetadata: (path) async {
+          if (path == f1.path) {
+            return const AudioMetadata(
+              title: 'Solo Cut',
+              artist: 'Artist A',
+              album: 'Joint Album',
+              albumArtist: 'Artist A',
+              duration: Duration(seconds: 120),
+            );
+          }
+          if (path == f2.path) {
+            return const AudioMetadata(
+              title: 'Collab Cut',
+              artist: 'Artist A feat. Artist B',
+              album: 'Joint Album',
+              albumArtist: 'Artist A',
+              duration: Duration(seconds: 130),
+            );
+          }
+          return const AudioMetadata(
+            title: 'Guest Verse (ft. Artist C)',
+            artist: 'Artist B',
+            album: 'Other Album',
+            duration: Duration(seconds: 140),
+          );
+        },
+      );
+      final playback = PlaybackController(_FakeAudioEngine());
+      await tester.runAsync(local.rescan);
+      await tester.pumpWidget(SoneApp(playback: playback, localLibrary: local));
+      await tester.pumpAndSettle();
+
+      // Albums tab merges tracks sharing albumArtist into one album card.
+      await tester.tap(find.text('Albums'));
+      await tester.pumpAndSettle();
+      expect(find.text('Joint Album'), findsOneWidget);
+      expect(find.text('Other Album'), findsOneWidget);
+
+      // Artists tab splits credits without creating an "Artist A feat. Artist B" card.
+      await tester.tap(find.text('Artists'));
+      await tester.pumpAndSettle();
+      expect(find.text('Artist A feat. Artist B'), findsNothing);
+      expect(find.text('Artist A'), findsOneWidget);
+      expect(find.text('Artist B'), findsOneWidget);
+      expect(find.text('Artist C'), findsOneWidget);
+
+      // Opening Artist B shows both tracks while preserving the full display credit.
+      await tester.tap(find.text('Artist B'));
+      await tester.pumpAndSettle();
+      expect(find.text('Collab Cut'), findsOneWidget);
+      expect(find.text('Guest Verse (ft. Artist C)'), findsOneWidget);
+      expect(find.text('Artist A feat. Artist B'), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
+      await tester.runAsync(local.close);
+    },
+  );
+
+  testWidgets(
+    'Update section hides bar while checking and shows percentage and MB during APK download',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      const totalBytes = 10 * 1024 * 1024;
+      final checkGate = Completer<GitHubRelease?>();
+      final downloadGate = Completer<String>();
+      late ValueChanged<int> reportProgress;
+
+      final updates = UpdateController(
+        installedVersion: () async => '1.0.0',
+        latestRelease: () => checkGate.future,
+        openReleasePage: (_) async => true,
+        android: (
+          download: (asset, onProgress) {
+            reportProgress = onProgress;
+            return downloadGate.future;
+          },
+          install: (_, _) async => AndroidInstallResult.opened,
+        ),
+      );
+
+      final playback = PlaybackController(_FakeAudioEngine());
+      await tester.pumpWidget(
+        SoneApp(playback: playback, demo: true, updates: updates),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Settings'));
+      await tester.pump();
+      await tester.pump();
+      await tester.ensureVisible(find.text('About'));
+      await tester.pump();
+
+      // Checking updates shows status text and spinning refresh, without a progress bar.
+      expect(find.text('Checking GitHub for updates…'), findsOneWidget);
+      expect(find.byType(LinearProgressIndicator), findsNothing);
+      expect(find.byType(FractionallySizedBox), findsNothing);
+
+      final release = parseGitHubRelease({
+        'tag_name': 'v2.0.0',
+        'draft': false,
+        'prerelease': false,
+        'published_at': '2026-12-03T12:00:00Z',
+        'html_url': 'https://github.com/0x0FACED/sone/releases/tag/v2.0.0',
+        'assets': [
+          {
+            'name': 'sone-v2.0.0-android.apk',
+            'state': 'uploaded',
+            'size': totalBytes,
+            'digest':
+                'sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+            'browser_download_url':
+                'https://github.com/0x0FACED/sone/releases/download/v2.0.0/sone-v2.0.0-android.apk',
+          },
+        ],
+      });
+      checkGate.complete(release);
+      await tester.pumpAndSettle();
+
+      await tester.ensureVisible(find.text('Download APK'));
+      await tester.tap(find.text('Download APK'));
+      await tester.pump();
+
+      expect(find.text('Downloading and verifying the APK…'), findsOneWidget);
+      expect(find.text('0.0 / 10.0 MB'), findsOneWidget);
+      expect(find.text('0%'), findsOneWidget);
+      expect(find.byType(FractionallySizedBox), findsOneWidget);
+
+      reportProgress(totalBytes ~/ 2);
+      await tester.pumpAndSettle();
+      expect(find.text('5.0 / 10.0 MB'), findsOneWidget);
+      expect(find.text('50%'), findsOneWidget);
+      expect(
+        tester
+            .widget<FractionallySizedBox>(find.byType(FractionallySizedBox))
+            .widthFactor,
+        closeTo(0.5, 0.01),
+      );
+
+      downloadGate.complete('/tmp/sone.apk');
+      await tester.pumpAndSettle();
+      expect(find.text('Install update'), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
+      unawaited(playback.dispose());
+      await tester.pump();
     },
   );
 }

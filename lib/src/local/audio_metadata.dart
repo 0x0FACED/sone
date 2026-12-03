@@ -8,12 +8,16 @@ final class AudioMetadata {
     required this.artist,
     required this.album,
     required this.duration,
+    this.albumArtist = '',
+    this.artists = const [],
   });
 
   final String title;
   final String artist;
   final String album;
   final Duration duration;
+  final String albumArtist;
+  final List<String> artists;
 }
 
 const supportedAudioExtensions = <String>{
@@ -66,11 +70,17 @@ Future<AudioMetadata> readAudioMetadata(
     final title = _clean(parsed?.title ?? '');
     final artist = _clean(parsed?.artist ?? '');
     final album = _clean(parsed?.album ?? '');
+    final albumArtist = _clean(parsed?.albumArtist ?? '');
+    final artists = artist.isNotEmpty && parsed != null
+        ? parsed.artists
+        : const <String>[];
     final duration = parsed?.duration ?? Duration.zero;
     return AudioMetadata(
       title: title.isEmpty ? fallback.title : title,
       artist: artist.isEmpty ? fallback.artist : artist,
       album: album,
+      albumArtist: albumArtist,
+      artists: artists,
       duration: duration < Duration.zero ? Duration.zero : duration,
     );
   } catch (_) {
@@ -122,15 +132,39 @@ Future<Uint8List?> readAudioArtwork(String path) async {
 
 final class _ParsedTags {
   String title = '';
-  String artist = '';
+  final List<String> _artistParts = [];
   int _artistPriority = 0;
+  String albumArtist = '';
+  int _albumArtistPriority = 0;
+
+  String get artist => _artistParts.join(' / ');
+  List<String> get artists =>
+      _artistParts.length > 1 ? List.unmodifiable(_artistParts) : const [];
 
   void setArtist(String value, int priority) {
-    final cleaned = _clean(value);
-    if (cleaned.isNotEmpty && priority > _artistPriority) {
-      artist = cleaned;
+    final parts = _cleanParts(value);
+    if (parts.isEmpty) return;
+    if (priority > _artistPriority) {
+      _artistParts
+        ..clear()
+        ..addAll(parts);
       _artistPriority = priority;
+    } else if (priority == _artistPriority) {
+      for (final part in parts) {
+        if (!_artistParts.contains(part)) {
+          _artistParts.add(part);
+        }
+      }
     }
+  }
+
+  void setAlbumArtist(String value, int priority) {
+    final cleaned = _clean(value);
+    if (cleaned.isNotEmpty && priority > _albumArtistPriority) {
+      albumArtist = cleaned;
+      _albumArtistPriority = priority;
+    }
+    setArtist(value, 2);
   }
 
   String album = '';
@@ -190,11 +224,13 @@ _AudioFormat _detectAudioFormat(Uint8List head, String path) {
   return (title: stem, artist: '');
 }
 
-String _clean(String value) => value
+List<String> _cleanParts(String value) => value
     .split('\u0000')
     .map((part) => part.trim())
     .where((part) => part.isNotEmpty)
-    .join(' / ');
+    .toList(growable: false);
+
+String _clean(String value) => _cleanParts(value).join(' / ');
 
 // A track performer wins over album-level attribution, then explicit author.
 // Composer alone is not evidence that the composer performs the recording.
@@ -206,13 +242,13 @@ void _readNamedTag(String key, String value, _ParsedTags out) {
     case 'TITLE':
       if (out.title.isEmpty) out.title = text;
     case 'ARTIST' || 'ARTISTS':
-      out.setArtist(text, 4);
+      out.setArtist(value, 4);
     case 'PERFORMER':
-      out.setArtist(text, 3);
+      out.setArtist(value, 3);
     case 'ALBUMARTIST' || 'ALBUMARTISTS':
-      out.setArtist(text, 2);
+      out.setAlbumArtist(value, 2);
     case 'AUTHOR':
-      out.setArtist(text, 1);
+      out.setArtist(value, 1);
     case 'ALBUM':
       if (out.album.isEmpty) out.album = text;
   }
@@ -268,7 +304,7 @@ Future<_ParsedTags> _parseMp3(
     final tail = await _readSlice(handle, fileLength - 128, 128);
     if (_startsWithAscii(tail, 0, 'TAG') && tail.length == 128) {
       if (tags.title.isEmpty) tags.title = _decodeLatin1(tail, 3, 30);
-      if (tags.artist.isEmpty) tags.artist = _decodeLatin1(tail, 33, 30);
+      if (tags.artist.isEmpty) tags.setArtist(_decodeLatin1(tail, 33, 30), 1);
       if (tags.album.isEmpty) tags.album = _decodeLatin1(tail, 63, 30);
     }
   }
@@ -356,7 +392,7 @@ void _readId3v2Frames(
       case 'TPE1' || 'TP1':
         out.setArtist(_decodeId3Text(payload), 4);
       case 'TPE2' || 'TP2':
-        out.setArtist(_decodeId3Text(payload), 2);
+        out.setAlbumArtist(_decodeId3Text(payload), 2);
       case 'TALB' || 'TAL':
         final text = _clean(_decodeId3Text(payload));
         if (out.album.isEmpty) out.album = text;

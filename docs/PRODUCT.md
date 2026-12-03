@@ -4,7 +4,7 @@
 A native-feeling music player for listening to audio stored in Telegram chats, bots, channels and Saved Messages. Telegram is a source, not the user interface. No mandatory custom server or separate upload workflow.
 
 ## Initial target
-Linux desktop first (including Wayland). Desktop keyboard and mouse interactions are first-class. Android, Windows and macOS are future targets, not MVP acceptance requirements.
+Linux desktop first (including Wayland). Desktop keyboard and mouse interactions are first-class. Android also plays local music and can send its library to Linux. Telegram integration is Linux-only.
 
 ## Primary journey
 1. Sign in to a Telegram user account.
@@ -21,9 +21,10 @@ Linux desktop first (including Wayland). Desktop keyboard and mouse interactions
 - Persistent queue, favorites and local playlists; previous/next, volume, seek, shuffle and repeat.
 - On-demand download, bounded disk cache, prefetch upcoming tracks, cancellation and error/retry UX.
 - Linux media integration; settings, sign out and clear local data.
+- Explicit one-way LAN transfer of an Android local library to a Linux, Windows or macOS desktop via a temporary QR code. Preserve receiver-only media; replace metadata, custom art and favorites on exact matches, and update previously imported playlists in place.
 
 ## Not MVP
-True streaming by byte range, crossfade, gapless, EQ, lyrics, Last.fm, cross-device sync, other music sources and mobile releases. No music download scraping, recommendation service or social feed. (Opt-in/configurable cover art lookup from open music catalogs for tracks without embedded artwork is cached locally on disk.)
+True streaming by byte range, crossfade, gapless, EQ, lyrics, Last.fm, continuous or bidirectional cross-device sync and other music sources. No music download scraping, recommendation service or social feed. (Opt-in/configurable cover art lookup from open music catalogs for tracks without embedded artwork is cached locally on disk.)
 
 ## Future: discovery and import
 Keep external discovery separate from the local library filter. A dedicated

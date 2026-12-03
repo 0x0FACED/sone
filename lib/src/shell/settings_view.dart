@@ -1,8 +1,10 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../../l10n/generated/app_localizations.dart';
+import '../library.dart';
 import '../local/local_library.dart';
 import '../session/session.dart';
 import '../update/github_release.dart';
@@ -12,6 +14,7 @@ import 'connection_view.dart';
 import 'design.dart';
 import 'local_sources_view.dart';
 import 'model.dart';
+import 'transfer_dialog.dart';
 
 final class SettingsView extends StatefulWidget {
   const SettingsView({
@@ -77,6 +80,11 @@ final class _SettingsViewState extends State<SettingsView> {
     final compact = widget.compact;
     final pad = compact ? SoneSpace.lg : SoneSpace.xl;
     final local = widget.localLibrary;
+    final receiveTransfer =
+        defaultTargetPlatform == TargetPlatform.linux ||
+        defaultTargetPlatform == TargetPlatform.windows ||
+        defaultTargetPlatform == TargetPlatform.macOS;
+    final sendTransfer = defaultTargetPlatform == TargetPlatform.android;
     final tg = widget.session;
     final telegramReady = tg != null && tg.stage == SessionStage.ready;
     final telegramSigningOut = tg?.stage == SessionStage.signingOut;
@@ -85,16 +93,17 @@ final class _SettingsViewState extends State<SettingsView> {
         tg?.problem == SessionProblem.signOut;
     final selectedChat = tg?.selectedChat;
     final localeCode = model.localeOverride.value?.languageCode;
+    final ambient = model.ambientArtwork.value;
 
     final bottomPad = pad + (compact && model.miniPlayerVisible ? 92.0 : 0.0);
 
     return SingleChildScrollView(
       padding: EdgeInsets.fromLTRB(pad, pad, pad, bottomPad),
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 680),
+        constraints: const BoxConstraints(maxWidth: 660),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
-          spacing: SoneSpace.lg,
+          spacing: SoneSpace.xl,
           children: [
             Semantics(
               header: true,
@@ -106,296 +115,223 @@ final class _SettingsViewState extends State<SettingsView> {
               ),
             ),
             if (local != null)
-              _SettingsSection(
+              _SettingsGroup(
                 title: l10n.localFoldersSection,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  spacing: SoneSpace.sm,
-                  children: [
-                    if (local.folders.isEmpty)
-                      Text(l10n.noLocalFolders, style: SoneType.metadata)
-                    else
-                      for (final folder in local.folders)
-                        Row(
-                          spacing: SoneSpace.sm,
-                          children: [
-                            const Icon(
-                              Icons.folder_outlined,
-                              size: 18,
-                              color: SonePalette.muted,
-                            ),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    folder.label,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: SoneType.title,
-                                  ),
-                                  Text(
-                                    folder.path,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: SoneType.caption,
-                                  ),
-                                ],
-                              ),
-                            ),
-                            SoneIconButton(
-                              icon: Icons.delete_outline_rounded,
-                              tooltip: l10n.removeFolder,
-                              size: 36,
-                              iconSize: 18,
-                              onPressed: () =>
-                                  unawaited(local.removeFolder(folder.path)),
-                            ),
-                          ],
-                        ),
-                    const SizedBox(height: SoneSpace.xs),
-                    Wrap(
-                      spacing: SoneSpace.sm,
-                      runSpacing: SoneSpace.xs,
-                      children: [
-                        TextButton.icon(
-                          onPressed: () =>
-                              showAddLocalFolderDialog(context, local),
-                          icon: const Icon(
-                            Icons.create_new_folder_outlined,
-                            size: 18,
-                          ),
-                          label: Text(l10n.addFolder),
-                        ),
-                        if (local.folders.isNotEmpty)
-                          TextButton.icon(
-                            onPressed: local.scanning ? null : local.rescan,
-                            icon: const Icon(Icons.refresh_rounded, size: 18),
-                            label: Text(l10n.rescanFolders),
-                          ),
-                      ],
-                    ),
-                    LocalSyncNotice(localLibrary: local),
-                  ],
-                ),
-              ),
-            _SettingsSection(
-              title: l10n.artworkSection,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                spacing: SoneSpace.md,
                 children: [
-                  if (local != null) ...[
-                    Row(
-                      spacing: SoneSpace.md,
-                      children: [
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            spacing: SoneSpace.xs,
-                            children: [
-                              Text(
-                                l10n.fetchMissingArtwork,
-                                style: SoneType.body,
+                  if (local.folders.isEmpty)
+                    _SettingRow(
+                      icon: Icons.folder_off_outlined,
+                      title: l10n.noLocalFolders,
+                      mutedTitle: true,
+                    )
+                  else
+                    for (final folder in local.folders)
+                      _SettingRow(
+                        icon: local.isTransferredFolder(folder.path)
+                            ? Icons.phonelink_setup_rounded
+                            : Icons.folder_outlined,
+                        title: local.isTransferredFolder(folder.path)
+                            ? l10n.transferredMusic
+                            : folder.label,
+                        subtitle: folder.path,
+                        subtitleMaxLines: 1,
+                        trailing: local.isTransferredFolder(folder.path)
+                            ? null
+                            : SoneIconButton(
+                                icon: Icons.delete_outline_rounded,
+                                tooltip: l10n.removeFolder,
+                                size: 36,
+                                iconSize: 18,
+                                onPressed: () =>
+                                    unawaited(local.removeFolder(folder.path)),
                               ),
-                              Text(
-                                l10n.fetchMissingArtworkHint,
-                                style: SoneType.caption,
-                              ),
-                            ],
-                          ),
-                        ),
-                        Switch(
-                          value: local.remoteArtworkEnabled,
-                          onChanged: (value) =>
-                              unawaited(local.setRemoteArtworkEnabled(value)),
-                        ),
-                      ],
-                    ),
-                    const Divider(color: SonePalette.border, height: 1),
-                  ],
-                  Row(
-                    spacing: SoneSpace.md,
+                      ),
+                  _ActionStrip(
                     children: [
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          spacing: SoneSpace.xs,
-                          children: [
-                            Text(l10n.ambientArtwork, style: SoneType.body),
-                            Text(
-                              l10n.ambientArtworkHint,
-                              style: SoneType.caption,
-                            ),
-                          ],
+                      _ActionChipButton(
+                        icon: Icons.create_new_folder_outlined,
+                        label: l10n.addFolder,
+                        onPressed: () =>
+                            showAddLocalFolderDialog(context, local),
+                      ),
+                      if (local.folders.isNotEmpty)
+                        _ActionChipButton(
+                          icon: Icons.refresh_rounded,
+                          label: local.scanning
+                              ? l10n.scanningFolders
+                              : l10n.rescanFolders,
+                          spinning: local.scanning,
+                          onPressed: local.scanning ? null : local.rescan,
                         ),
-                      ),
-                      Switch(
-                        key: const ValueKey('ambient-artwork-switch'),
-                        value: model.ambientArtwork.value.enabled,
-                        onChanged: (value) =>
-                            model.setAmbientArtwork(enabled: value),
-                      ),
                     ],
                   ),
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      _AmbientCheckRow(
-                        checkboxKey: const ValueKey('ambient-check-main'),
-                        label: l10n.ambientArtworkMain,
-                        value: model.ambientArtwork.value.onMain,
-                        enabled: model.ambientArtwork.value.enabled,
-                        onChanged: (value) =>
-                            model.setAmbientArtwork(onMain: value),
+                  if (local.error != null)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(
+                        SoneSpace.lg,
+                        0,
+                        SoneSpace.lg,
+                        SoneSpace.md,
                       ),
-                      _AmbientCheckRow(
-                        checkboxKey: const ValueKey('ambient-check-mini'),
-                        label: l10n.ambientArtworkMiniPlayer,
-                        value: model.ambientArtwork.value.inMiniPlayer,
-                        enabled: model.ambientArtwork.value.enabled,
-                        onChanged: (value) =>
-                            model.setAmbientArtwork(inMiniPlayer: value),
-                      ),
-                      _AmbientCheckRow(
-                        checkboxKey: const ValueKey('ambient-check-player'),
-                        label: l10n.ambientArtworkPlayer,
-                        value: model.ambientArtwork.value.inPlayer,
-                        enabled: model.ambientArtwork.value.enabled,
-                        onChanged: (value) =>
-                            model.setAmbientArtwork(inPlayer: value),
-                      ),
-                    ],
+                      child: LocalScanError(localLibrary: local),
+                    ),
+                ],
+              ),
+            if (local != null &&
+                !model.demo &&
+                (receiveTransfer || sendTransfer))
+              _SettingsGroup(
+                title: l10n.transferSection,
+                children: [
+                  _NavigationRow(
+                    icon: receiveTransfer
+                        ? Icons.qr_code_rounded
+                        : Icons.qr_code_scanner_rounded,
+                    accentIcon: true,
+                    title: receiveTransfer
+                        ? l10n.transferReceiveTitle
+                        : l10n.transferSendTitle,
+                    subtitle: receiveTransfer
+                        ? l10n.transferReceivePrompt
+                        : l10n.transferScanPrompt,
+                    onTap: () => showLibraryTransferDialog(
+                      context,
+                      receive: receiveTransfer,
+                      exportLibrary: model.exportLocalLibrary,
+                      importLibrary: model.importLocalLibrary,
+                    ),
                   ),
                 ],
               ),
+            _SettingsGroup(
+              title: l10n.artworkSection,
+              children: [
+                if (local != null)
+                  _SwitchRow(
+                    icon: Icons.image_search_outlined,
+                    title: l10n.fetchMissingArtwork,
+                    subtitle: l10n.fetchMissingArtworkHint,
+                    value: local.remoteArtworkEnabled,
+                    onChanged: (value) =>
+                        unawaited(local.setRemoteArtworkEnabled(value)),
+                  ),
+                _SwitchRow(
+                  icon: Icons.blur_on_rounded,
+                  title: l10n.ambientArtwork,
+                  subtitle: l10n.ambientArtworkHint,
+                  switchKey: const ValueKey('ambient-artwork-switch'),
+                  value: ambient.enabled,
+                  onChanged: (value) => model.setAmbientArtwork(enabled: value),
+                ),
+                _AmbientTargetsPanel(
+                  enabled: ambient.enabled,
+                  children: [
+                    _AmbientCheckRow(
+                      checkboxKey: const ValueKey('ambient-check-main'),
+                      label: l10n.ambientArtworkMain,
+                      value: ambient.onMain,
+                      enabled: ambient.enabled,
+                      onChanged: (value) =>
+                          model.setAmbientArtwork(onMain: value),
+                    ),
+                    _AmbientCheckRow(
+                      checkboxKey: const ValueKey('ambient-check-mini'),
+                      label: l10n.ambientArtworkMiniPlayer,
+                      value: ambient.inMiniPlayer,
+                      enabled: ambient.enabled,
+                      onChanged: (value) =>
+                          model.setAmbientArtwork(inMiniPlayer: value),
+                    ),
+                    _AmbientCheckRow(
+                      checkboxKey: const ValueKey('ambient-check-player'),
+                      label: l10n.ambientArtworkPlayer,
+                      value: ambient.inPlayer,
+                      enabled: ambient.enabled,
+                      onChanged: (value) =>
+                          model.setAmbientArtwork(inPlayer: value),
+                    ),
+                  ],
+                ),
+              ],
             ),
             if (tg != null)
-              _SettingsSection(
+              _SettingsGroup(
                 title: l10n.telegramSection,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  spacing: SoneSpace.sm,
-                  children: [
-                    Semantics(
-                      liveRegion: true,
-                      child: Text(
-                        switch (tg.stage) {
-                          SessionStage.ready when selectedChat != null =>
-                            '${l10n.telegramConnected} · ${selectedChat.isSavedMessages ? l10n.savedMessages : selectedChat.title}',
-                          SessionStage.ready => l10n.telegramConnected,
-                          SessionStage.signingOut => l10n.telegramSigningOut,
-                          SessionStage.failed when telegramSignOutFailed =>
-                            l10n.telegramSignOutFailed,
-                          _ => l10n.telegramNotConnected,
-                        },
-                        style: telegramSignOutFailed
-                            ? SoneType.metadata.copyWith(
-                                color: Theme.of(context).colorScheme.error,
-                              )
-                            : SoneType.metadata,
-                      ),
-                    ),
-                    if (tg.errorCode case final code?
-                        when telegramSignOutFailed)
-                      Text(
-                        l10n.telegramErrorCode(code),
-                        style: SoneType.caption,
-                      ),
-                    if (!telegramSigningOut && !telegramSignOutFailed)
-                      Text(
-                        telegramReady
-                            ? '${l10n.telegramApiCredentialsReuse} ${l10n.telegramApiCredentialsRequireSignOut}'
-                            : l10n.telegramApiCredentialsReuse,
-                        style: SoneType.caption,
-                      ),
-                    Wrap(
-                      spacing: SoneSpace.sm,
-                      runSpacing: SoneSpace.xs,
-                      children: [
-                        if (telegramReady) ...[
-                          TextButton.icon(
-                            onPressed: () => showTelegramSources(context, tg),
-                            icon: const Icon(Icons.forum_outlined, size: 18),
-                            label: Text(l10n.chooseTelegramChat),
-                          ),
-                          if (selectedChat != null)
-                            TextButton.icon(
-                              onPressed: tg.syncing ? null : tg.sync,
-                              icon: const Icon(Icons.sync_rounded, size: 18),
-                              label: Text(l10n.syncLibrary),
-                            ),
-                        ],
-                        if (telegramReady || telegramSigningOut)
-                          TextButton.icon(
-                            onPressed: telegramSigningOut
-                                ? null
-                                : () => _confirmTelegramSignOut(context, tg),
-                            icon: const Icon(Icons.logout_rounded, size: 18),
-                            label: Text(l10n.telegramSignOut),
-                          )
-                        else ...[
-                          TextButton.icon(
-                            onPressed: () =>
-                                showTelegramConnectDialog(context, tg),
-                            icon: const Icon(
-                              Icons.chat_bubble_outline_rounded,
-                              size: 18,
-                            ),
-                            label: Text(
-                              telegramSignOutFailed
-                                  ? l10n.telegramReconnect
-                                  : l10n.connectTelegram,
-                            ),
-                          ),
-                          if (!telegramSignOutFailed)
-                            TextButton.icon(
-                              onPressed: () => showTelegramConnectDialog(
-                                context,
-                                tg,
-                                replaceCredentials: true,
-                              ),
-                              icon: const Icon(Icons.key_outlined, size: 18),
-                              label: Text(l10n.changeApiCredentials),
-                            ),
-                        ],
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-            _SettingsSection(
-              title: l10n.languageSection,
-              child: Wrap(
-                spacing: SoneSpace.sm,
-                runSpacing: SoneSpace.xs,
                 children: [
-                  SoneFilterButton(
-                    label: l10n.languageSystem,
-                    selected: localeCode == null,
-                    compact: compact,
-                    onPressed: () => model.setLocaleOverride(null),
+                  _TelegramStatusRow(
+                    tg: tg,
+                    telegramReady: telegramReady,
+                    telegramSigningOut: telegramSigningOut,
+                    telegramSignOutFailed: telegramSignOutFailed,
+                    selectedChat: selectedChat,
                   ),
-                  SoneFilterButton(
-                    label: l10n.languageRussian,
-                    selected: localeCode == 'ru',
-                    compact: compact,
-                    onPressed: () =>
-                        model.setLocaleOverride(const Locale('ru')),
-                  ),
-                  SoneFilterButton(
-                    label: l10n.languageEnglish,
-                    selected: localeCode == 'en',
-                    compact: compact,
-                    onPressed: () =>
-                        model.setLocaleOverride(const Locale('en')),
+                  _ActionStrip(
+                    children: [
+                      if (telegramReady) ...[
+                        _ActionChipButton(
+                          icon: Icons.forum_outlined,
+                          label: l10n.chooseTelegramChat,
+                          accent: true,
+                          onPressed: () => showTelegramSources(context, tg),
+                        ),
+                        if (selectedChat != null)
+                          _ActionChipButton(
+                            icon: Icons.sync_rounded,
+                            label: l10n.syncLibrary,
+                            spinning: tg.syncing,
+                            onPressed: tg.syncing ? null : tg.sync,
+                          ),
+                      ],
+                      if (telegramReady || telegramSigningOut)
+                        _ActionChipButton(
+                          icon: Icons.logout_rounded,
+                          label: l10n.telegramSignOut,
+                          destructive: true,
+                          onPressed: telegramSigningOut
+                              ? null
+                              : () => _confirmTelegramSignOut(context, tg),
+                        )
+                      else ...[
+                        _ActionChipButton(
+                          icon: Icons.chat_bubble_outline_rounded,
+                          label: telegramSignOutFailed
+                              ? l10n.telegramReconnect
+                              : l10n.connectTelegram,
+                          accent: true,
+                          onPressed: () =>
+                              showTelegramConnectDialog(context, tg),
+                        ),
+                        if (!telegramSignOutFailed)
+                          _ActionChipButton(
+                            icon: Icons.key_outlined,
+                            label: l10n.changeApiCredentials,
+                            onPressed: () => showTelegramConnectDialog(
+                              context,
+                              tg,
+                              replaceCredentials: true,
+                            ),
+                          ),
+                      ],
+                    ],
                   ),
                 ],
               ),
+            _SettingsGroup(
+              title: l10n.languageSection,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.all(SoneSpace.md),
+                  child: _SegmentedLanguageControl(
+                    compact: compact,
+                    localeCode: localeCode,
+                    onSelect: model.setLocaleOverride,
+                  ),
+                ),
+              ],
             ),
-            _SettingsSection(
+            _SettingsGroup(
               title: l10n.aboutApp,
-              child: _AboutUpdate(updates: widget.updates),
+              children: [_AboutSectionBody(updates: widget.updates)],
             ),
           ],
         ),
@@ -404,43 +340,698 @@ final class _SettingsViewState extends State<SettingsView> {
   }
 }
 
-final class _AboutUpdate extends StatelessWidget {
-  const _AboutUpdate({required this.updates});
+final class _SettingsGroup extends StatelessWidget {
+  const _SettingsGroup({required this.title, required this.children});
+
+  final String title;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    final visible = <Widget>[];
+    for (final child in children) {
+      if (visible.isNotEmpty) {
+        visible.add(const _HairlineDivider());
+      }
+      visible.add(child);
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: SoneSpace.sm,
+      children: [
+        Padding(
+          padding: const EdgeInsetsDirectional.only(start: SoneSpace.xs),
+          child: Text(
+            title,
+            style: SoneType.metadata.copyWith(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w600,
+              letterSpacing: 0.25,
+              color: SonePalette.muted,
+            ),
+          ),
+        ),
+        DecoratedBox(
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(SoneRadius.panel),
+            border: Border.all(color: SonePalette.border),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.all(1),
+            child: SoneSurface(
+              radius: SoneRadius.panel - 1,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: visible,
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+final class _HairlineDivider extends StatelessWidget {
+  const _HairlineDivider();
+
+  @override
+  Widget build(BuildContext context) => Divider(
+    height: 1,
+    thickness: 1,
+    color: SonePalette.border.withValues(alpha: 0.65),
+  );
+}
+
+final class _LeadingIconBadge extends StatelessWidget {
+  const _LeadingIconBadge({
+    required this.icon,
+    this.accent = false,
+    this.dotColor,
+  });
+
+  final IconData icon;
+  final bool accent;
+  final Color? dotColor;
+
+  @override
+  Widget build(BuildContext context) {
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        Container(
+          width: 34,
+          height: 34,
+          decoration: BoxDecoration(
+            color: accent
+                ? SonePalette.accent.withValues(alpha: 0.14)
+                : SonePalette.elevated,
+            borderRadius: BorderRadius.circular(SoneRadius.control),
+            border: Border.all(
+              color: accent
+                  ? SonePalette.accent.withValues(alpha: 0.28)
+                  : SonePalette.border.withValues(alpha: 0.7),
+            ),
+          ),
+          alignment: Alignment.center,
+          child: Icon(
+            icon,
+            size: 18,
+            color: accent ? SonePalette.accent : SonePalette.muted,
+          ),
+        ),
+        if (dotColor != null)
+          Positioned(
+            right: -2,
+            top: -2,
+            child: Container(
+              width: 9,
+              height: 9,
+              decoration: BoxDecoration(
+                color: dotColor,
+                shape: BoxShape.circle,
+                border: Border.all(color: SonePalette.surface, width: 1.5),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+final class _SettingRow extends StatelessWidget {
+  const _SettingRow({
+    required this.icon,
+    required this.title,
+    this.subtitle,
+    this.subtitleMaxLines = 3,
+    this.trailing,
+    this.mutedTitle = false,
+  });
+
+  final IconData icon;
+  final String title;
+  final String? subtitle;
+  final int subtitleMaxLines;
+  final Widget? trailing;
+  final bool mutedTitle;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(
+        horizontal: SoneSpace.lg,
+        vertical: SoneSpace.md,
+      ),
+      child: Row(
+        spacing: SoneSpace.md,
+        children: [
+          _LeadingIconBadge(icon: icon),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              spacing: 2,
+              children: [
+                Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: mutedTitle
+                      ? SoneType.metadata
+                      : SoneType.body.copyWith(fontWeight: FontWeight.w600),
+                ),
+                if (subtitle != null && subtitle!.isNotEmpty)
+                  Text(
+                    subtitle!,
+                    maxLines: subtitleMaxLines,
+                    overflow: TextOverflow.ellipsis,
+                    style: SoneType.caption,
+                  ),
+              ],
+            ),
+          ),
+          ?trailing,
+        ],
+      ),
+    );
+  }
+}
+
+final class _NavigationRow extends StatefulWidget {
+  const _NavigationRow({
+    required this.icon,
+    required this.title,
+    required this.onTap,
+    this.subtitle,
+    this.accentIcon = false,
+  });
+
+  final IconData icon;
+  final String title;
+  final String? subtitle;
+  final VoidCallback onTap;
+  final bool accentIcon;
+
+  @override
+  State<_NavigationRow> createState() => _NavigationRowState();
+}
+
+final class _NavigationRowState extends State<_NavigationRow> {
+  bool _pressed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return SonePressScale(
+      pressed: _pressed,
+      scale: 0.992,
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: widget.onTap,
+          onHighlightChanged: (value) {
+            if (_pressed != value && mounted) setState(() => _pressed = value);
+          },
+          hoverColor: SonePalette.hover,
+          highlightColor: SonePalette.hover.withValues(alpha: 0.72),
+          splashColor: SonePalette.accent.withValues(alpha: 0.14),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(
+              horizontal: SoneSpace.lg,
+              vertical: SoneSpace.md,
+            ),
+            child: Row(
+              spacing: SoneSpace.md,
+              children: [
+                _LeadingIconBadge(icon: widget.icon, accent: widget.accentIcon),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    spacing: 2,
+                    children: [
+                      Text(
+                        widget.title,
+                        style: SoneType.body.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      if (widget.subtitle != null)
+                        Text(widget.subtitle!, style: SoneType.caption),
+                    ],
+                  ),
+                ),
+                const Icon(
+                  Icons.chevron_right_rounded,
+                  size: 20,
+                  color: SonePalette.muted,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+final class _SwitchRow extends StatelessWidget {
+  const _SwitchRow({
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    required this.value,
+    required this.onChanged,
+    this.switchKey,
+  });
+
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final bool value;
+  final ValueChanged<bool> onChanged;
+  final Key? switchKey;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(
+        horizontal: SoneSpace.lg,
+        vertical: SoneSpace.md,
+      ),
+      child: Row(
+        spacing: SoneSpace.md,
+        children: [
+          _LeadingIconBadge(icon: icon, accent: value),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              spacing: 2,
+              children: [
+                Text(
+                  title,
+                  style: SoneType.body.copyWith(fontWeight: FontWeight.w600),
+                ),
+                Text(subtitle, style: SoneType.caption),
+              ],
+            ),
+          ),
+          Switch(key: switchKey, value: value, onChanged: onChanged),
+        ],
+      ),
+    );
+  }
+}
+
+final class _AmbientTargetsPanel extends StatelessWidget {
+  const _AmbientTargetsPanel({required this.enabled, required this.children});
+
+  final bool enabled;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedOpacity(
+      opacity: enabled ? 1 : 0.65,
+      duration: MediaQuery.disableAnimationsOf(context)
+          ? Duration.zero
+          : const Duration(milliseconds: 160),
+      child: Container(
+        color: SonePalette.background.withValues(alpha: 0.35),
+        padding: const EdgeInsets.fromLTRB(
+          SoneSpace.lg + 34 + SoneSpace.md,
+          SoneSpace.xs,
+          SoneSpace.lg,
+          SoneSpace.sm,
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: children,
+        ),
+      ),
+    );
+  }
+}
+
+final class _ActionStrip extends StatelessWidget {
+  const _ActionStrip({required this.children});
+
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(
+        horizontal: SoneSpace.lg,
+        vertical: SoneSpace.md,
+      ),
+      child: Wrap(
+        spacing: SoneSpace.sm,
+        runSpacing: SoneSpace.xs,
+        children: children,
+      ),
+    );
+  }
+}
+
+final class _ActionChipButton extends StatefulWidget {
+  const _ActionChipButton({
+    required this.icon,
+    required this.label,
+    required this.onPressed,
+    this.accent = false,
+    this.destructive = false,
+    this.spinning = false,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback? onPressed;
+  final bool accent;
+  final bool destructive;
+  final bool spinning;
+
+  @override
+  State<_ActionChipButton> createState() => _ActionChipButtonState();
+}
+
+final class _ActionChipButtonState extends State<_ActionChipButton> {
+  final _states = WidgetStatesController();
+  bool _pressed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _states.addListener(_onStatesChanged);
+  }
+
+  void _onStatesChanged() {
+    final pressed = _states.value.contains(WidgetState.pressed);
+    if (pressed != _pressed && mounted) setState(() => _pressed = pressed);
+  }
+
+  @override
+  void dispose() {
+    _states.removeListener(_onStatesChanged);
+    _states.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final errorColor = Theme.of(context).colorScheme.error;
+    final fg = widget.accent
+        ? SonePalette.onAccent
+        : widget.destructive
+        ? errorColor
+        : SonePalette.foreground;
+    final bg = widget.accent
+        ? SonePalette.accent
+        : widget.destructive
+        ? errorColor.withValues(alpha: 0.1)
+        : SonePalette.elevated;
+    final borderColor = widget.accent
+        ? Colors.transparent
+        : widget.destructive
+        ? errorColor.withValues(alpha: 0.28)
+        : SonePalette.border;
+
+    final icon = Icon(widget.icon, size: 17);
+    final displayIcon = widget.spinning ? SoneSpinningIcon(child: icon) : icon;
+
+    final buttonTextStyle = Theme.of(
+      context,
+    ).textTheme.labelLarge?.merge(SoneType.title.copyWith(fontSize: 13));
+
+    return SonePressScale(
+      pressed: _pressed && widget.onPressed != null,
+      scale: 0.965,
+      child: TextButton.icon(
+        onPressed: widget.onPressed,
+        statesController: _states,
+        icon: displayIcon,
+        label: Text(widget.label),
+        style: TextButton.styleFrom(
+          backgroundColor: bg,
+          foregroundColor: fg,
+          disabledForegroundColor: SonePalette.dim,
+          disabledBackgroundColor: SonePalette.elevated.withValues(alpha: 0.5),
+          minimumSize: const Size(0, 38),
+          padding: const EdgeInsets.symmetric(
+            horizontal: SoneSpace.md,
+            vertical: SoneSpace.xs,
+          ),
+          textStyle: buttonTextStyle,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(SoneRadius.control),
+            side: BorderSide(color: borderColor),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+final class _TelegramStatusRow extends StatelessWidget {
+  const _TelegramStatusRow({
+    required this.tg,
+    required this.telegramReady,
+    required this.telegramSigningOut,
+    required this.telegramSignOutFailed,
+    required this.selectedChat,
+  });
+
+  final MusicSession tg;
+  final bool telegramReady;
+  final bool telegramSigningOut;
+  final bool telegramSignOutFailed;
+  final SourceChat? selectedChat;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final errorColor = Theme.of(context).colorScheme.error;
+    final statusColor = telegramSignOutFailed
+        ? errorColor
+        : telegramReady
+        ? SonePalette.accent
+        : SonePalette.dim;
+
+    final chat = selectedChat;
+    final statusText = switch (tg.stage) {
+      SessionStage.ready when chat != null =>
+        '${l10n.telegramConnected} · ${chat.isSavedMessages ? l10n.savedMessages : chat.title}',
+      SessionStage.ready => l10n.telegramConnected,
+      SessionStage.signingOut => l10n.telegramSigningOut,
+      SessionStage.failed when telegramSignOutFailed =>
+        l10n.telegramSignOutFailed,
+      _ => l10n.telegramNotConnected,
+    };
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(
+        horizontal: SoneSpace.lg,
+        vertical: SoneSpace.md,
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        spacing: SoneSpace.md,
+        children: [
+          _LeadingIconBadge(
+            icon: Icons.send_rounded,
+            accent: telegramReady,
+            dotColor: statusColor,
+          ),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              spacing: SoneSpace.xs,
+              children: [
+                Semantics(
+                  liveRegion: true,
+                  child: Text(
+                    statusText,
+                    style: telegramSignOutFailed
+                        ? SoneType.body.copyWith(
+                            color: errorColor,
+                            fontWeight: FontWeight.w600,
+                          )
+                        : SoneType.body.copyWith(fontWeight: FontWeight.w600),
+                  ),
+                ),
+                if (tg.errorCode case final code? when telegramSignOutFailed)
+                  Text(l10n.telegramErrorCode(code), style: SoneType.caption),
+                if (!telegramSigningOut && !telegramSignOutFailed)
+                  Text(
+                    telegramReady
+                        ? '${l10n.telegramApiCredentialsReuse} ${l10n.telegramApiCredentialsRequireSignOut}'
+                        : l10n.telegramApiCredentialsReuse,
+                    style: SoneType.caption,
+                  ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+final class _SegmentedLanguageControl extends StatelessWidget {
+  const _SegmentedLanguageControl({
+    required this.compact,
+    required this.localeCode,
+    required this.onSelect,
+  });
+
+  final bool compact;
+  final String? localeCode;
+  final ValueChanged<Locale?> onSelect;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: SonePalette.background,
+        borderRadius: BorderRadius.circular(SoneRadius.control + 2),
+        border: Border.all(color: SonePalette.border.withValues(alpha: 0.7)),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(3),
+        child: Row(
+          children: [
+            Expanded(
+              child: _SegmentOption(
+                label: l10n.languageSystem,
+                selected: localeCode == null,
+                compact: compact,
+                onTap: () => onSelect(null),
+              ),
+            ),
+            Expanded(
+              child: _SegmentOption(
+                label: l10n.languageRussian,
+                selected: localeCode == 'ru',
+                compact: compact,
+                onTap: () => onSelect(const Locale('ru')),
+              ),
+            ),
+            Expanded(
+              child: _SegmentOption(
+                label: l10n.languageEnglish,
+                selected: localeCode == 'en',
+                compact: compact,
+                onTap: () => onSelect(const Locale('en')),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+final class _SegmentOption extends StatefulWidget {
+  const _SegmentOption({
+    required this.label,
+    required this.selected,
+    required this.compact,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final bool compact;
+  final VoidCallback onTap;
+
+  @override
+  State<_SegmentOption> createState() => _SegmentOptionState();
+}
+
+final class _SegmentOptionState extends State<_SegmentOption> {
+  bool _pressed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final anim = MediaQuery.disableAnimationsOf(context)
+        ? Duration.zero
+        : const Duration(milliseconds: 140);
+    return Semantics(
+      selected: widget.selected,
+      button: true,
+      child: SonePressScale(
+        pressed: _pressed,
+        scale: 0.97,
+        child: AnimatedContainer(
+          duration: anim,
+          curve: Curves.easeOutCubic,
+          decoration: BoxDecoration(
+            color: widget.selected ? SonePalette.accent : Colors.transparent,
+            borderRadius: BorderRadius.circular(SoneRadius.control),
+          ),
+          child: Material(
+            color: Colors.transparent,
+            borderRadius: BorderRadius.circular(SoneRadius.control),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              onTap: widget.onTap,
+              onHighlightChanged: (value) {
+                if (_pressed != value && mounted) {
+                  setState(() => _pressed = value);
+                }
+              },
+              hoverColor: widget.selected
+                  ? Colors.transparent
+                  : SonePalette.hover,
+              splashColor: SonePalette.accent.withValues(alpha: 0.14),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  minHeight: widget.compact ? 40 : 34,
+                ),
+                child: Center(
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: SoneSpace.sm,
+                    ),
+                    child: Text(
+                      widget.label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: SoneType.title.copyWith(
+                        fontSize: 13,
+                        color: widget.selected
+                            ? SonePalette.onAccent
+                            : SonePalette.muted,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+final class _AboutSectionBody extends StatelessWidget {
+  const _AboutSectionBody({required this.updates});
 
   final UpdateController? updates;
 
   @override
   Widget build(BuildContext context) {
     final updates = this.updates;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: SoneSpace.sm,
-      children: [
-        const Text('Sone', style: SoneType.wordmark),
-        if (updates != null)
-          ListenableBuilder(
-            listenable: updates,
-            builder: (context, _) => _buildUpdate(context, updates),
-          )
-        else
-          _versionRow(context, null),
-      ],
-    );
-  }
-
-  Widget _versionRow(BuildContext context, String? installed) {
-    final l10n = AppLocalizations.of(context);
-    return Row(
-      children: [
-        Expanded(child: Text(l10n.appVersion, style: SoneType.metadata)),
-        Flexible(
-          child: Text(
-            installed ?? l10n.updateVersionUnavailable,
-            style: SoneType.title,
-            textAlign: TextAlign.end,
-          ),
-        ),
-      ],
+    if (updates == null) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [_BrandIdentityHeader(installed: null)],
+      );
+    }
+    return ListenableBuilder(
+      listenable: updates,
+      builder: (context, _) => _buildUpdate(context, updates),
     );
   }
 
@@ -478,68 +1069,226 @@ final class _AboutUpdate extends StatelessWidget {
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: SoneSpace.sm,
       children: [
-        _versionRow(context, updates.installedVersion),
-        if (message != null) Semantics(liveRegion: true, child: Text(message)),
-        if (error != null)
-          Semantics(
-            liveRegion: true,
-            child: Text(
-              error,
-              style: problem == UpdateProblem.installPermission
-                  ? SoneType.metadata
-                  : TextStyle(color: Theme.of(context).colorScheme.error),
+        _BrandIdentityHeader(installed: updates.installedVersion),
+        if (message != null ||
+            error != null ||
+            status == UpdateStatus.checking ||
+            status == UpdateStatus.downloading ||
+            status == UpdateStatus.installing ||
+            status == UpdateStatus.available) ...[
+          const _HairlineDivider(),
+          Padding(
+            padding: const EdgeInsets.symmetric(
+              horizontal: SoneSpace.lg,
+              vertical: SoneSpace.md,
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: SoneSpace.sm,
+              children: [
+                if (message != null && status != UpdateStatus.downloading)
+                  Semantics(
+                    liveRegion: true,
+                    child: Text(message, style: SoneType.body),
+                  ),
+                if (status == UpdateStatus.downloading)
+                  _UpdateDownloadProgress(
+                    label: l10n.updateDownloading,
+                    progress: updates.progress,
+                    percentage: updates.percentage,
+                    receivedBytes: updates.receivedBytes,
+                    totalBytes: updates.totalBytes,
+                  ),
+                if (error != null)
+                  Semantics(
+                    liveRegion: true,
+                    child: Text(
+                      error,
+                      style: problem == UpdateProblem.installPermission
+                          ? SoneType.metadata
+                          : SoneType.metadata.copyWith(
+                              color: Theme.of(context).colorScheme.error,
+                            ),
+                    ),
+                  ),
+                if (status == UpdateStatus.available)
+                  if (!updates.supportsAndroidInstall)
+                    Text(l10n.updatePortableHint, style: SoneType.caption)
+                  else if (release?.androidApk == null)
+                    Text(l10n.updateNoVerifiedApk, style: SoneType.caption),
+              ],
             ),
           ),
-        if (status == UpdateStatus.checking ||
-            status == UpdateStatus.downloading ||
-            status == UpdateStatus.installing)
-          LinearProgressIndicator(
-            value: status == UpdateStatus.downloading ? updates.progress : null,
-            semanticsLabel: message,
-          ),
-        if (status == UpdateStatus.available)
-          if (!updates.supportsAndroidInstall)
-            Text(l10n.updatePortableHint, style: SoneType.metadata)
-          else if (release?.androidApk == null)
-            Text(l10n.updateNoVerifiedApk, style: SoneType.metadata),
-        Wrap(
-          spacing: SoneSpace.sm,
-          runSpacing: SoneSpace.xs,
+        ],
+        const _HairlineDivider(),
+        _ActionStrip(
           children: [
             if (status == UpdateStatus.available &&
                 updates.supportsAndroidInstall &&
                 release?.androidApk != null)
-              FilledButton.icon(
+              _ActionChipButton(
+                icon: Icons.download_outlined,
+                label: l10n.updateDownload,
+                accent: true,
                 onPressed: updates.download,
-                icon: const Icon(Icons.download_outlined, size: 18),
-                label: Text(l10n.updateDownload),
               ),
             if (status == UpdateStatus.ready)
-              FilledButton.icon(
+              _ActionChipButton(
+                icon: Icons.install_mobile_outlined,
+                label: l10n.updateInstall,
+                accent: true,
                 onPressed: updates.install,
-                icon: const Icon(Icons.install_mobile_outlined, size: 18),
-                label: Text(l10n.updateInstall),
               ),
             if (release != null && !updates.busy)
-              OutlinedButton.icon(
+              _ActionChipButton(
+                icon: Icons.open_in_new,
+                label: l10n.updateOpenRelease,
                 onPressed: updates.openRelease,
-                icon: const Icon(Icons.open_in_new, size: 18),
-                label: Text(l10n.updateOpenRelease),
               ),
-            TextButton.icon(
+            _ActionChipButton(
+              icon: Icons.refresh_rounded,
+              label: status == UpdateStatus.checkFailed
+                  ? l10n.updateRetry
+                  : l10n.updateCheck,
+              spinning: status == UpdateStatus.checking,
               onPressed: updates.busy ? null : updates.check,
-              icon: const Icon(Icons.refresh_rounded, size: 18),
-              label: Text(
-                status == UpdateStatus.checkFailed
-                    ? l10n.updateRetry
-                    : l10n.updateCheck,
-              ),
             ),
           ],
         ),
       ],
+    );
+  }
+}
+
+final class _UpdateDownloadProgress extends StatelessWidget {
+  const _UpdateDownloadProgress({
+    required this.label,
+    required this.progress,
+    required this.percentage,
+    required this.receivedBytes,
+    required this.totalBytes,
+  });
+
+  final String label;
+  final double progress;
+  final int percentage;
+  final int receivedBytes;
+  final int? totalBytes;
+
+  static String _formatMb(int bytes) =>
+      (bytes / (1024 * 1024)).toStringAsFixed(1);
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final clamped = progress.clamp(0.0, 1.0);
+    final total = totalBytes;
+    final sizeText = total != null && total > 0
+        ? l10n.updateDownloadProgress(
+            _formatMb(receivedBytes),
+            _formatMb(total),
+          )
+        : null;
+    final duration = MediaQuery.disableAnimationsOf(context)
+        ? Duration.zero
+        : const Duration(milliseconds: 140);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: SoneSpace.xs,
+      children: [
+        Semantics(liveRegion: true, child: Text(label, style: SoneType.body)),
+        const SizedBox(height: 2),
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.baseline,
+          textBaseline: TextBaseline.alphabetic,
+          children: [
+            Expanded(
+              child: sizeText != null
+                  ? Text(
+                      sizeText,
+                      style: SoneType.caption.copyWith(
+                        fontFeatures: tabularFigures,
+                      ),
+                    )
+                  : const SizedBox.shrink(),
+            ),
+            Text(
+              '$percentage%',
+              style: SoneType.title.copyWith(
+                color: SonePalette.accent,
+                fontFeatures: tabularFigures,
+              ),
+            ),
+          ],
+        ),
+        Semantics(
+          label: label,
+          value: '$percentage%',
+          child: Container(
+            height: 6,
+            decoration: BoxDecoration(
+              color: SonePalette.border,
+              borderRadius: BorderRadius.circular(999),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: TweenAnimationBuilder<double>(
+                tween: Tween(end: clamped),
+                duration: duration,
+                curve: Curves.easeOutCubic,
+                builder: (context, value, _) => FractionallySizedBox(
+                  widthFactor: value,
+                  heightFactor: 1,
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: SonePalette.accent,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+final class _BrandIdentityHeader extends StatelessWidget {
+  const _BrandIdentityHeader({required this.installed});
+
+  final String? installed;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    return Padding(
+      padding: const EdgeInsets.symmetric(
+        horizontal: SoneSpace.lg,
+        vertical: SoneSpace.md,
+      ),
+      child: Row(
+        spacing: SoneSpace.md,
+        children: [
+          const SoneMark(size: 36),
+          const Expanded(child: Text('Sone', style: SoneType.wordmark)),
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            spacing: 2,
+            children: [
+              Text(l10n.appVersion, style: SoneType.caption),
+              Text(
+                installed ?? l10n.updateVersionUnavailable,
+                style: SoneType.title.copyWith(fontFeatures: tabularFigures),
+              ),
+            ],
+          ),
+        ],
+      ),
     );
   }
 }
@@ -616,36 +1365,11 @@ final class _AmbientCheckRow extends StatelessWidget {
               child: Text(
                 label,
                 style: SoneType.body.copyWith(
+                  fontSize: 13.5,
                   color: enabled ? SonePalette.foreground : SonePalette.dim,
                 ),
               ),
             ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-final class _SettingsSection extends StatelessWidget {
-  const _SettingsSection({required this.title, required this.child});
-
-  final String title;
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) {
-    return SoneSurface(
-      color: SonePalette.elevated,
-      radius: SoneRadius.control,
-      child: Padding(
-        padding: const EdgeInsets.all(SoneSpace.lg),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          spacing: SoneSpace.md,
-          children: [
-            Text(title, style: SoneType.sectionTitle),
-            child,
           ],
         ),
       ),

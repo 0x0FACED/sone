@@ -1,7 +1,12 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
+import 'dart:ui' as ui;
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:sqlite3/sqlite3.dart';
@@ -13,6 +18,9 @@ import 'remote_artwork.dart';
 
 export 'duplicate_detector.dart'
     show DuplicateCandidate, DuplicateDecision, DuplicateGroup;
+
+part 'library_transfer_archive.dart';
+part 'library_transfer_storage.dart';
 
 @immutable
 final class LocalFolder {
@@ -159,6 +167,8 @@ final class _CachedEntry {
     required this.durationUs,
     required this.durationRevision,
     required this.metadataRevision,
+    this.albumArtist = '',
+    this.artistsJson = '',
     this.audioSig = '',
   });
 
@@ -172,6 +182,8 @@ final class _CachedEntry {
   final int durationUs;
   final int durationRevision;
   final int metadataRevision;
+  final String albumArtist;
+  final String artistsJson;
   final String audioSig;
 }
 
@@ -365,15 +377,22 @@ final class LocalLibraryController extends ChangeNotifier
   final Future<AudioMetadata> Function(String path) _readMetadata;
   final Future<Set<String>> Function(Set<String>)? _deleteSharedFiles;
   final Directory _customArtworkDir;
+  late final Directory _transferredMusicDir = Directory(
+    _join(
+      _customArtworkDir.parent.resolveSymbolicLinksSync(),
+      _transferDirectoryName,
+    ),
+  );
   late final RemoteArtworkStore _remoteArtwork;
   final Map<String, bool> _knownEmbeddedArt = {};
   final Map<String, ({String title, String artist, String artworkPath})>
   _trackOverrides = {};
 
   final Set<String> _removedPaths = {};
+  Set<String> _favoritePaths = const {};
 
   static const int _durationRevision = 2;
-  static const int _metadataRevision = 1;
+  static const int _metadataRevision = 2;
   bool _disposed = false;
   bool _scanning = false;
   bool _remoteArtworkEnabled = true;
@@ -383,6 +402,7 @@ final class LocalLibraryController extends ChangeNotifier
   int _artworkRevision = 0;
   int _playlistSeq = 0;
   Future<void>? _activeScan;
+  _LibraryTransferStore? _activeImport;
 
   List<LocalFolder> _folders = const [];
   List<Track> _tracks = const [];
@@ -400,6 +420,107 @@ final class LocalLibraryController extends ChangeNotifier
   AmbientArtworkPrefs get ambientArtworkPrefs => _ambientArtworkPrefs;
   @override
   int get artworkRevision => _artworkRevision;
+
+  Set<String> get favoritePaths => _favoritePaths;
+
+  void setFavorite(String path, bool favorite) {
+    if (_disposed || _favoritePaths.contains(path) == favorite) return;
+    if (favorite) {
+      _db.execute(
+        '''
+        INSERT OR IGNORE INTO local_favorite (path)
+        SELECT path FROM local_track WHERE path = ?
+      ''',
+        [path],
+      );
+      if (_db.updatedRows == 0) return;
+      _favoritePaths = UnmodifiableSetView({..._favoritePaths, path});
+    } else {
+      _db.execute('DELETE FROM local_favorite WHERE path = ?', [path]);
+      _favoritePaths = UnmodifiableSetView({..._favoritePaths}..remove(path));
+    }
+    notifyListeners();
+  }
+
+  /// Looks up a local track by storage key, even if duplicate filtering hides it.
+  Track? trackForPath(String path) {
+    if (_disposed) return null;
+    final rows = _db.select(
+      '''
+      SELECT folder_path, title, artist, album, album_artist, artists_json, duration_us
+      FROM local_track WHERE path = ?
+    ''',
+      [path],
+    );
+    if (rows.isEmpty) return null;
+    final row = rows.single;
+    return _toTrackWithOverride(
+      path: path,
+      folderPath: row['folder_path'] as String,
+      title: row['title'] as String,
+      artist: row['artist'] as String,
+      album: row['album'] as String,
+      albumArtist: row['album_artist'] as String,
+      artistsJson: row['artists_json'] as String,
+      durationUs: row['duration_us'] as int,
+    );
+  }
+
+  bool isTransferredFolder(String path) =>
+      _normalizeFolderPath(path) == _transferredMusicDir.path;
+
+  /// Streams the local catalog and playable media, including hidden duplicates.
+  ///
+  /// [favorites] supplements persisted local favorites. Unavailable or nonlocal
+  /// keys are omitted from playlists and playback; the queue index is remapped.
+  Stream<List<int>> exportLibrary({
+    List<String> favorites = const [],
+    List<String> queue = const [],
+    int? queueIndex,
+    int positionMs = 0,
+  }) => _LibraryTransferStore(this).export(
+    favorites: favorites,
+    queue: queue,
+    queueIndex: queueIndex,
+    positionMs: positionMs,
+  );
+
+  /// Imports a complete, verified archive. Returned keys are local to this DB.
+  ///
+  /// Matching uses exact file bytes, not tags or the UI duplicate heuristic.
+  /// A file edited on disk is a distinct version; overrides stored only in
+  /// Sone update the existing byte match without modifying the audio file.
+  Future<
+    ({
+      List<String> touchedTracks,
+      List<String> favorites,
+      List<String> queue,
+      int? queueIndex,
+      int positionMs,
+    })
+  >
+  importLibrary(Stream<List<int>> data, {bool Function()? isCancelled}) async {
+    if (_disposed) throw StateError('The local library is closed.');
+    if (_activeImport != null) {
+      throw StateError('A library import is already in progress.');
+    }
+    final transfer = _activeImport = _LibraryTransferStore(
+      this,
+      isCancelled: isCancelled,
+    );
+    try {
+      return await transfer.receive(data);
+    } finally {
+      _activeImport = null;
+    }
+  }
+
+  void _refreshAfterTransfer({required bool artworkChanged}) {
+    if (artworkChanged) _artworkRevision++;
+    _reloadPreferences();
+    _reloadFromDb();
+    notifyListeners();
+  }
 
   @override
   bool isKnownNoEmbedded(String path) => _knownEmbeddedArt[path] == false;
@@ -458,12 +579,7 @@ final class LocalLibraryController extends ChangeNotifier
     bool clearArtwork = false,
   }) async {
     if (_disposed) return;
-    final existing = _trackOverrides[path];
-    var nextArtPath = clearArtwork ? '' : (existing?.artworkPath ?? '');
-
-    if (clearArtwork && existing != null && existing.artworkPath.isNotEmpty) {
-      _deleteFileQuietly(existing.artworkPath);
-    }
+    String? newArtPath;
     if (artworkBytes != null &&
         RemoteArtworkStore.isValidImageBytes(artworkBytes)) {
       await _customArtworkDir.create(recursive: true);
@@ -474,15 +590,12 @@ final class LocalLibraryController extends ChangeNotifier
       final temp = File('$targetPath.tmp');
       await temp.writeAsBytes(artworkBytes);
       await temp.rename(targetPath);
-      if (existing != null &&
-          existing.artworkPath.isNotEmpty &&
-          existing.artworkPath != targetPath) {
-        _deleteFileQuietly(existing.artworkPath);
-      }
-      nextArtPath = targetPath;
+      newArtPath = targetPath;
     }
 
     if (_disposed) return;
+    final previousArtPath = _trackOverrides[path]?.artworkPath ?? '';
+    final nextArtPath = newArtPath ?? (clearArtwork ? '' : previousArtPath);
     final normalizedTitle = title.trim();
     final normalizedArtist = artist.trim();
     final nowMs = DateTime.now().millisecondsSinceEpoch;
@@ -503,6 +616,9 @@ final class LocalLibraryController extends ChangeNotifier
       ''',
       [path, normalizedTitle, normalizedArtist, nextArtPath, nowMs],
     );
+    if (previousArtPath.isNotEmpty && previousArtPath != nextArtPath) {
+      _deleteFileQuietly(previousArtPath);
+    }
     if (artworkBytes != null || clearArtwork) {
       _artworkRevision++;
     }
@@ -565,6 +681,13 @@ final class LocalLibraryController extends ChangeNotifier
         artist: row['artist'] as String,
         artworkPath: row['artwork_path'] as String,
       );
+    }
+    final favorites = _db
+        .select('SELECT path FROM local_favorite')
+        .map((row) => row['path'] as String)
+        .toSet();
+    if (!setEquals(favorites, _favoritePaths)) {
+      _favoritePaths = UnmodifiableSetView(favorites);
     }
     _removedPaths
       ..clear()
@@ -673,6 +796,26 @@ final class LocalLibraryController extends ChangeNotifier
         decision TEXT NOT NULL,
         updated_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS local_favorite (
+        path TEXT PRIMARY KEY
+      );
+      CREATE TABLE IF NOT EXISTS local_transfer_media (
+        path TEXT PRIMARY KEY
+      );
+      CREATE TABLE IF NOT EXISTS local_transfer_track (
+        device TEXT NOT NULL,
+        track_id TEXT NOT NULL,
+        path TEXT NOT NULL REFERENCES local_track(path) ON DELETE CASCADE,
+        PRIMARY KEY (device, track_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_local_transfer_track_path
+        ON local_transfer_track(path);
+      CREATE TABLE IF NOT EXISTS local_transfer_playlist (
+        playlist_id TEXT PRIMARY KEY REFERENCES user_playlist(id) ON DELETE CASCADE,
+        origin_device TEXT NOT NULL,
+        origin_id TEXT NOT NULL,
+        UNIQUE (origin_device, origin_id)
+      );
       CREATE INDEX IF NOT EXISTS idx_local_track_folder
         ON local_track(folder_path);
       CREATE INDEX IF NOT EXISTS idx_user_playlist_track_order
@@ -693,6 +836,16 @@ final class LocalLibraryController extends ChangeNotifier
     if (!cols.any((row) => row['name'] == 'metadata_revision')) {
       _db.execute(
         'ALTER TABLE local_track ADD COLUMN metadata_revision INTEGER NOT NULL DEFAULT 0',
+      );
+    }
+    if (!cols.any((row) => row['name'] == 'album_artist')) {
+      _db.execute(
+        "ALTER TABLE local_track ADD COLUMN album_artist TEXT NOT NULL DEFAULT ''",
+      );
+    }
+    if (!cols.any((row) => row['name'] == 'artists_json')) {
+      _db.execute(
+        "ALTER TABLE local_track ADD COLUMN artists_json TEXT NOT NULL DEFAULT ''",
       );
     }
   }
@@ -745,7 +898,7 @@ final class LocalLibraryController extends ChangeNotifier
     ]);
 
     final trackRows = _db.select('''
-      SELECT path, folder_path, mtime_ms, size, title, artist, album, duration_us, audio_sig
+      SELECT path, folder_path, mtime_ms, size, title, artist, album, album_artist, artists_json, duration_us, audio_sig
       FROM local_track
       ORDER BY LOWER(artist) ASC, LOWER(album) ASC, LOWER(title) ASC, path ASC
     ''');
@@ -774,6 +927,8 @@ final class LocalLibraryController extends ChangeNotifier
             title: row['title'] as String,
             artist: row['artist'] as String,
             album: row['album'] as String,
+            albumArtist: row['album_artist'] as String,
+            artistsJson: row['artists_json'] as String,
             durationUs: row['duration_us'] as int,
           ),
         ),
@@ -979,19 +1134,46 @@ final class LocalLibraryController extends ChangeNotifier
     required String title,
     required String artist,
     required String album,
+    required String albumArtist,
+    required String artistsJson,
     required int durationUs,
   }) {
     final override = _trackOverrides[path];
+    final effectiveArtist = override != null ? override.artist : artist;
+    final artists = override != null && override.artist != artist
+        ? const <String>[]
+        : _decodeArtistsJson(artistsJson);
     return _toTrack(
       path: path,
       folderPath: folderPath,
       title: override != null && override.title.isNotEmpty
           ? override.title
           : title,
-      artist: override != null ? override.artist : artist,
+      artist: effectiveArtist,
       album: album,
+      albumArtist: override != null && override.artist != artist
+          ? ''
+          : albumArtist,
+      artists: artists,
       durationUs: durationUs,
     );
+  }
+
+  static String _encodeArtistsJson(List<String> artists) =>
+      artists.length > 1 ? jsonEncode(artists) : '';
+
+  static List<String> _decodeArtistsJson(String raw) {
+    if (raw.isEmpty) return const [];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        return List.unmodifiable([
+          for (final item in decoded)
+            if (item is String && item.isNotEmpty) item,
+        ]);
+      }
+    } catch (_) {}
+    return const [];
   }
 
   static Track _toTrack({
@@ -1000,6 +1182,8 @@ final class LocalLibraryController extends ChangeNotifier
     required String title,
     required String artist,
     required String album,
+    String albumArtist = '',
+    List<String> artists = const [],
     required int durationUs,
   }) {
     return Track(
@@ -1008,6 +1192,8 @@ final class LocalLibraryController extends ChangeNotifier
       title: title,
       artist: artist,
       album: album,
+      albumArtist: albumArtist,
+      artists: artists,
       duration: Duration(microseconds: durationUs < 0 ? 0 : durationUs),
       localPath: path,
       sourceKey: 'local:$folderPath',
@@ -1029,7 +1215,10 @@ final class LocalLibraryController extends ChangeNotifier
     final trimmed = rawPath.trim();
     if (trimmed.isEmpty) return false;
     final dir = Directory(trimmed);
-    if (!await dir.exists()) return false;
+    if (!await dir.exists() || _disposed) return false;
+    if (isTransferredFolder(await dir.resolveSymbolicLinks()) || _disposed) {
+      return false;
+    }
     final normalized = _normalizeFolderPath(dir.path);
     final folderLabel = (label ?? _folderBasename(normalized)).trim();
 
@@ -1054,6 +1243,7 @@ final class LocalLibraryController extends ChangeNotifier
   Future<void> removeFolder(String folderPath) async {
     if (_disposed) return;
     final normalized = _normalizeFolderPath(folderPath);
+    if (isTransferredFolder(normalized)) return;
     final removedRows = _db.select(
       'SELECT path FROM local_track WHERE folder_path = ?',
       [normalized],
@@ -1163,15 +1353,20 @@ final class LocalLibraryController extends ChangeNotifier
               SELECT path FROM local_track WHERE path = ?
             ''')
           : _db.prepare('DELETE FROM local_removed_track WHERE path = ?');
+      final removeManaged = restoreOnRescan
+          ? null
+          : _db.prepare('DELETE FROM local_transfer_media WHERE path = ?');
       final remove = _db.prepare('DELETE FROM local_track WHERE path = ?');
       try {
         for (final path in paths) {
           updateExclusion.execute([path]);
+          removeManaged?.execute([path]);
           remove.execute([path]);
           if (_db.updatedRows > 0) removed.add(path);
         }
       } finally {
         updateExclusion.dispose();
+        removeManaged?.dispose();
         remove.dispose();
       }
       _db.execute('COMMIT');
@@ -1206,6 +1401,10 @@ final class LocalLibraryController extends ChangeNotifier
   /// pass `restoreRemoved: false` to respect persistent catalog removals.
   Future<void> rescan({bool restoreRemoved = true}) {
     if (_disposed) return Future.value();
+    final barrier = _activeImport?.scanBarrier;
+    if (barrier != null) {
+      return barrier.then((_) => rescan(restoreRemoved: restoreRemoved));
+    }
     if (restoreRemoved && _removedPaths.isNotEmpty) {
       _db.execute('DELETE FROM local_removed_track');
       _removedPaths.clear();
@@ -1234,6 +1433,11 @@ final class LocalLibraryController extends ChangeNotifier
           if (_disposed || generation != _generation) break;
           await _scanFolder(folder, generation);
         }
+        final barrier = _activeImport?.scanBarrier;
+        if (!_disposed && generation != _generation && barrier != null) {
+          unawaited(barrier.then((_) => rescan(restoreRemoved: false)));
+          break;
+        }
       } while (!_disposed && generation != _generation);
     } catch (_) {
       if (!_disposed) {
@@ -1250,7 +1454,7 @@ final class LocalLibraryController extends ChangeNotifier
 
   Future<void> _scanFolder(LocalFolder folder, int generation) async {
     final dir = Directory(folder.path);
-    if (!await dir.exists()) return;
+    if (!await dir.exists() || _disposed || generation != _generation) return;
 
     final cachedRows = _db.select(
       'SELECT path, folder_path, mtime_ms, size, title, artist, album, duration_us, audio_sig, duration_revision, metadata_revision FROM local_track WHERE folder_path = ?',
@@ -1278,8 +1482,13 @@ final class LocalLibraryController extends ChangeNotifier
     final toBackfillSig = <({String path, String sig})>[];
     final toRefreshDuration = <({String path, int durationUs})>[];
     final toRefreshMetadata = <({String path, AudioMetadata metadata})>[];
+    final managedPath = _transferredMusicDir.path;
+    final isManaged = isTransferredFolder(folder.path);
+    final paths = isManaged
+        ? _walkTransferredFiles()
+        : _walkAudioFiles(dir, skipDirectory: managedPath);
 
-    await for (final path in _walkAudioFiles(dir)) {
+    await for (final path in paths) {
       if (_disposed || generation != _generation) return;
       if (_removedPaths.contains(path)) continue;
       seenPaths.add(path);
@@ -1337,6 +1546,8 @@ final class LocalLibraryController extends ChangeNotifier
           title: meta.title,
           artist: meta.artist,
           album: meta.album,
+          albumArtist: meta.albumArtist,
+          artistsJson: _encodeArtistsJson(meta.artists),
           durationUs: meta.duration.inMicroseconds,
           durationRevision: _durationRevision,
           metadataRevision: _metadataRevision,
@@ -1363,8 +1574,8 @@ final class LocalLibraryController extends ChangeNotifier
     try {
       if (toUpsert.isNotEmpty) {
         final upsert = _db.prepare('''
-          INSERT INTO local_track (path, folder_path, mtime_ms, size, title, artist, album, duration_us, audio_sig, duration_revision, metadata_revision)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO local_track (path, folder_path, mtime_ms, size, title, artist, album, album_artist, artists_json, duration_us, audio_sig, duration_revision, metadata_revision)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(path) DO UPDATE SET
             folder_path = excluded.folder_path,
             mtime_ms = excluded.mtime_ms,
@@ -1372,6 +1583,8 @@ final class LocalLibraryController extends ChangeNotifier
             title = excluded.title,
             artist = excluded.artist,
             album = excluded.album,
+            album_artist = excluded.album_artist,
+            artists_json = excluded.artists_json,
             duration_us = excluded.duration_us,
             audio_sig = excluded.audio_sig,
             duration_revision = excluded.duration_revision,
@@ -1387,6 +1600,8 @@ final class LocalLibraryController extends ChangeNotifier
               item.title,
               item.artist,
               item.album,
+              item.albumArtist,
+              item.artistsJson,
               item.durationUs,
               item.audioSig,
               item.durationRevision,
@@ -1399,7 +1614,7 @@ final class LocalLibraryController extends ChangeNotifier
       }
       if (toRefreshMetadata.isNotEmpty) {
         final refresh = _db.prepare(
-          'UPDATE local_track SET title = ?, artist = ?, album = ?, metadata_revision = ? WHERE path = ?',
+          'UPDATE local_track SET title = ?, artist = ?, album = ?, album_artist = ?, artists_json = ?, metadata_revision = ? WHERE path = ?',
         );
         try {
           for (final item in toRefreshMetadata) {
@@ -1407,6 +1622,8 @@ final class LocalLibraryController extends ChangeNotifier
               item.metadata.title,
               item.metadata.artist,
               item.metadata.album,
+              item.metadata.albumArtist,
+              _encodeArtistsJson(item.metadata.artists),
               _metadataRevision,
               item.path,
             ]);
@@ -1485,7 +1702,24 @@ final class LocalLibraryController extends ChangeNotifier
     }
   }
 
-  static Stream<String> _walkAudioFiles(Directory root) async* {
+  // Only committed managed files are discoverable, including entries removed
+  // from the catalog until the next explicit rescan.
+  Stream<String> _walkTransferredFiles() async* {
+    final paths = _db.select('SELECT path FROM local_transfer_media');
+    for (final row in paths) {
+      if (_disposed) return;
+      final path = row['path'] as String;
+      if (await FileSystemEntity.type(path, followLinks: false) ==
+          FileSystemEntityType.file) {
+        yield path;
+      }
+    }
+  }
+
+  static Stream<String> _walkAudioFiles(
+    Directory root, {
+    required String skipDirectory,
+  }) async* {
     final queue = Queue<Directory>()..add(root);
     while (queue.isNotEmpty) {
       final current = queue.removeFirst();
@@ -1494,6 +1728,11 @@ final class LocalLibraryController extends ChangeNotifier
           final name = _folderBasename(entity.path);
           if (name.startsWith('.')) continue;
           if (entity is Directory) {
+            if (name == _transferDirectoryName &&
+                _normalizeFolderPath(await entity.resolveSymbolicLinks()) ==
+                    skipDirectory) {
+              continue;
+            }
             queue.add(entity);
           } else if (entity is File && isSupportedAudioPath(entity.path)) {
             yield entity.path;
@@ -1510,6 +1749,7 @@ final class LocalLibraryController extends ChangeNotifier
     _disposed = true;
     _generation++;
     await _activeScan?.catchError((Object _) {});
+    await _activeImport?.cancel();
     _remoteArtwork.dispose();
     _db.dispose();
     super.dispose();

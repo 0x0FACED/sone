@@ -1,0 +1,975 @@
+part of 'local_library.dart';
+
+const _transferDirectoryName = 'transferred_music';
+const _transferFolderLabel = 'Transferred Music';
+
+typedef _HashedFile = ({_TransferBlob blob, FileStat stat});
+typedef _CheckedTransferPath = ({(int, int) catalog, _HashedFile? file});
+typedef _TransferCandidate = ({String path, FileStat stat});
+typedef _TransferTarget = ({
+  _TransferTrack track,
+  _TransferCandidate? existing,
+  File? stagedMedia,
+  String path,
+  File? stagedArt,
+  FileStat? reusedArtwork,
+  String artworkPath,
+  String albumArtist,
+  String artistsJson,
+});
+typedef _OutgoingTransfer = ({
+  Uint8List manifest,
+  Iterable<({_TransferBlob blob, File file})> media,
+  Iterable<({_TransferBlob blob, File file})> artwork,
+});
+
+final class _LibraryTransferStore {
+  _LibraryTransferStore(this._library, {bool Function()? isCancelled})
+    : _isCancelled = isCancelled;
+
+  final LocalLibraryController _library;
+  final bool Function()? _isCancelled;
+  bool _cancelled = false;
+  _TransferReader? _reader;
+  Completer<void>? _publishing;
+
+  Future<void>? get scanBarrier => _publishing?.future;
+
+  Database get _db => _library._db;
+  Directory get _parent => _library._customArtworkDir.parent.absolute;
+
+  void _requireOpen() {
+    if (_library._disposed) throw StateError('The local library is closed.');
+    if (_cancelled || (_isCancelled?.call() ?? false)) {
+      throw StateError('Library transfer was cancelled.');
+    }
+  }
+
+  Future<void> cancel() async {
+    _cancelled = true;
+    await _reader?.cancel();
+  }
+
+  String _deviceSecret() {
+    _db.execute('''
+      INSERT OR IGNORE INTO local_meta (key, value)
+      VALUES ('transfer_secret', lower(hex(randomblob(32))))
+    ''');
+    return _db
+            .select(
+              "SELECT value FROM local_meta WHERE key = 'transfer_secret'",
+            )
+            .single['value']
+        as String;
+  }
+
+  Stream<List<int>> export({
+    required List<String> favorites,
+    required List<String> queue,
+    required int? queueIndex,
+    required int positionMs,
+  }) async* {
+    final outgoing = _prepareExport(favorites, queue, queueIndex, positionMs);
+    final ready = outgoing.then(
+      (_) => true,
+      onError: (Object _, StackTrace _) => true,
+    );
+    try {
+      // Transport interprets empty chunks as authenticated progress; they are
+      // not part of the archive and also work with direct stream consumers.
+      while (true) {
+        final tick = Completer<bool>();
+        final timer = Timer(
+          const Duration(seconds: 5),
+          () => tick.complete(false),
+        );
+        final complete = await Future.any([ready, tick.future]);
+        timer.cancel();
+        if (complete) break;
+        yield const <int>[];
+      }
+      final archive = await outgoing;
+      final header = ByteData(4)..setUint32(0, archive.manifest.length);
+      yield header.buffer.asUint8List();
+      yield archive.manifest;
+      for (final files in [archive.media, archive.artwork]) {
+        for (final item in files) {
+          _requireOpen();
+          yield* _sendTransferFile(item.file, item.blob);
+        }
+      }
+    } finally {
+      _cancelled = true;
+    }
+  }
+
+  Future<_OutgoingTransfer> _prepareExport(
+    List<String> favorites,
+    List<String> queue,
+    int? queueIndex,
+    int positionMs,
+  ) async {
+    _requireOpen();
+    _archiveInt(positionMs, _maxTransferTime);
+    if (queueIndex != null) _archiveInt(queueIndex, queue.length - 1);
+    if (favorites.length + queue.length > _maxTransferReferences) {
+      _invalidArchive();
+    }
+
+    final secret = utf8.encode(_deviceSecret());
+    final device = sha256.convert(secret).toString();
+    final ids = Hmac(sha256, secret);
+    // These SQLite snapshots don't span any await or depend on the filtered UI.
+    final rows = _db.select(
+      '''
+      SELECT t.path, t.title, t.artist, t.album, t.duration_us, t.size, t.mtime_ms,
+        o.title AS override_title, o.artist AS override_artist, o.artwork_path,
+        d.decision
+      FROM local_track t
+      LEFT JOIN local_track_override o ON t.path = o.path
+      LEFT JOIN local_duplicate_decision d ON t.path = d.path
+      ORDER BY t.path LIMIT ?
+    ''',
+      [_maxTransferItems + 1],
+    );
+    final playlistRows = _db.select(
+      '''
+      SELECT p.*, x.origin_device, x.origin_id FROM user_playlist p
+      LEFT JOIN local_transfer_playlist x ON p.id = x.playlist_id
+      ORDER BY p.created_at, p.id LIMIT ?
+    ''',
+      [_maxTransferItems + 1],
+    );
+    final memberships = _db.select(
+      '''
+      SELECT playlist_id, track_key FROM user_playlist_track
+      ORDER BY playlist_id, position, added_at LIMIT ?
+    ''',
+      [_maxTransferReferences + 1],
+    );
+    if (rows.length > _maxTransferItems ||
+        playlistRows.length > _maxTransferItems ||
+        memberships.length > _maxTransferReferences) {
+      _invalidArchive();
+    }
+    final favoriteKeys = {..._library.favoritePaths, ...favorites};
+    final queueKeys = List<String>.of(queue);
+    final media = <String, ({_TransferBlob blob, File file})>{};
+    final artwork = <String, ({_TransferBlob blob, File file})>{};
+    final trackIds = <String, String>{};
+    final tracks = <_TransferTrack>[];
+    var payloadBytes = 0;
+
+    for (final row in rows) {
+      _requireOpen();
+      final path = row['path'] as String;
+      if (!isSupportedAudioPath(path)) continue;
+      final file = File(path);
+      final hashed = await _hashTransferFile(
+        file,
+        maxSize: _maxMediaBytes,
+        checkCancelled: _requireOpen,
+      );
+      if (hashed == null) continue; // An unavailable or stale catalog entry.
+      if (!media.containsKey(hashed.blob.hash)) {
+        media[hashed.blob.hash] = (blob: hashed.blob, file: file);
+        payloadBytes += hashed.blob.size;
+      }
+      if (payloadBytes > _maxTransferBytes) _invalidArchive();
+      final id = ids.convert(utf8.encode('track\u0000$path')).toString();
+      trackIds[path] = id;
+      _TransferOverride? override;
+      if (row['override_title'] != null) {
+        String? artHash;
+        final artworkPath = row['artwork_path'] as String;
+        if (artworkPath.isNotEmpty) {
+          final artFile = File(artworkPath);
+          final art = await _hashTransferFile(
+            artFile,
+            maxSize: _maxArtworkBytes,
+            checkCancelled: _requireOpen,
+          );
+          if (art != null) {
+            artHash = art.blob.hash;
+            if (!artwork.containsKey(artHash)) {
+              if (!await _validTransferArtwork(artFile)) {
+                throw const FormatException(
+                  'Invalid custom artwork in the local library.',
+                );
+              }
+              artwork[artHash] = (blob: art.blob, file: artFile);
+              payloadBytes += art.blob.size;
+            }
+          }
+        }
+        override = (
+          title: _archiveText(row['override_title']),
+          artist: _archiveText(row['override_artist']),
+          art: artHash,
+        );
+      }
+      if (payloadBytes > _maxTransferBytes) _invalidArchive();
+      // A file can be edited between scans. Send tags that describe the bytes
+      // being sent, while preserving the separately stored user overrides.
+      final reread =
+          row['size'] != hashed.stat.size ||
+              row['mtime_ms'] != hashed.stat.modified.millisecondsSinceEpoch
+          ? await _library._readMetadata(path)
+          : null;
+      final duration =
+          reread?.duration.inMicroseconds ?? row['duration_us'] as int;
+      tracks.add((
+        id: id,
+        media: hashed.blob.hash,
+        extension: path.substring(path.lastIndexOf('.')).toLowerCase(),
+        title: _archiveText(reread?.title ?? row['title']),
+        artist: _archiveText(reread?.artist ?? row['artist']),
+        album: _archiveText(reread?.album ?? row['album']),
+        durationUs: _archiveInt(max(0, duration), _maxTransferTime),
+        override: override,
+        decision: row['decision'] as String?,
+      ));
+    }
+
+    final playlistTracks = <String, List<String>>{};
+    var referenceCount = 0;
+    for (final row in memberships) {
+      final trackId = trackIds[row['track_key']];
+      if (trackId == null) continue;
+      (playlistTracks[row['playlist_id'] as String] ??= []).add(trackId);
+      referenceCount++;
+    }
+    final playlists = <_TransferPlaylist>[];
+    for (final row in playlistRows) {
+      final localId = row['id'] as String;
+      playlists.add((
+        device: (row['origin_device'] as String?) ?? device,
+        id:
+            (row['origin_id'] as String?) ??
+            ids.convert(utf8.encode('playlist\u0000$localId')).toString(),
+        name: _archiveText(row['name']),
+        createdAt: _archiveInt(row['created_at'], _maxTransferTime),
+        updatedAt: _archiveInt(row['updated_at'], _maxTransferTime),
+        tracks: playlistTracks[localId] ?? const [],
+      ));
+    }
+    final selectedFavorites = [
+      for (final path in favoriteKeys) ?trackIds[path],
+    ];
+    final selectedQueue = <String>[];
+    int? selectedQueueIndex;
+    for (var i = 0; i < queueKeys.length; i++) {
+      final id = trackIds[queueKeys[i]];
+      if (id == null) continue;
+      if (i == queueIndex) selectedQueueIndex = selectedQueue.length;
+      selectedQueue.add(id);
+    }
+    referenceCount += selectedFavorites.length + selectedQueue.length;
+    if (referenceCount > _maxTransferReferences) _invalidArchive();
+
+    final manifest = _TransferManifest(
+      device: device,
+      media: [for (final item in media.values) item.blob],
+      artwork: [for (final item in artwork.values) item.blob],
+      tracks: tracks,
+      playlists: playlists,
+      favorites: selectedFavorites,
+      queue: selectedQueue,
+      queueIndex: selectedQueueIndex,
+      positionMs: selectedQueueIndex == null ? 0 : positionMs,
+    ).encode();
+    return (manifest: manifest, media: media.values, artwork: artwork.values);
+  }
+
+  Future<_TransferResult> receive(Stream<List<int>> data) async {
+    final reader = _reader = _TransferReader(data);
+    Directory? stage;
+    final published = <File>[];
+    final createdDirectories = <Directory>[];
+    var committed = false;
+    var stagedBytes = 0;
+    try {
+      _requireOpen();
+      final manifest = await reader.readManifest();
+      _requireOpen();
+      // Overlap hashing existing, size-matched originals with the download.
+      // The future is awaited before publication; don't surface errors twice.
+      final checked = <String, _CheckedTransferPath>{};
+      final matching = _findExactMatches(manifest.media, checked);
+      matching.ignore();
+      stage = await _parent.createTemp('.sone-transfer-');
+      final media = <String, File>{};
+      final artwork = <String, File>{};
+      final signatures = <String, String>{};
+      var index = 0;
+      for (final blob in manifest.media) {
+        _requireOpen();
+        stagedBytes += blob.size;
+        final file = File(_join(stage.path, 'media-${index++}'));
+        await reader.readBlob(file, blob, checkCancelled: _requireOpen);
+        signatures[blob.hash] = await computeAudioContentSignature(file.path);
+        media[blob.hash] = file;
+      }
+      for (final blob in manifest.artwork) {
+        _requireOpen();
+        stagedBytes += blob.size;
+        final file = File(_join(stage.path, 'art-${index++}'));
+        await reader.readBlob(file, blob, checkCancelled: _requireOpen);
+        if (!await _validTransferArtwork(file)) {
+          throw const FormatException(
+            'Invalid custom artwork in library transfer.',
+          );
+        }
+        artwork[blob.hash] = file;
+      }
+      await reader.expectEnd();
+      _requireOpen();
+
+      await matching;
+      _requireOpen();
+      // Stop an in-flight scan from publishing an old snapshot, but don't
+      // wait on a possibly slow tag read. A suspended scan can restart later.
+      _publishing = Completer<void>();
+      _library._generation++;
+      final candidates = await _findExactMatches(manifest.media, checked);
+      _requireOpen();
+      final assignments = _assignMatches(manifest, candidates);
+      final targets = <String, _TransferTarget>{};
+      final nonce = _folderBasename(stage.path).substring(1);
+      final claimedStageFiles = <String>{};
+      Future<File> claim(File file) async {
+        if (claimedStageFiles.add(file.path)) return file;
+        stagedBytes += await file.length();
+        if (stagedBytes > _maxTransferBytes) _invalidArchive();
+        return file.copy(_join(stage!.path, 'copy-${index++}'));
+      }
+
+      for (final track in manifest.tracks) {
+        _requireOpen();
+        final assignment = assignments[track.id]!;
+        if (targets.containsKey(assignment.id)) continue;
+        final representative = assignment.track;
+        final match = assignment.existing;
+        final path =
+            match?.path ??
+            _join(
+              _library._transferredMusicDir.path,
+              '$nonce-${index++}${representative.extension}',
+            );
+        final cover = representative.override?.art;
+        final String artworkPath;
+        File? stagedArt;
+        FileStat? reusedArtwork;
+        if (cover == null) {
+          artworkPath = '';
+        } else {
+          final currentPath = _library._trackOverrides[path]?.artworkPath;
+          final current = currentPath == null || currentPath.isEmpty
+              ? null
+              : await _hashTransferFile(
+                  File(currentPath),
+                  maxSize: _maxArtworkBytes,
+                  strict: false,
+                  checkCancelled: _requireOpen,
+                );
+          if (current?.blob.hash == cover) {
+            // Revalidate the existing cover at publication below if reused.
+            artworkPath = currentPath!;
+            reusedArtwork = current!.stat;
+          } else {
+            stagedArt = await claim(artwork[cover]!);
+            artworkPath = _join(
+              _library._customArtworkDir.absolute.path,
+              'transfer-$nonce-${index++}.img',
+            );
+          }
+        }
+        final stagedMedia = match == null
+            ? await claim(media[track.media]!)
+            : null;
+        final meta = await _library._readMetadata(
+          (stagedMedia ?? File(match!.path)).path,
+        );
+        _requireOpen();
+        targets[assignment.id] = (
+          track: representative,
+          existing: match,
+          stagedMedia: stagedMedia,
+          path: path,
+          stagedArt: stagedArt,
+          reusedArtwork: reusedArtwork,
+          artworkPath: artworkPath,
+          albumArtist: meta.albumArtist,
+          artistsJson: LocalLibraryController._encodeArtistsJson(meta.artists),
+        );
+      }
+      _requireOpen();
+      for (final target in targets.values) {
+        final existing = target.existing;
+        if (existing != null &&
+            !_matchesTransferStat(existing.path, existing.stat)) {
+          throw StateError(
+            'A matching local track changed during the transfer.',
+          );
+        }
+        if (target.stagedArt == null &&
+            target.artworkPath.isNotEmpty &&
+            (_library._trackOverrides[target.path]?.artworkPath !=
+                    target.artworkPath ||
+                !_matchesTransferStat(
+                  target.artworkPath,
+                  target.reusedArtwork!,
+                ))) {
+          throw StateError(
+            'Matching custom artwork changed during the transfer.',
+          );
+        }
+        if (target.stagedMedia != null) {
+          _placeFile(
+            target.stagedMedia!,
+            target.path,
+            published,
+            createdDirectories,
+          );
+        }
+        if (target.stagedArt != null) {
+          _placeFile(
+            target.stagedArt!,
+            target.artworkPath,
+            published,
+            createdDirectories,
+          );
+        }
+      }
+      final paths = {
+        for (final track in manifest.tracks)
+          track.id: targets[assignments[track.id]!.id]!.path,
+      };
+      final oldArt = <String>{};
+      final result = _publish(
+        manifest,
+        targets.values,
+        signatures,
+        paths,
+        oldArt,
+      );
+      committed = true;
+      for (final path in oldArt) {
+        if (_db.select(
+              'SELECT 1 FROM local_track_override WHERE artwork_path = ? LIMIT 1',
+              [path],
+            ).isEmpty &&
+            File(path).parent.absolute.path ==
+                _library._customArtworkDir.absolute.path) {
+          LocalLibraryController._deleteFileQuietly(path);
+        }
+      }
+      _library._refreshAfterTransfer(
+        artworkChanged: result.touchedTracks.isNotEmpty,
+      );
+      return result;
+    } finally {
+      _cancelled = true;
+      _publishing?.complete();
+      _publishing = null;
+      if (!committed) {
+        for (final file in published) {
+          LocalLibraryController._deleteFileQuietly(file.path);
+        }
+        for (final directory in createdDirectories) {
+          try {
+            directory.deleteSync();
+          } on FileSystemException {
+            // Don't remove unrelated files or mask the transfer error.
+          }
+        }
+      }
+      if (stage != null) {
+        try {
+          await stage.delete(recursive: true);
+        } on FileSystemException {
+          // Staging is never scanned or published; don't mask the transfer result.
+        }
+      }
+      await reader.cancel();
+      _reader = null;
+    }
+  }
+
+  Future<Map<String, List<_TransferCandidate>>> _findExactMatches(
+    List<_TransferBlob> media,
+    Map<String, _CheckedTransferPath> checked,
+  ) async {
+    final hashes = {for (final blob in media) blob.hash};
+    final sizes = {for (final blob in media) blob.size};
+    final matches = <String, List<_TransferCandidate>>{};
+    if (sizes.isEmpty) return matches;
+    final paths = _db.select(
+      'SELECT path, size, mtime_ms FROM local_track ORDER BY path',
+    );
+    final visible = {for (final track in _library.tracks) track.localPath};
+    for (final row in paths) {
+      _requireOpen();
+      final path = row['path'] as String;
+      final catalog = (row['size'] as int, row['mtime_ms'] as int);
+      final previous = checked[path];
+      final hashed = previous?.catalog == catalog
+          ? previous!.file
+          : await _hashTransferFile(
+              File(path),
+              maxSize: _maxMediaBytes,
+              allowedSizes: sizes,
+              strict: false,
+              checkCancelled: _requireOpen,
+            );
+      checked[path] = (catalog: catalog, file: hashed);
+      if (hashed == null || !hashes.contains(hashed.blob.hash)) continue;
+      (matches[hashed.blob.hash] ??= []).add((path: path, stat: hashed.stat));
+    }
+    for (final candidates in matches.values) {
+      // Prefer the receiver's visible copy, then a deterministic path order.
+      candidates.sort((a, b) {
+        final visibility =
+            (visible.contains(b.path) ? 1 : 0) -
+            (visible.contains(a.path) ? 1 : 0);
+        return visibility == 0 ? a.path.compareTo(b.path) : visibility;
+      });
+    }
+    return matches;
+  }
+
+  Map<String, _TransferAssignment> _assignMatches(
+    _TransferManifest manifest,
+    Map<String, List<_TransferCandidate>> candidates,
+  ) {
+    final priorPaths = {
+      for (final row in _db.select(
+        '''
+        SELECT track_id, path FROM local_transfer_track WHERE device = ?
+      ''',
+        [manifest.device],
+      ))
+        row['track_id'] as String: row['path'] as String,
+    };
+    final exactPaths = <String, _TransferCandidate>{
+      for (final group in candidates.values)
+        for (final candidate in group) candidate.path: candidate,
+    };
+    final hashByPath = {
+      for (final entry in candidates.entries)
+        for (final candidate in entry.value) candidate.path: entry.key,
+    };
+    final claimed = <String>{};
+    final assignments = <String, _TransferAssignment>{};
+    final equivalent = <Object, _TransferAssignment>{};
+    final cursor = <String, int>{};
+    Object values(_TransferTrack track) => (
+      track.media,
+      track.title,
+      track.artist,
+      track.album,
+      track.durationUs,
+      track.override,
+      track.decision,
+    );
+
+    // First reserve exact matches associated with this sender in previous
+    // transfers. A sender path whose bytes changed is a distinct file version.
+    final reserved = <String, _TransferAssignment>{};
+    for (final track in manifest.tracks) {
+      final path = priorPaths[track.id];
+      if (path == null || hashByPath[path] != track.media) continue;
+      final previous = reserved[path];
+      if (previous != null) {
+        if (values(previous.track) == values(track)) {
+          assignments[track.id] = previous;
+        }
+        continue;
+      }
+      claimed.add(path);
+      final assignment = _TransferAssignment(track.id, track, exactPaths[path]);
+      reserved[path] = assignment;
+      assignments[track.id] = assignment;
+      equivalent.putIfAbsent(values(track), () => assignment);
+    }
+    for (final track in manifest.tracks) {
+      if (assignments.containsKey(track.id)) continue;
+      final options = candidates[track.media] ?? const <_TransferCandidate>[];
+      var next = cursor[track.media] ?? 0;
+      while (next < options.length && claimed.contains(options[next].path)) {
+        next++;
+      }
+      final key = values(track);
+      if (next < options.length) {
+        final option = options[next];
+        claimed.add(option.path);
+        cursor[track.media] = next + 1;
+        final assignment = _TransferAssignment(track.id, track, option);
+        assignments[track.id] = assignment;
+        equivalent.putIfAbsent(key, () => assignment);
+      } else {
+        cursor[track.media] = next;
+        // Collapse copies with identical library data, but retain distinct
+        // edits or duplicate visibility rules on otherwise identical media.
+        assignments[track.id] = equivalent.putIfAbsent(
+          key,
+          () => _TransferAssignment(track.id, track, null),
+        );
+      }
+    }
+    return assignments;
+  }
+
+  _TransferResult _publish(
+    _TransferManifest manifest,
+    Iterable<_TransferTarget> targets,
+    Map<String, String> signatures,
+    Map<String, String> paths,
+    Set<String> oldArt,
+  ) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final touched = paths.values.toSet();
+    final favorites = {for (final id in manifest.favorites) paths[id]!};
+    final queue = [for (final id in manifest.queue) paths[id]!];
+    final managedPath = _library._transferredMusicDir.path;
+    _db.execute('BEGIN IMMEDIATE');
+    try {
+      if (targets.any((target) => target.stagedMedia != null)) {
+        _db.execute(
+          'INSERT OR IGNORE INTO local_folder (path, label, added_at) VALUES (?, ?, ?)',
+          [managedPath, _transferFolderLabel, now],
+        );
+      }
+      for (final target in targets) {
+        final path = target.path;
+        final track = target.track;
+        final existing = target.existing;
+        var folder = managedPath;
+        if (existing != null) {
+          final rows = _db.select(
+            'SELECT folder_path, size, mtime_ms FROM local_track WHERE path = ?',
+            [path],
+          );
+          if (rows.isEmpty) {
+            throw StateError(
+              'A matching local track was removed during the transfer.',
+            );
+          }
+          folder = rows.single['folder_path'] as String;
+          if (rows.single['size'] != existing.stat.size ||
+              rows.single['mtime_ms'] !=
+                  existing.stat.modified.millisecondsSinceEpoch) {
+            _db.execute('DELETE FROM local_embedded_art WHERE path = ?', [
+              path,
+            ]);
+          }
+        } else {
+          _db.execute('INSERT INTO local_transfer_media (path) VALUES (?)', [
+            path,
+          ]);
+        }
+        final stat = existing?.stat ?? File(path).statSync();
+        _db.execute(
+          '''
+          INSERT INTO local_track (path, folder_path, mtime_ms, size, title, artist,
+            album, album_artist, artists_json, duration_us, audio_sig, duration_revision, metadata_revision)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(path) DO UPDATE SET
+            mtime_ms = excluded.mtime_ms, size = excluded.size, title = excluded.title,
+            artist = excluded.artist, album = excluded.album,
+            album_artist = excluded.album_artist, artists_json = excluded.artists_json,
+            duration_us = excluded.duration_us, audio_sig = excluded.audio_sig,
+            duration_revision = excluded.duration_revision,
+            metadata_revision = excluded.metadata_revision
+        ''',
+          [
+            path,
+            folder,
+            stat.modified.millisecondsSinceEpoch,
+            stat.size,
+            track.title,
+            track.artist,
+            track.album,
+            target.albumArtist,
+            target.artistsJson,
+            track.durationUs,
+            signatures[track.media],
+            LocalLibraryController._durationRevision,
+            LocalLibraryController._metadataRevision,
+          ],
+        );
+        final previousArt = _library._trackOverrides[path]?.artworkPath;
+        if (previousArt != null &&
+            previousArt.isNotEmpty &&
+            previousArt != target.artworkPath) {
+          oldArt.add(previousArt);
+        }
+        final override = track.override;
+        if (override == null) {
+          _db.execute('DELETE FROM local_track_override WHERE path = ?', [
+            path,
+          ]);
+        } else {
+          _db.execute(
+            '''
+            INSERT INTO local_track_override (path, title, artist, artwork_path, updated_at)
+            VALUES (?, ?, ?, ?, ?) ON CONFLICT(path) DO UPDATE SET title = excluded.title,
+              artist = excluded.artist, artwork_path = excluded.artwork_path,
+              updated_at = excluded.updated_at
+          ''',
+            [path, override.title, override.artist, target.artworkPath, now],
+          );
+        }
+        final decision = track.decision;
+        if (decision == null) {
+          _db.execute('DELETE FROM local_duplicate_decision WHERE path = ?', [
+            path,
+          ]);
+        } else {
+          _db.execute(
+            '''
+            INSERT INTO local_duplicate_decision (path, group_key, decision, updated_at)
+            VALUES (?, ?, ?, ?) ON CONFLICT(path) DO UPDATE SET group_key = excluded.group_key,
+              decision = excluded.decision, updated_at = excluded.updated_at
+          ''',
+            [path, 'transfer:${track.media}', decision, now],
+          );
+        }
+        _db.execute('DELETE FROM local_removed_track WHERE path = ?', [path]);
+        if (favorites.contains(path)) {
+          _db.execute(
+            'INSERT OR IGNORE INTO local_favorite (path) VALUES (?)',
+            [path],
+          );
+        } else {
+          _db.execute('DELETE FROM local_favorite WHERE path = ?', [path]);
+        }
+      }
+      for (final entry in paths.entries) {
+        _db.execute(
+          '''
+          INSERT INTO local_transfer_track (device, track_id, path) VALUES (?, ?, ?)
+          ON CONFLICT(device, track_id) DO UPDATE SET path = excluded.path
+        ''',
+          [manifest.device, entry.key, entry.value],
+        );
+      }
+      _restorePlaylists(manifest.playlists, paths);
+      _db.execute('COMMIT');
+    } catch (_) {
+      _db.execute('ROLLBACK');
+      rethrow;
+    }
+    return (
+      touchedTracks: touched.toList(),
+      favorites: favorites.toList(),
+      queue: queue,
+      queueIndex: manifest.queueIndex,
+      positionMs: manifest.positionMs,
+    );
+  }
+
+  void _restorePlaylists(
+    List<_TransferPlaylist> playlists,
+    Map<String, String> paths,
+  ) {
+    if (playlists.isEmpty) return;
+    final secret = utf8.encode(_deviceSecret());
+    final device = sha256.convert(secret).toString();
+    final ids = Hmac(sha256, secret);
+    final nativeIds = {
+      for (final row in _db.select(
+        '''
+        SELECT p.id FROM user_playlist p
+        WHERE NOT EXISTS (SELECT 1 FROM local_transfer_playlist x WHERE x.playlist_id = p.id)
+      ''',
+      ))
+        ids.convert(utf8.encode('playlist\u0000${row['id']}')).toString():
+            row['id'] as String,
+    };
+    for (final playlist in playlists) {
+      final existing = _db.select(
+        '''
+        SELECT playlist_id FROM local_transfer_playlist WHERE origin_device = ? AND origin_id = ?
+      ''',
+        [playlist.device, playlist.id],
+      );
+      final id = existing.isNotEmpty
+          ? existing.single['playlist_id'] as String
+          : (playlist.device == device ? nativeIds[playlist.id] : null) ??
+                (_db
+                        .select(
+                          "SELECT 'import_' || lower(hex(randomblob(16))) AS id",
+                        )
+                        .single['id']
+                    as String);
+      _db.execute(
+        '''
+        INSERT INTO user_playlist (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET name = excluded.name, created_at = excluded.created_at,
+          updated_at = excluded.updated_at
+      ''',
+        [id, playlist.name, playlist.createdAt, playlist.updatedAt],
+      );
+      if (existing.isEmpty) {
+        _db.execute(
+          '''
+          INSERT INTO local_transfer_playlist (playlist_id, origin_device, origin_id) VALUES (?, ?, ?)
+        ''',
+          [id, playlist.device, playlist.id],
+        );
+      }
+      _db.execute('DELETE FROM user_playlist_track WHERE playlist_id = ?', [
+        id,
+      ]);
+      var position = 0;
+      for (final path in {for (final track in playlist.tracks) paths[track]!}) {
+        _db.execute(
+          '''
+          INSERT INTO user_playlist_track (playlist_id, track_key, position, added_at) VALUES (?, ?, ?, ?)
+        ''',
+          [id, path, position++, playlist.createdAt],
+        );
+      }
+    }
+  }
+}
+
+final class _TransferAssignment {
+  const _TransferAssignment(this.id, this.track, this.existing);
+
+  final String id;
+  final _TransferTrack track;
+  final _TransferCandidate? existing;
+}
+
+bool _sameTransferStat(FileStat a, FileStat b) =>
+    a.type == FileSystemEntityType.file &&
+    b.type == FileSystemEntityType.file &&
+    a.size == b.size &&
+    a.modified == b.modified &&
+    a.changed == b.changed;
+
+bool _matchesTransferStat(String path, FileStat stat) =>
+    FileSystemEntity.typeSync(path, followLinks: false) ==
+        FileSystemEntityType.file &&
+    _sameTransferStat(stat, File(path).statSync());
+
+Future<bool> _validTransferArtwork(File file) async {
+  final handle = await file.open();
+  final Uint8List bytes;
+  try {
+    bytes = await handle.read(_maxArtworkBytes + 1);
+  } finally {
+    await handle.close();
+  }
+  if (!RemoteArtworkStore.isValidImageBytes(bytes)) return false;
+  final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+  try {
+    final image = await ui.ImageDescriptor.encoded(buffer);
+    try {
+      return image.width > 0 &&
+          image.height > 0 &&
+          image.width <= 8192 &&
+          image.height <= 8192 &&
+          image.width * image.height <= 24000000;
+    } finally {
+      image.dispose();
+    }
+  } on Exception {
+    return false;
+  } finally {
+    buffer.dispose();
+  }
+}
+
+Future<_HashedFile?> _hashTransferFile(
+  File file, {
+  required int maxSize,
+  Set<int>? allowedSizes,
+  bool strict = true,
+  void Function()? checkCancelled,
+}) async {
+  try {
+    if (await FileSystemEntity.type(file.path, followLinks: false) !=
+        FileSystemEntityType.file) {
+      return null;
+    }
+    final before = await file.stat();
+    if (before.type != FileSystemEntityType.file ||
+        before.size == 0 ||
+        (allowedSizes != null && !allowedSizes.contains(before.size))) {
+      return null;
+    }
+    if (before.size > maxSize) {
+      throw const FormatException('A library transfer file is too large.');
+    }
+    final digest = _TransferDigest();
+    var size = 0;
+    await for (final chunk in file.openRead()) {
+      checkCancelled?.call();
+      size += chunk.length;
+      if (size > before.size) {
+        throw const FileSystemException(
+          'A library file changed during transfer.',
+        );
+      }
+      digest.input.add(chunk);
+    }
+    digest.input.close();
+    if (size != before.size || !_sameTransferStat(before, await file.stat())) {
+      throw const FileSystemException(
+        'A library file changed during transfer.',
+      );
+    }
+    return (blob: (hash: digest.value.toString(), size: size), stat: before);
+  } on FileSystemException {
+    if (strict) rethrow;
+    return null;
+  } on FormatException {
+    if (strict) rethrow;
+    return null;
+  }
+}
+
+Stream<List<int>> _sendTransferFile(File file, _TransferBlob blob) async* {
+  final digest = _TransferDigest();
+  var size = 0;
+  await for (final chunk in file.openRead()) {
+    size += chunk.length;
+    if (size > blob.size) {
+      throw const FileSystemException(
+        'A library file changed during transfer.',
+      );
+    }
+    digest.input.add(chunk);
+    yield chunk;
+  }
+  digest.input.close();
+  if (size != blob.size || digest.value.toString() != blob.hash) {
+    throw const FileSystemException('A library file changed during transfer.');
+  }
+}
+
+void _placeFile(
+  File source,
+  String path,
+  List<File> published,
+  List<Directory> createdDirectories,
+) {
+  final directory = File(path).parent;
+  if (FileSystemEntity.typeSync(directory.path, followLinks: false) ==
+      FileSystemEntityType.notFound) {
+    directory.createSync();
+    createdDirectories.add(directory);
+  }
+  if (FileSystemEntity.typeSync(directory.path, followLinks: false) !=
+          FileSystemEntityType.directory ||
+      FileSystemEntity.typeSync(path, followLinks: false) !=
+          FileSystemEntityType.notFound) {
+    throw const FileSystemException(
+      'The library transfer destination is not safe.',
+    );
+  }
+  published.add(source.renameSync(path));
+}

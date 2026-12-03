@@ -45,12 +45,17 @@ final class UpdateController extends ChangeNotifier {
   UpdateStatus _status = UpdateStatus.idle;
   UpdateProblem? _problem;
   int _percentage = 0;
+  int _receivedBytes = 0;
+  int _lastNotifiedBytes = 0;
   bool _disposed = false;
 
   String? get installedVersion => _installedVersion;
   GitHubRelease? get release => _release;
   UpdateStatus get status => _status;
   UpdateProblem? get problem => _problem;
+  int get percentage => _percentage;
+  int get receivedBytes => _receivedBytes;
+  int? get totalBytes => _release?.androidApk?.size;
   double get progress => _percentage / 100;
   bool get supportsAndroidInstall => _android != null;
   bool get busy => switch (_status) {
@@ -143,12 +148,22 @@ final class UpdateController extends ChangeNotifier {
     }
     _problem = null;
     _percentage = 0;
+    _receivedBytes = 0;
+    _lastNotifiedBytes = 0;
     _setStatus(UpdateStatus.downloading);
     try {
       final apk = await android.download(asset, (received) {
-        final percent = (received * 100) ~/ asset.size;
-        if (!_disposed && percent != _percentage) {
+        if (_disposed) return;
+        final clamped = received.clamp(0, asset.size);
+        final percent = asset.size > 0
+            ? ((clamped * 100) ~/ asset.size).clamp(0, 100)
+            : 0;
+        final byteStep =
+            clamped - _lastNotifiedBytes >= 131072 || clamped >= asset.size;
+        _receivedBytes = clamped;
+        if (percent != _percentage || byteStep) {
           _percentage = percent;
+          _lastNotifiedBytes = clamped;
           notifyListeners();
         }
       });

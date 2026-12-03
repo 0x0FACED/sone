@@ -157,6 +157,7 @@ final class SoneIconButton extends StatefulWidget {
     this.selected,
     this.filled = false,
     this.backgroundColor,
+    this.spinning = false,
     super.key,
   });
 
@@ -167,6 +168,7 @@ final class SoneIconButton extends StatefulWidget {
   final bool? selected;
   final bool filled;
   final Color? backgroundColor;
+  final bool spinning;
 
   @override
   State<SoneIconButton> createState() => _SoneIconButtonState();
@@ -217,9 +219,11 @@ final class _SoneIconButtonState extends State<SoneIconButton> {
           : null,
       disabledForegroundColor: SonePalette.dim,
     );
+    final icon = Icon(widget.icon);
+    final animatedIcon = widget.spinning ? SoneSpinningIcon(child: icon) : icon;
     final button = widget.filled
         ? IconButton.filled(
-            icon: Icon(widget.icon),
+            icon: animatedIcon,
             iconSize: widget.iconSize,
             tooltip: widget.tooltip,
             onPressed: widget.onPressed,
@@ -227,7 +231,7 @@ final class _SoneIconButtonState extends State<SoneIconButton> {
             style: style,
           )
         : IconButton(
-            icon: Icon(widget.icon),
+            icon: animatedIcon,
             iconSize: widget.iconSize,
             tooltip: widget.tooltip,
             isSelected: widget.selected,
@@ -241,6 +245,45 @@ final class _SoneIconButtonState extends State<SoneIconButton> {
       child: button,
     );
   }
+}
+
+/// Spins [child] continuously unless platform animations are disabled.
+final class SoneSpinningIcon extends StatefulWidget {
+  const SoneSpinningIcon({required this.child, super.key});
+  final Widget child;
+
+  @override
+  State<SoneSpinningIcon> createState() => _SoneSpinningIconState();
+}
+
+final class _SoneSpinningIconState extends State<SoneSpinningIcon>
+    with SingleTickerProviderStateMixin {
+  late final _rotation = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 960),
+  );
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _rotation.stop();
+      _rotation.value = 0;
+    } else if (!_rotation.isAnimating) {
+      _rotation.repeat();
+    }
+  }
+
+  @override
+  void dispose() {
+    _rotation.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => MediaQuery.disableAnimationsOf(context)
+      ? widget.child
+      : RotationTransition(turns: _rotation, child: widget.child);
 }
 
 final class SoneSearchField extends StatelessWidget {
@@ -366,7 +409,8 @@ final class _SoneFilterButtonState extends State<SoneFilterButton> {
 
   @override
   Widget build(BuildContext context) {
-    final colors = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
     return Semantics(
       selected: widget.selected,
       child: SonePressScale(
@@ -388,7 +432,9 @@ final class _SoneFilterButtonState extends State<SoneFilterButton> {
             ),
             tapTargetSize: MaterialTapTargetSize.shrinkWrap,
             visualDensity: VisualDensity.standard,
-            textStyle: SoneType.title.copyWith(fontSize: 13),
+            textStyle: theme.textTheme.labelLarge?.merge(
+              SoneType.title.copyWith(fontSize: 13),
+            ),
             shape: const RoundedRectangleBorder(
               borderRadius: BorderRadius.all(
                 Radius.circular(SoneRadius.control),

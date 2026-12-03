@@ -224,23 +224,33 @@ DuplicateAnalysisResult analyzeLibraryDuplicates({
 List<List<DuplicateCandidate>> _clusterByDuration(
   List<DuplicateCandidate> group,
 ) {
+  if (group.first.track.duration.inMilliseconds <= 0) return [group];
+  const toleranceMs = 3000;
+  const bucketWidth = toleranceMs + 1;
   final clusters = <List<DuplicateCandidate>>[];
+  // Anchors in the same bucket would have matched and cannot coexist.
+  final anchors = <int, ({int ms, int cluster})>{};
   for (final item in group) {
     final itemMs = item.track.duration.inMilliseconds;
-    List<DuplicateCandidate>? target;
-    for (final cluster in clusters) {
-      final anchorMs = cluster.first.track.duration.inMilliseconds;
-      final compatible =
-          itemMs <= 0 || anchorMs <= 0 || (itemMs - anchorMs).abs() <= 3000;
-      if (compatible) {
-        target = cluster;
-        break;
+    if (itemMs <= 0) {
+      clusters.first.add(item);
+      continue;
+    }
+    final bucket = itemMs ~/ bucketWidth;
+    var match = clusters.length;
+    for (var i = bucket - 1; i <= bucket + 1; i++) {
+      final anchor = anchors[i];
+      if (anchor != null &&
+          anchor.cluster < match &&
+          (anchor.ms - itemMs).abs() <= toleranceMs) {
+        match = anchor.cluster;
       }
     }
-    if (target != null) {
-      target.add(item);
+    if (match < clusters.length) {
+      clusters[match].add(item);
     } else {
-      clusters.add(<DuplicateCandidate>[item]);
+      anchors[bucket] = (ms: itemMs, cluster: match);
+      clusters.add([item]);
     }
   }
   return clusters;

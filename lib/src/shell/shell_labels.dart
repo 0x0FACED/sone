@@ -14,12 +14,13 @@ String sectionTitle(
     value == null ? l10n.source : sourceName(l10n, value, model),
   LibrarySection.playlist =>
     value == null ? l10n.playlist : playlistName(l10n, value, model),
-  LibrarySection.album => switch (value?.split('\u0000').last) {
+  LibrarySection.album => switch (model?.albumTitle(value ?? '') ??
+      value?.split('\u0000').last) {
     null => l10n.album,
     '' => l10n.noAlbum,
     final name => name,
   },
-  LibrarySection.artist => switch (value) {
+  LibrarySection.artist => switch (model?.artistTitle(value ?? '') ?? value) {
     null => l10n.artist,
     '' => l10n.unknownArtist,
     final name => name,
@@ -33,6 +34,7 @@ String sourceName(
   String value, [
   ShellController? model,
 ]) {
+  if (model?.isTransferredSource(value) == true) return l10n.transferredMusic;
   final knownTitle = model?.sourceTitle(value);
   final chat = model?.selectedChat;
   if (chat != null && chat.id.toString() == value) {

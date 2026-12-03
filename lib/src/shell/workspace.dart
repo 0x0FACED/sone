@@ -324,13 +324,18 @@ final class _WorkspaceState extends State<_Workspace> {
                                 ? _phoneHeaderHeight
                                 : null,
                             titleActions:
-                                _model.section == LibrarySection.library &&
+                                (_model.section == LibrarySection.library ||
+                                        _model.section ==
+                                            LibrarySection.source) &&
                                     (widget.localLibrary != null ||
                                         widget.session != null)
                                 ? _LibraryRefresh(
                                     localLibrary: widget.localLibrary,
                                     session: widget.session,
                                     compact: phone,
+                                    showActions:
+                                        _model.section ==
+                                        LibrarySection.library,
                                   )
                                 : null,
                             sourceControls:
@@ -386,7 +391,9 @@ final class _WorkspaceState extends State<_Workspace> {
               body: SafeArea(
                 maintainBottomViewPadding: phone,
                 child: phone
-                    ? _phone(library)
+                    // SafeArea only insets layout; clip translated chrome so
+                    // a dismiss drag cannot paint into the system gesture bar.
+                    ? ClipRect(child: _phone(library))
                     : _desktop(
                         library,
                         rail: rail,
@@ -545,6 +552,7 @@ final class _WorkspaceState extends State<_Workspace> {
                         icon: Icons.refresh_rounded,
                         tooltip: l10n.rescanFolders,
                         onPressed: local.scanning ? null : local.rescan,
+                        spinning: local.scanning,
                         size: actionSize,
                         iconSize: 20,
                       ),
@@ -557,6 +565,7 @@ final class _WorkspaceState extends State<_Workspace> {
                       icon: Icons.sync_rounded,
                       tooltip: l10n.syncLibrary,
                       onPressed: tg.syncing ? null : tg.sync,
+                      spinning: tg.syncing,
                       size: actionSize,
                       iconSize: 20,
                     ),
@@ -742,11 +751,12 @@ final class _LibraryRefresh extends StatelessWidget {
     required this.localLibrary,
     required this.session,
     required this.compact,
+    required this.showActions,
   });
 
   final LocalLibraryController? localLibrary;
   final MusicSession? session;
-  final bool compact;
+  final bool compact, showActions;
 
   @override
   Widget build(BuildContext context) {
@@ -756,32 +766,75 @@ final class _LibraryRefresh extends StatelessWidget {
     final size = compact ? 44.0 : 32.0;
     return ListenableBuilder(
       listenable: Listenable.merge([?local, ?tg]),
-      builder: (context, _) => Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (local != null && local.folders.isNotEmpty)
-            SoneIconButton(
-              icon: Icons.refresh_rounded,
-              tooltip: l10n.rescanFolders,
-              onPressed: local.scanning ? null : local.rescan,
-              size: size,
-              iconSize: 18,
+      builder: (context, _) {
+        final hasLocal = local != null && local.folders.isNotEmpty;
+        final hasTelegram =
+            tg != null &&
+            tg.stage == SessionStage.ready &&
+            tg.selectedChat != null;
+        if (!hasLocal && !hasTelegram) return const SizedBox.shrink();
+        return Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (showActions && hasLocal)
+              SoneIconButton(
+                icon: Icons.refresh_rounded,
+                tooltip: l10n.rescanFolders,
+                onPressed: local.scanning ? null : local.rescan,
+                spinning: local.scanning,
+                size: size,
+                iconSize: 18,
+              ),
+            if (showActions && hasTelegram && !tg.syncFailed)
+              SoneIconButton(
+                icon: Icons.sync_rounded,
+                tooltip: l10n.syncLibrary,
+                onPressed: tg.syncing ? null : tg.sync,
+                spinning: tg.syncing,
+                size: size,
+                iconSize: 18,
+              ),
+            _InlineScanStatus(
+              scanning:
+                  (hasLocal && local.scanning) || (hasTelegram && tg.syncing),
             ),
-          if (tg != null &&
-              tg.stage == SessionStage.ready &&
-              tg.selectedChat != null &&
-              !tg.syncFailed)
-            SoneIconButton(
-              icon: Icons.sync_rounded,
-              tooltip: l10n.syncLibrary,
-              onPressed: tg.syncing ? null : tg.sync,
-              size: size,
-              iconSize: 18,
-            ),
-        ],
-      ),
+          ],
+        );
+      },
     );
   }
+}
+
+final class _InlineScanStatus extends StatelessWidget {
+  const _InlineScanStatus({required this.scanning});
+
+  final bool scanning;
+
+  @override
+  Widget build(BuildContext context) => AnimatedOpacity(
+    opacity: scanning ? 1 : 0,
+    duration: MediaQuery.disableAnimationsOf(context)
+        ? Duration.zero
+        : const Duration(milliseconds: 180),
+    child: ExcludeSemantics(
+      excluding: !scanning,
+      child: Semantics(
+        liveRegion: true,
+        child: Padding(
+          padding: const EdgeInsetsDirectional.only(start: SoneSpace.xs),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 105),
+            child: Text(
+              AppLocalizations.of(context).scanningFolders,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: SoneType.metadata,
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
 }
 
 final class _SourceControls extends StatelessWidget {
@@ -815,10 +868,8 @@ final class _SourceControls extends StatelessWidget {
         ? model.localFolderForSource(model.sectionValue ?? '')
         : null;
     final telegramReady = tg != null && tg.stage == SessionStage.ready;
-    final hasLocalNotice =
-        local != null && (local.scanning || local.error != null);
-    final hasTelegramNotice =
-        tg != null && telegramReady && (tg.syncing || tg.syncFailed);
+    final hasLocalNotice = local?.error != null;
+    final hasTelegramNotice = telegramReady && tg.syncFailed;
     final showDesktopActions =
         !compact && model.section == LibrarySection.source;
 
@@ -834,11 +885,14 @@ final class _SourceControls extends StatelessWidget {
             icon: Icons.refresh_rounded,
             tooltip: l10n.rescanFolders,
             onPressed: local.scanning ? null : local.rescan,
+            spinning: local.scanning,
             size: 40,
             iconSize: 20,
           ),
       ],
-      if (local != null && currentLocalFolder != null)
+      if (local != null &&
+          currentLocalFolder != null &&
+          !local.isTransferredFolder(currentLocalFolder.path))
         TextButton.icon(
           onPressed: () =>
               unawaited(local.removeFolder(currentLocalFolder.path)),
@@ -857,6 +911,7 @@ final class _SourceControls extends StatelessWidget {
               icon: Icons.sync_rounded,
               tooltip: l10n.syncLibrary,
               onPressed: tg.syncing ? null : tg.sync,
+              spinning: tg.syncing,
               size: 40,
               iconSize: 20,
             ),
@@ -886,8 +941,8 @@ final class _SourceControls extends StatelessWidget {
               crossAxisAlignment: WrapCrossAlignment.center,
               children: actions,
             ),
-          if (local != null) LocalSyncNotice(localLibrary: local),
-          if (tg != null && telegramReady) SyncNotice(session: tg),
+          if (hasLocalNotice) LocalScanError(localLibrary: local!),
+          if (hasTelegramNotice) TelegramSyncError(session: tg),
         ],
       ),
     );

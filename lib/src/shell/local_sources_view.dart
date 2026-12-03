@@ -231,8 +231,8 @@ final class _AddLocalFolderDialogState extends State<_AddLocalFolderDialog> {
   }
 }
 
-final class LocalSyncNotice extends StatelessWidget {
-  const LocalSyncNotice({required this.localLibrary, super.key});
+final class LocalScanError extends StatelessWidget {
+  const LocalScanError({required this.localLibrary, super.key});
 
   final LocalLibraryController localLibrary;
 
@@ -240,10 +240,8 @@ final class LocalSyncNotice extends StatelessWidget {
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: localLibrary,
     builder: (context, _) {
-      final scanning = localLibrary.scanning;
       final error = localLibrary.error;
-      if (!scanning && error == null) return const SizedBox.shrink();
-      final l10n = AppLocalizations.of(context);
+      if (error == null) return const SizedBox.shrink();
       return Padding(
         padding: const EdgeInsets.only(top: SoneSpace.sm),
         child: SoneSurface(
@@ -254,20 +252,11 @@ final class LocalSyncNotice extends StatelessWidget {
             child: Row(
               spacing: SoneSpace.sm,
               children: [
-                if (scanning)
-                  const SizedBox.square(
-                    dimension: 18,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                else
-                  const Icon(Icons.error_outline_rounded, size: 18),
+                const Icon(Icons.error_outline_rounded, size: 18),
                 Expanded(
                   child: Semantics(
                     liveRegion: true,
-                    child: Text(
-                      scanning ? l10n.scanningFolders : error!,
-                      style: SoneType.metadata,
-                    ),
+                    child: Text(error, style: SoneType.metadata),
                   ),
                 ),
               ],

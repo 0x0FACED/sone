@@ -29,6 +29,10 @@ in `docs/brand/README.md`; the 34 px in-app version is `SoneMark` in
 ## Library
 Default view is a dense virtualized track list: artwork 36–44 px, title and artist, optional album/source, duration, context actions. Row height about 56 px. Show selected and playing states distinctly. Double-click or explicit play action starts playback; single-click selects. Context menu includes Play next, Add to queue, Favorite, Add to playlist and Open in Telegram where supported. The library header contains the local filter; it does not open a separate search destination. Show clear empty, indexing, offline and error states.
 
+While indexing, rotate the refresh icon and fade in a short live status in
+the heading row. Reserve that space so the filter and tracks don't move.
+Reduced motion keeps the icon static and switches the status immediately.
+
 ## Player
 Bottom bar: artwork/title/artist left; previous, play/pause, next, shuffle/repeat and seek centrally; queue and volume right. Seek preview and keyboard controls; no position jumps from stale updates. Right panel shows artwork and queue; allow queue reorder and removal. Use meaningful buffering/download status rather than pretending audio is playing.
 
@@ -39,13 +43,18 @@ fixed square; reduced motion uses static labels and an immediate cover swap.
 On phones, album and artist detail sheets slide below the stationary wordmark
 and dismiss with the same downward gesture as playlists.
 On narrow screens the mini-player follows a downward drag. Dismissing it
-stops playback and hides the card without clearing the queue. When the
-keyboard opens, the bottom chrome slides and fades from a fixed safe-area
-anchor; only the scroll viewport follows the keyboard. Reduced motion
-applies the same visibility and layout changes immediately.
+stops playback and hides the card without clearing the queue. Clip the
+translated chrome to the safe area so no part reaches the system gesture
+inset. When the keyboard opens, the bottom chrome slides and fades from a
+fixed safe-area anchor; only the scroll viewport follows the keyboard.
+Reduced motion applies the same visibility and layout changes immediately.
 
 ## Interaction
 Hover/focus/pressed/disabled/selected states; keyboard tab order and shortcuts that do not intercept text inputs. Visible focus, tooltips for icon-only actions, screen-reader labels, reduced-motion support. Use short subtle transitions, no layout shifts during artwork loading. Persist relevant UI preferences.
+
+Local library transfer lives in Settings. The desktop dialog shows a QR
+with a quiet border; Android shows a camera preview and asks for explicit
+confirmation before sending. Keep progress and errors in the same dialog.
 
 ## Visual verification
 First implement a visual prototype backed by deterministic fixture data, separate from release integrations. Include realistic long titles, missing artwork, duplicate tracks and large lists. Review screenshots at 1440x900, 1280x720, 1024x768 and 800x600 logical pixels. Check clipping, density, alignment, keyboard and loading/error states. Compare against approved references, not just whether the app compiles. Do not add more screens until the core shell and player are approved.
