@@ -96,16 +96,20 @@ final class ShellController extends ChangeNotifier {
     MusicSession? session,
     this.demo = false,
     AmbientArtworkPrefs? ambientArtworkOverride,
+    AccentPrefs? accentOverride,
   }) : _playback = playback,
        _localLibrary = localLibrary,
        _session = session,
        _ambientArtworkOverride = ambientArtworkOverride,
+       _accentOverride = accentOverride,
        _tracks = demo ? _demoTracks() : const [],
        _state = playback.state {
     ambientArtwork.value =
         ambientArtworkOverride ??
         localLibrary?.ambientArtworkPrefs ??
         const AmbientArtworkPrefs();
+    accent.value =
+        accentOverride ?? localLibrary?.accentPrefs ?? const AccentPrefs();
     if (demo) {
       _sources = _demoSources;
       for (final index in [2, 4, 7]) {
@@ -132,6 +136,7 @@ final class ShellController extends ChangeNotifier {
   final LocalLibraryController? _localLibrary;
   final MusicSession? _session;
   final AmbientArtworkPrefs? _ambientArtworkOverride;
+  final AccentPrefs? _accentOverride;
   final bool demo;
   late final StreamSubscription<PlaybackSnapshot> _playbackChanges;
   PlaybackSnapshot _state;
@@ -170,6 +175,7 @@ final class ShellController extends ChangeNotifier {
   final ambientArtwork = ValueNotifier<AmbientArtworkPrefs>(
     const AmbientArtworkPrefs(),
   );
+  final accent = ValueNotifier<AccentPrefs>(const AccentPrefs());
 
   bool get isPlaying => _state.status == PlaybackStatus.playing;
   bool get isLoading => _state.isLoading;
@@ -528,6 +534,19 @@ final class ShellController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setAccent({AccentColorPreset? preset, bool? followArtwork}) {
+    final next = accent.value.copyWith(
+      preset: preset,
+      followArtwork: followArtwork,
+    );
+    if (accent.value == next) return;
+    accent.value = next;
+    if (_accentOverride == null) {
+      unawaited(_localLibrary?.setAccentPrefs(next));
+    }
+    notifyListeners();
+  }
+
   bool isLocalSource(String source) => source.startsWith('local:');
 
   LocalFolder? localFolderForSource(String source) {
@@ -851,6 +870,11 @@ final class ShellController extends ChangeNotifier {
         ambientArtwork.value != local.ambientArtworkPrefs) {
       ambientArtwork.value = local.ambientArtworkPrefs;
     }
+    if (local != null &&
+        _accentOverride == null &&
+        accent.value != local.accentPrefs) {
+      accent.value = local.accentPrefs;
+    }
     final session = _session;
     final ready = session != null && session.stage == SessionStage.ready;
     final sessionReset = !ready && _sessionReady;
@@ -1087,6 +1111,7 @@ final class ShellController extends ChangeNotifier {
     position.dispose();
     localeOverride.dispose();
     ambientArtwork.dispose();
+    accent.dispose();
     super.dispose();
   }
 }

@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 abstract final class SonePalette {
@@ -17,6 +19,91 @@ abstract final class SonePalette {
   static final artworkOverlay = background.withValues(alpha: 0.76);
   static final controlFocus = accent.withValues(alpha: 0.20);
   static final pressedRow = foreground.withValues(alpha: 0.08);
+
+  /// Active accent palette from the ambient theme, falling back to [accent].
+  static SoneAccentPalette of(BuildContext context) =>
+      Theme.of(context).extension<SoneAccentPalette>() ??
+      SoneAccentPalette.standard;
+}
+
+/// Resolved accent tokens carried through [ThemeData.extensions].
+@immutable
+final class SoneAccentPalette extends ThemeExtension<SoneAccentPalette> {
+  const SoneAccentPalette({
+    required this.accent,
+    required this.onAccent,
+    required this.selected,
+    required this.focusOverlay,
+    required this.hoverRowFocus,
+    required this.controlFocus,
+  });
+
+  static final standard = SoneAccentPalette(
+    accent: SonePalette.accent,
+    onAccent: SonePalette.onAccent,
+    selected: SonePalette.selected,
+    focusOverlay: SonePalette.focusOverlay,
+    hoverRowFocus: SonePalette.hoverRowFocus,
+    controlFocus: SonePalette.controlFocus,
+  );
+
+  factory SoneAccentPalette.fromAccent(Color accent) {
+    if (accent.toARGB32() == SonePalette.accent.toARGB32()) {
+      return standard;
+    }
+    final hsl = HSLColor.fromColor(accent);
+    final onAccent = accent.computeLuminance() >= 0.32
+        ? hsl
+              .withLightness(0.13)
+              .withSaturation(math.min(hsl.saturation, 0.36))
+              .toColor()
+        : SonePalette.foreground;
+    return SoneAccentPalette(
+      accent: accent,
+      onAccent: onAccent,
+      selected: Color.lerp(SonePalette.surface, accent, 0.14)!,
+      focusOverlay: accent.withValues(alpha: 0.18),
+      hoverRowFocus: accent.withValues(alpha: 0.16),
+      controlFocus: accent.withValues(alpha: 0.20),
+    );
+  }
+
+  final Color accent;
+  final Color onAccent;
+  final Color selected;
+  final Color focusOverlay;
+  final Color hoverRowFocus;
+  final Color controlFocus;
+
+  @override
+  SoneAccentPalette copyWith({
+    Color? accent,
+    Color? onAccent,
+    Color? selected,
+    Color? focusOverlay,
+    Color? hoverRowFocus,
+    Color? controlFocus,
+  }) => SoneAccentPalette(
+    accent: accent ?? this.accent,
+    onAccent: onAccent ?? this.onAccent,
+    selected: selected ?? this.selected,
+    focusOverlay: focusOverlay ?? this.focusOverlay,
+    hoverRowFocus: hoverRowFocus ?? this.hoverRowFocus,
+    controlFocus: controlFocus ?? this.controlFocus,
+  );
+
+  @override
+  SoneAccentPalette lerp(covariant SoneAccentPalette? other, double t) {
+    if (other == null) return this;
+    return SoneAccentPalette(
+      accent: Color.lerp(accent, other.accent, t)!,
+      onAccent: Color.lerp(onAccent, other.onAccent, t)!,
+      selected: Color.lerp(selected, other.selected, t)!,
+      focusOverlay: Color.lerp(focusOverlay, other.focusOverlay, t)!,
+      hoverRowFocus: Color.lerp(hoverRowFocus, other.hoverRowFocus, t)!,
+      controlFocus: Color.lerp(controlFocus, other.controlFocus, t)!,
+    );
+  }
 }
 
 abstract final class SoneSpace {
@@ -74,13 +161,22 @@ const _inputBorder = OutlineInputBorder(
   borderSide: BorderSide(color: SonePalette.border),
 );
 
-ThemeData buildSoneTheme() {
+final _themeCache = <int, ThemeData>{};
+
+ThemeData buildSoneTheme([Color accent = SonePalette.accent]) {
+  final key = accent.toARGB32();
+  final cached = _themeCache.remove(key);
+  if (cached != null) {
+    _themeCache[key] = cached;
+    return cached;
+  }
+  final palette = SoneAccentPalette.fromAccent(accent);
   final theme = ThemeData(
     useMaterial3: true,
     brightness: Brightness.dark,
-    colorScheme: const ColorScheme.dark(
-      primary: SonePalette.accent,
-      onPrimary: SonePalette.onAccent,
+    colorScheme: ColorScheme.dark(
+      primary: palette.accent,
+      onPrimary: palette.onAccent,
       surface: SonePalette.surface,
       onSurface: SonePalette.foreground,
       onSurfaceVariant: SonePalette.muted,
@@ -94,17 +190,17 @@ ThemeData buildSoneTheme() {
       color: SonePalette.border,
       thickness: 1,
     ),
-    focusColor: SonePalette.controlFocus,
+    focusColor: palette.controlFocus,
     hoverColor: SonePalette.hover,
     highlightColor: SonePalette.hover.withValues(alpha: 0.72),
-    splashColor: SonePalette.accent.withValues(alpha: 0.14),
+    splashColor: palette.accent.withValues(alpha: 0.14),
     splashFactory: InkRipple.splashFactory,
     textButtonTheme: TextButtonThemeData(
       style: TextButton.styleFrom(
         shape: const RoundedRectangleBorder(
           borderRadius: BorderRadius.all(Radius.circular(SoneRadius.control)),
         ),
-        overlayColor: SonePalette.accent.withValues(alpha: 0.14),
+        overlayColor: palette.accent.withValues(alpha: 0.14),
       ),
     ),
     filledButtonTheme: FilledButtonThemeData(
@@ -116,18 +212,18 @@ ThemeData buildSoneTheme() {
     ),
     outlinedButtonTheme: OutlinedButtonThemeData(
       style: OutlinedButton.styleFrom(
-        overlayColor: SonePalette.accent.withValues(alpha: 0.12),
+        overlayColor: palette.accent.withValues(alpha: 0.12),
       ),
     ),
     switchTheme: SwitchThemeData(
       thumbColor: WidgetStateProperty.resolveWith((states) {
         if (states.contains(WidgetState.disabled)) return SonePalette.dim;
-        if (states.contains(WidgetState.selected)) return SonePalette.onAccent;
+        if (states.contains(WidgetState.selected)) return palette.onAccent;
         return SonePalette.muted;
       }),
       trackColor: WidgetStateProperty.resolveWith((states) {
         if (states.contains(WidgetState.disabled)) return SonePalette.surface;
-        if (states.contains(WidgetState.selected)) return SonePalette.accent;
+        if (states.contains(WidgetState.selected)) return palette.accent;
         return SonePalette.surface;
       }),
       trackOutlineColor: WidgetStateProperty.resolveWith((states) {
@@ -140,13 +236,13 @@ ThemeData buildSoneTheme() {
         if (states.contains(WidgetState.selected)) {
           return states.contains(WidgetState.disabled)
               ? SonePalette.border
-              : SonePalette.accent;
+              : palette.accent;
         }
         return Colors.transparent;
       }),
       checkColor: WidgetStateProperty.resolveWith((states) {
         if (states.contains(WidgetState.disabled)) return SonePalette.dim;
-        return SonePalette.onAccent;
+        return palette.onAccent;
       }),
       side: WidgetStateBorderSide.resolveWith((states) {
         if (states.contains(WidgetState.selected)) return BorderSide.none;
@@ -167,7 +263,7 @@ ThemeData buildSoneTheme() {
       fillColor: SonePalette.elevated,
       enabledBorder: _inputBorder,
       focusedBorder: _inputBorder.copyWith(
-        borderSide: const BorderSide(color: SonePalette.accent),
+        borderSide: BorderSide(color: palette.accent),
       ),
       prefixIconColor: SonePalette.muted,
       contentPadding: const EdgeInsets.symmetric(vertical: SoneSpace.md),
@@ -175,28 +271,29 @@ ThemeData buildSoneTheme() {
     sliderTheme: SliderThemeData(
       trackHeight: 4,
       trackShape: const RoundedRectSliderTrackShape(),
-      activeTrackColor: SonePalette.accent,
+      activeTrackColor: palette.accent,
       inactiveTrackColor: SonePalette.border,
       disabledActiveTrackColor: SonePalette.border,
       disabledInactiveTrackColor: SonePalette.border,
-      thumbColor: SonePalette.accent,
+      thumbColor: palette.accent,
       disabledThumbColor: SonePalette.border,
       thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
       overlayShape: const RoundSliderOverlayShape(overlayRadius: 15),
-      overlayColor: SonePalette.focusOverlay,
+      overlayColor: palette.focusOverlay,
       showValueIndicator: ShowValueIndicator.onDrag,
     ),
-    progressIndicatorTheme: const ProgressIndicatorThemeData(
-      color: SonePalette.accent,
+    progressIndicatorTheme: ProgressIndicatorThemeData(
+      color: palette.accent,
       linearTrackColor: SonePalette.border,
       circularTrackColor: SonePalette.border,
       linearMinHeight: 5,
       stopIndicatorColor: Colors.transparent,
       trackGap: 0,
-      borderRadius: BorderRadius.all(Radius.circular(999)),
+      borderRadius: const BorderRadius.all(Radius.circular(999)),
     ),
+    extensions: <ThemeExtension<dynamic>>[palette],
   );
-  return theme.copyWith(
+  final built = theme.copyWith(
     textTheme: theme.textTheme.apply(
       bodyColor: SonePalette.foreground,
       displayColor: SonePalette.foreground,
@@ -220,4 +317,8 @@ ThemeData buildSoneTheme() {
       textStyle: TextStyle(color: SonePalette.foreground, fontSize: 12),
     ),
   );
+  if (_themeCache.length >= 8) {
+    _themeCache.remove(_themeCache.keys.first);
+  }
+  return _themeCache[key] = built;
 }

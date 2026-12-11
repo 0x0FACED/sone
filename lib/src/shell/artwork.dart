@@ -275,7 +275,146 @@ typedef ArtworkWarmupEntry = ({
 });
 
 /// Evicts cached artwork bytes and decoded image entries for [key].
-void invalidateTrackArtwork(String key) => _ArtworkCache.invalidate(key);
+void invalidateTrackArtwork(String key) {
+  _ArtworkCache.invalidate(key);
+  _ArtworkAccentCache.invalidate(key);
+}
+
+/// Normalizes any candidate cover color into a readable dark-UI accent color.
+Color normalizeArtworkAccent(Color raw) {
+  final hsl = HSLColor.fromColor(raw);
+  if (hsl.saturation < 0.14) {
+    return hsl.withSaturation(0.08).withLightness(0.76).toColor();
+  }
+  return hsl
+      .withSaturation(hsl.saturation.clamp(0.32, 0.62))
+      .withLightness(hsl.lightness.clamp(0.68, 0.78))
+      .toColor();
+}
+
+/// Extracts and normalizes a dominant accent color from encoded image [bytes].
+Future<Color?> extractArtworkAccent(Uint8List bytes) async {
+  ui.Codec? codec;
+  ui.Image? image;
+  try {
+    codec = await ui.instantiateImageCodec(
+      bytes,
+      targetWidth: 32,
+      targetHeight: 32,
+    );
+    final frame = await codec.getNextFrame();
+    image = frame.image;
+    final data = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+    if (data == null) return null;
+    return _pickAccentFromRgba(data.buffer.asUint8List());
+  } on Object {
+    return null;
+  } finally {
+    image?.dispose();
+    codec?.dispose();
+  }
+}
+
+Color? _pickAccentFromRgba(Uint8List rgba) {
+  const buckets = 24;
+  final weights = List<double>.filled(buckets, 0);
+  final sumR = List<double>.filled(buckets, 0);
+  final sumG = List<double>.filled(buckets, 0);
+  final sumB = List<double>.filled(buckets, 0);
+  var allR = 0.0;
+  var allG = 0.0;
+  var allB = 0.0;
+  var allCount = 0;
+
+  for (var i = 0; i + 3 < rgba.length; i += 4) {
+    final a = rgba[i + 3];
+    if (a < 128) continue;
+    final r = rgba[i];
+    final g = rgba[i + 1];
+    final b = rgba[i + 2];
+    allR += r;
+    allG += g;
+    allB += b;
+    allCount++;
+
+    final maxC = math.max(r, math.max(g, b));
+    final minC = math.min(r, math.min(g, b));
+    final delta = maxC - minC;
+    if (maxC == 0 || delta == 0) continue;
+    final sat = delta / maxC;
+    final val = maxC / 255.0;
+    if (sat < 0.18 || val < 0.16 || val > 0.96) continue;
+
+    final rf = r / 255.0;
+    final gf = g / 255.0;
+    final bf = b / 255.0;
+    final df = delta / 255.0;
+    double hue;
+    if (maxC == r) {
+      hue = 60.0 * (((gf - bf) / df) % 6);
+    } else if (maxC == g) {
+      hue = 60.0 * (((bf - rf) / df) + 2);
+    } else {
+      hue = 60.0 * (((rf - gf) / df) + 4);
+    }
+    if (hue < 0) hue += 360.0;
+    final bucket = ((hue / 360.0) * buckets).floor().clamp(0, buckets - 1);
+    final weight = sat * (0.4 + 0.6 * (1.0 - (val - 0.58).abs()));
+    weights[bucket] += weight;
+    sumR[bucket] += r * weight;
+    sumG[bucket] += g * weight;
+    sumB[bucket] += b * weight;
+  }
+
+  if (allCount == 0) return null;
+  var bestBucket = -1;
+  var bestWeight = 0.0;
+  for (var i = 0; i < buckets; i++) {
+    if (weights[i] > bestWeight) {
+      bestWeight = weights[i];
+      bestBucket = i;
+    }
+  }
+  final Color candidate;
+  if (bestBucket >= 0 && bestWeight > 0) {
+    candidate = Color.fromARGB(
+      255,
+      (sumR[bestBucket] / bestWeight).round().clamp(0, 255),
+      (sumG[bestBucket] / bestWeight).round().clamp(0, 255),
+      (sumB[bestBucket] / bestWeight).round().clamp(0, 255),
+    );
+  } else {
+    candidate = Color.fromARGB(
+      255,
+      (allR / allCount).round().clamp(0, 255),
+      (allG / allCount).round().clamp(0, 255),
+      (allB / allCount).round().clamp(0, 255),
+    );
+  }
+  return normalizeArtworkAccent(candidate);
+}
+
+final class _ArtworkAccentCache {
+  static const _maxEntries = 128;
+  static final _entries = <String, Color?>{};
+
+  static ({bool hit, Color? color}) peek(String key) {
+    if (!_entries.containsKey(key)) return (hit: false, color: null);
+    final value = _entries.remove(key);
+    _entries[key] = value;
+    return (hit: true, color: value);
+  }
+
+  static void store(String key, Color? color) {
+    _entries.remove(key);
+    _entries[key] = color;
+    while (_entries.length > _maxEntries) {
+      _entries.remove(_entries.keys.first);
+    }
+  }
+
+  static void invalidate(String key) => _entries.remove(key);
+}
 
 /// Pre-populates in-memory bytes and decoded row thumbnails from disk caches
 /// (never issuing network calls) so scrolling displays cached covers on frame 0.
@@ -1371,4 +1510,141 @@ final class _CoverPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_CoverPainter old) => old.artwork != artwork;
+}
+
+/// Resolves the active accent [Color] from [prefs] and the current track's
+/// artwork (when [AccentPrefs.followArtwork] is enabled), rebuilding [builder].
+final class ArtworkAccentObserver extends StatefulWidget {
+  const ArtworkAccentObserver({
+    required this.prefs,
+    required this.demo,
+    required this.artwork,
+    required this.localPath,
+    required this.title,
+    required this.artist,
+    required this.album,
+    required this.builder,
+    super.key,
+  });
+
+  final AccentPrefs prefs;
+  final bool demo;
+  final int? artwork;
+  final String? localPath;
+  final String title;
+  final String artist;
+  final String album;
+  final Widget Function(BuildContext context, Color accent) builder;
+
+  @override
+  State<ArtworkAccentObserver> createState() => _ArtworkAccentObserverState();
+}
+
+final class _ArtworkAccentObserverState extends State<ArtworkAccentObserver>
+    with _ArtworkResolutionMixin<ArtworkAccentObserver> {
+  int _extractEpoch = 0;
+  Color? _artworkAccent;
+
+  @override
+  String? get _targetLocalPath =>
+      widget.prefs.followArtwork ? widget.localPath : null;
+
+  @override
+  String get _targetTitle => widget.prefs.followArtwork ? widget.title : '';
+
+  @override
+  String get _targetArtist => widget.prefs.followArtwork ? widget.artist : '';
+
+  @override
+  String get _targetAlbum => widget.prefs.followArtwork ? widget.album : '';
+
+  @override
+  bool get _targetPriority => false;
+
+  @override
+  void _onArtworkResolved() => _resolveAccent();
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncDependencies();
+    _resolveAccent();
+  }
+
+  @override
+  void didUpdateWidget(covariant ArtworkAccentObserver oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final trackChanged =
+        oldWidget.localPath != widget.localPath ||
+        oldWidget.title != widget.title ||
+        oldWidget.artist != widget.artist ||
+        oldWidget.album != widget.album;
+    final followChanged =
+        oldWidget.prefs.followArtwork != widget.prefs.followArtwork;
+    if (trackChanged || followChanged) {
+      _resetArtworkResolution();
+      _resolveAccent();
+    } else if (oldWidget.demo != widget.demo ||
+        oldWidget.artwork != widget.artwork ||
+        oldWidget.prefs.preset != widget.prefs.preset) {
+      _resolveAccent();
+    }
+  }
+
+  @override
+  void dispose() {
+    _extractEpoch++;
+    _disposeArtworkResolution();
+    super.dispose();
+  }
+
+  void _resolveAccent() {
+    final epoch = ++_extractEpoch;
+    if (!widget.prefs.followArtwork) {
+      _setArtworkAccent(null);
+      return;
+    }
+    final bytes = _bytes;
+    final loadedKey = _loadedKey;
+    if (bytes != null && loadedKey != null) {
+      final cached = _ArtworkAccentCache.peek(loadedKey);
+      if (cached.hit) {
+        _setArtworkAccent(cached.color);
+        return;
+      }
+      unawaited(_extractFromBytes(epoch, loadedKey, bytes));
+      return;
+    }
+    if (widget.demo && widget.artwork != null) {
+      final palette =
+          _CoverPainter._colors[widget.artwork! % _CoverPainter._colors.length];
+      _setArtworkAccent(normalizeArtworkAccent(palette.$2));
+      return;
+    }
+    _setArtworkAccent(null);
+  }
+
+  Future<void> _extractFromBytes(int epoch, String key, Uint8List bytes) async {
+    final extracted = await extractArtworkAccent(bytes);
+    _ArtworkAccentCache.store(key, extracted);
+    if (!mounted || epoch != _extractEpoch) return;
+    _setArtworkAccent(extracted);
+  }
+
+  void _setArtworkAccent(Color? color) {
+    if (_artworkAccent?.toARGB32() == color?.toARGB32()) return;
+    if (mounted) {
+      setState(() => _artworkAccent = color);
+    } else {
+      _artworkAccent = color;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final effectiveAccent = widget.prefs.followArtwork && _artworkAccent != null
+        ? _artworkAccent!
+        : Color(widget.prefs.preset.argb);
+    return widget.builder(context, effectiveAccent);
+  }
 }

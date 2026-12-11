@@ -1329,13 +1329,13 @@ final class _SeekBarState extends State<_SeekBar>
           );
           if (!enabled && model.isLoading && hasDuration) {
             final baseTheme = SliderTheme.of(context);
+            final accent = SonePalette.of(context).accent;
             slider = SliderTheme(
               data: baseTheme.copyWith(
-                disabledActiveTrackColor:
-                    baseTheme.activeTrackColor ?? SonePalette.accent,
+                disabledActiveTrackColor: baseTheme.activeTrackColor ?? accent,
                 disabledInactiveTrackColor:
                     baseTheme.inactiveTrackColor ?? SonePalette.border,
-                disabledThumbColor: baseTheme.thumbColor ?? SonePalette.accent,
+                disabledThumbColor: baseTheme.thumbColor ?? accent,
               ),
               child: slider,
             );
@@ -1381,14 +1381,17 @@ final class _SeekBarState extends State<_SeekBar>
 final class _TimeLabel extends StatelessWidget {
   const _TimeLabel(this.text, {super.key, this.active = false});
 
-  static final _activeStyle = SoneType.time.copyWith(color: SonePalette.accent);
-
   final String text;
   final bool active;
 
   @override
   Widget build(BuildContext context) {
-    return Text(text, style: active ? _activeStyle : SoneType.time);
+    return Text(
+      text,
+      style: active
+          ? SoneType.time.copyWith(color: SonePalette.of(context).accent)
+          : SoneType.time,
+    );
   }
 }
 
@@ -1611,12 +1614,13 @@ final class _PlayPauseButtonState extends State<_PlayPauseButton> {
     final loading = model.isLoading && !model.hasPlaybackError;
     final Widget control;
     if (_showLoadingSpinner && loading) {
+      final accent = SonePalette.of(context).accent;
       control = SizedBox.square(
         dimension: size,
         child: DecoratedBox(
           decoration: BoxDecoration(
             shape: BoxShape.circle,
-            color: filled ? SonePalette.accent : Colors.transparent,
+            color: filled ? accent : Colors.transparent,
           ),
           child: Center(
             child: ExcludeSemantics(
@@ -1624,7 +1628,7 @@ final class _PlayPauseButtonState extends State<_PlayPauseButton> {
                 dimension: 18,
                 child: CircularProgressIndicator(
                   strokeWidth: 2,
-                  color: filled ? SonePalette.background : SonePalette.accent,
+                  color: filled ? SonePalette.background : accent,
                 ),
               ),
             ),

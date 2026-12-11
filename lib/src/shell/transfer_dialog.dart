@@ -468,6 +468,7 @@ final class SoneTransferQrCode extends StatelessWidget {
     final markSize = badgeSize - 8;
     final badgeRadius = badgeSize * 56.0 / 256.0 + 3;
 
+    final palette = SonePalette.of(context);
     return Container(
       width: size,
       height: size,
@@ -475,7 +476,7 @@ final class SoneTransferQrCode extends StatelessWidget {
         color: SonePalette.foreground,
         borderRadius: BorderRadius.circular(SoneRadius.panel),
         border: Border.all(
-          color: SonePalette.accent.withValues(alpha: 0.65),
+          color: palette.accent.withValues(alpha: 0.65),
           width: 1.5,
         ),
       ),
@@ -490,13 +491,13 @@ final class SoneTransferQrCode extends StatelessWidget {
             errorCorrectionLevel: QrErrorCorrectLevel.H,
             backgroundColor: Colors.transparent,
             semanticsLabel: semanticsLabel ?? 'QR code',
-            eyeStyle: const QrEyeStyle(
+            eyeStyle: QrEyeStyle(
               eyeShape: QrEyeShape.circle,
-              color: SonePalette.onAccent,
+              color: palette.onAccent,
             ),
-            dataModuleStyle: const QrDataModuleStyle(
+            dataModuleStyle: QrDataModuleStyle(
               dataModuleShape: QrDataModuleShape.circle,
-              color: SonePalette.onAccent,
+              color: palette.onAccent,
             ),
           ),
           Container(
@@ -581,7 +582,7 @@ final class _TransferProgressBlock extends StatelessWidget {
               Text(
                 percent,
                 style: SoneType.title.copyWith(
-                  color: SonePalette.accent,
+                  color: SonePalette.of(context).accent,
                   fontFeatures: tabularFigures,
                 ),
               ),
@@ -595,7 +596,7 @@ final class _TransferProgressBlock extends StatelessWidget {
             value: fraction,
             minHeight: 6,
             backgroundColor: SonePalette.border,
-            color: SonePalette.accent,
+            color: SonePalette.of(context).accent,
           ),
         ),
         if (counters != null ||
@@ -707,7 +708,9 @@ final class _TransferSummaryBlock extends StatelessWidget {
           const SizedBox(height: SoneSpace.xs),
           Text(
             l10n.transferQueueRestored,
-            style: SoneType.caption.copyWith(color: SonePalette.accent),
+            style: SoneType.caption.copyWith(
+              color: SonePalette.of(context).accent,
+            ),
           ),
         ],
         const SizedBox(height: SoneSpace.md),
@@ -736,6 +739,7 @@ final class _TransferChangeRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
+    final accent = SonePalette.of(context).accent;
     final (
       IconData icon,
       Color iconColor,
@@ -743,7 +747,7 @@ final class _TransferChangeRow extends StatelessWidget {
     ) = switch (change.kind) {
       LibraryTransferChangeKind.addedTrack => (
         Icons.add_circle_outline_rounded,
-        SonePalette.accent,
+        accent,
         change.detail == null
             ? l10n.transferChangeAddedTrack
             : '${l10n.transferChangeAddedTrack} · ${change.detail}',
@@ -757,7 +761,7 @@ final class _TransferChangeRow extends StatelessWidget {
       ),
       LibraryTransferChangeKind.updatedPlaylist => (
         Icons.queue_music_rounded,
-        SonePalette.accent,
+        accent,
         l10n.transferChangeUpdatedPlaylist(
           int.tryParse(change.detail ?? '') ?? 0,
         ),
@@ -929,8 +933,10 @@ class _SoneTransferScannerFrameState extends State<SoneTransferScannerFrame>
           fit: StackFit.expand,
           children: [
             preview,
-            const IgnorePointer(
-              child: CustomPaint(painter: _ScannerReticlePainter()),
+            IgnorePointer(
+              child: CustomPaint(
+                painter: _ScannerReticlePainter(SonePalette.of(context).accent),
+              ),
             ),
           ],
         ),
@@ -940,7 +946,9 @@ class _SoneTransferScannerFrameState extends State<SoneTransferScannerFrame>
 }
 
 final class _ScannerReticlePainter extends CustomPainter {
-  const _ScannerReticlePainter();
+  const _ScannerReticlePainter(this.accent);
+
+  final Color accent;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -980,7 +988,7 @@ final class _ScannerReticlePainter extends CustomPainter {
       ..strokeWidth = 3.2
       ..strokeCap = StrokeCap.round
       ..strokeJoin = StrokeJoin.round
-      ..color = SonePalette.accent;
+      ..color = accent;
 
     void drawCorner(Offset origin, double dx, double dy) {
       final path = Path()
@@ -1003,5 +1011,6 @@ final class _ScannerReticlePainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant _ScannerReticlePainter oldDelegate) => false;
+  bool shouldRepaint(covariant _ScannerReticlePainter oldDelegate) =>
+      oldDelegate.accent != accent;
 }

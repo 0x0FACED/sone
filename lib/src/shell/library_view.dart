@@ -1463,7 +1463,7 @@ class _LibrarySelectionBar extends StatelessWidget {
                     : Icons.favorite_border_rounded,
                 tooltip: allFavorite ? l10n.removeFavorite : l10n.addFavorite,
                 color: allFavorite
-                    ? SonePalette.accent
+                    ? SonePalette.of(context).accent
                     : SonePalette.foreground,
                 onPressed: onToggleFavorite,
               ),
@@ -1945,9 +1945,8 @@ class _LibraryTrackRowState extends State<LibraryTrackRow> {
               : l10n.selectLocalTrack(track.title))
         : null;
     const shape = BorderRadius.all(Radius.circular(SoneRadius.control));
-    final foreground = widget.current
-        ? SonePalette.accent
-        : SonePalette.foreground;
+    final palette = SonePalette.of(context);
+    final foreground = widget.current ? palette.accent : SonePalette.foreground;
     final title = Text(
       track.title.isEmpty ? l10n.untitledTrack : track.title,
       maxLines: 1,
@@ -2054,7 +2053,7 @@ class _LibraryTrackRowState extends State<LibraryTrackRow> {
                 !widget.selectionMode && widget.onStartSelection != null
                 ? _startSelection
                 : null,
-            focusColor: SonePalette.hoverRowFocus,
+            focusColor: palette.hoverRowFocus,
             hoverColor: Colors.transparent,
             highlightColor: Colors.transparent,
             splashFactory: NoSplash.splashFactory,
@@ -2066,7 +2065,7 @@ class _LibraryTrackRowState extends State<LibraryTrackRow> {
 
     final surface = Material(
       color: selected
-          ? SonePalette.selected
+          ? palette.selected
           : (!compact && _hover ? SonePalette.hover : Colors.transparent),
       borderRadius: shape,
       clipBehavior: Clip.antiAlias,
@@ -2085,14 +2084,12 @@ class _LibraryTrackRowState extends State<LibraryTrackRow> {
           ),
           inkRow,
           if (widget.current)
-            const PositionedDirectional(
+            PositionedDirectional(
               start: 0,
               top: SoneSpace.md,
               bottom: SoneSpace.md,
               width: 2,
-              child: IgnorePointer(
-                child: ColoredBox(color: SonePalette.accent),
-              ),
+              child: IgnorePointer(child: ColoredBox(color: palette.accent)),
             ),
           if (!widget.selectionMode && !compact && (_hover || _focus))
             PositionedDirectional(
@@ -2112,7 +2109,7 @@ class _LibraryTrackRowState extends State<LibraryTrackRow> {
                       style: IconButton.styleFrom(
                         backgroundColor: SonePalette.artworkOverlay,
                         foregroundColor: widget.current
-                            ? SonePalette.accent
+                            ? palette.accent
                             : SonePalette.foreground,
                         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                         padding: EdgeInsets.zero,
@@ -2146,9 +2143,7 @@ class _LibraryTrackRowState extends State<LibraryTrackRow> {
                         ? Icons.check_box_rounded
                         : Icons.check_box_outline_blank_rounded,
                     size: 22,
-                    color: widget.checked
-                        ? SonePalette.accent
-                        : SonePalette.muted,
+                    color: widget.checked ? palette.accent : SonePalette.muted,
                   ),
                 ),
               ),

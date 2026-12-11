@@ -33,10 +33,10 @@ final class DuplicatesNoticeBanner extends StatelessWidget {
         child: Row(
           spacing: SoneSpace.sm,
           children: [
-            const Icon(
+            Icon(
               Icons.layers_outlined,
               size: 18,
-              color: SonePalette.accent,
+              color: SonePalette.of(context).accent,
             ),
             Expanded(
               child: Text(
@@ -265,7 +265,7 @@ final class _DuplicateGroupCard extends StatelessWidget {
                             : Icons.radio_button_off_rounded,
                         size: 20,
                         color: selectedPath == candidate.path
-                            ? SonePalette.accent
+                            ? SonePalette.of(context).accent
                             : SonePalette.muted,
                       ),
                       Expanded(

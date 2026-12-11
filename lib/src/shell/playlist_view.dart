@@ -210,7 +210,10 @@ final class _CreatePlaylistRow extends StatelessWidget {
                 borderRadius: BorderRadius.circular(SoneRadius.control),
                 border: Border.all(color: SonePalette.border),
               ),
-              child: const Icon(Icons.add_rounded, color: SonePalette.accent),
+              child: Icon(
+                Icons.add_rounded,
+                color: SonePalette.of(context).accent,
+              ),
             ),
             Expanded(
               child: Text(
@@ -381,7 +384,7 @@ final class PlaylistDetailHeader extends StatelessWidget {
       filled: true,
       backgroundColor: tracks.isEmpty
           ? SonePalette.elevated
-          : SonePalette.accent,
+          : SonePalette.of(context).accent,
       size: compact ? 50 : 44,
       iconSize: compact ? 28 : 24,
     );
@@ -949,7 +952,7 @@ Future<String?> showAddTracksToPlaylistSheet(
                                     ? Icons.check_circle_rounded
                                     : Icons.add_circle_outline_rounded,
                                 color: included
-                                    ? SonePalette.accent
+                                    ? SonePalette.of(context).accent
                                     : SonePalette.muted,
                               ),
                             ],
@@ -1193,7 +1196,7 @@ final class _PlaylistTrackPickerState extends State<_PlaylistTrackPicker> {
                                         ? Icons.check_circle_rounded
                                         : Icons.add_circle_outline_rounded,
                                     color: added
-                                        ? SonePalette.accent
+                                        ? SonePalette.of(context).accent
                                         : SonePalette.muted,
                                   ),
                                 ],

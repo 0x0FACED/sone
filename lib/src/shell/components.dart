@@ -81,7 +81,7 @@ final class _SoneTapCardState extends State<SoneTapCard> {
         onHighlightChanged: widget.onTap == null ? null : _setPressed,
         hoverColor: SonePalette.hover,
         highlightColor: SonePalette.hover.withValues(alpha: 0.78),
-        splashColor: SonePalette.accent.withValues(alpha: 0.14),
+        splashColor: SonePalette.of(context).accent.withValues(alpha: 0.14),
         child: widget.child,
       ),
     );
@@ -326,7 +326,7 @@ final class SoneSearchField extends StatelessWidget {
           enabledBorder: floating ? _floatingBorder : null,
           focusedBorder: floating
               ? _floatingBorder.copyWith(
-                  borderSide: const BorderSide(color: SonePalette.accent),
+                  borderSide: BorderSide(color: SonePalette.of(context).accent),
                 )
               : null,
           fillColor: floating ? SonePalette.elevated : null,
@@ -460,25 +460,29 @@ final class SoneMark extends StatelessWidget {
   final double size;
 
   @override
-  Widget build(BuildContext context) => Semantics(
-    label: 'Sone',
-    image: true,
-    child: SizedBox.square(
-      dimension: size,
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: SonePalette.accent,
-          borderRadius: BorderRadius.circular(size * _tileRadius / _canvas),
+  Widget build(BuildContext context) {
+    final palette = SonePalette.of(context);
+    return Semantics(
+      label: 'Sone',
+      image: true,
+      child: SizedBox.square(
+        dimension: size,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            color: palette.accent,
+            borderRadius: BorderRadius.circular(size * _tileRadius / _canvas),
+          ),
+          child: CustomPaint(painter: _SoneMarkPainter(palette.onAccent)),
         ),
-        child: const CustomPaint(painter: _SoneMarkPainter()),
       ),
-    ),
-  );
+    );
+  }
 }
 
 final class _SoneMarkPainter extends CustomPainter {
-  const _SoneMarkPainter();
+  const _SoneMarkPainter(this.color);
 
+  final Color color;
   static const _halfPi = math.pi / 2;
 
   @override
@@ -513,11 +517,12 @@ final class _SoneMarkPainter extends CustomPainter {
     turn(204, 52, 18, _halfPi, -math.pi); // top cap
     path.close();
 
-    canvas.drawPath(path, Paint()..color = SonePalette.onAccent);
+    canvas.drawPath(path, Paint()..color = color);
   }
 
   @override
-  bool shouldRepaint(covariant _SoneMarkPainter oldDelegate) => false;
+  bool shouldRepaint(covariant _SoneMarkPainter oldDelegate) =>
+      oldDelegate.color != color;
 }
 
 /// Pushes a full-screen vertical slide sheet route with transparent backdrop so

@@ -65,6 +65,7 @@ final class _SettingsViewState extends State<SettingsView> {
       model,
       model.localeOverride,
       model.ambientArtwork,
+      model.accent,
       ?widget.localLibrary,
       ?widget.session,
     ];
@@ -94,6 +95,7 @@ final class _SettingsViewState extends State<SettingsView> {
     final selectedChat = tg?.selectedChat;
     final localeCode = model.localeOverride.value?.languageCode;
     final ambient = model.ambientArtwork.value;
+    final accentPrefs = model.accent.value;
 
     final bottomPad = pad + (compact && model.miniPlayerVisible ? 92.0 : 0.0);
 
@@ -203,6 +205,23 @@ final class _SettingsViewState extends State<SettingsView> {
                   ),
                 ],
               ),
+            _SettingsGroup(
+              title: l10n.appearanceSection,
+              children: [
+                _AccentPresetRow(
+                  selected: accentPrefs.preset,
+                  onSelect: (preset) => model.setAccent(preset: preset),
+                ),
+                _SwitchRow(
+                  icon: Icons.auto_awesome_outlined,
+                  title: l10n.accentFromArtwork,
+                  subtitle: l10n.accentFromArtworkHint,
+                  switchKey: const ValueKey('accent-from-artwork-switch'),
+                  value: accentPrefs.followArtwork,
+                  onChanged: (value) => model.setAccent(followArtwork: value),
+                ),
+              ],
+            ),
             _SettingsGroup(
               title: l10n.artworkSection,
               children: [
@@ -417,6 +436,7 @@ final class _LeadingIconBadge extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final palette = SonePalette.of(context);
     return Stack(
       clipBehavior: Clip.none,
       children: [
@@ -425,12 +445,12 @@ final class _LeadingIconBadge extends StatelessWidget {
           height: 34,
           decoration: BoxDecoration(
             color: accent
-                ? SonePalette.accent.withValues(alpha: 0.14)
+                ? palette.accent.withValues(alpha: 0.14)
                 : SonePalette.elevated,
             borderRadius: BorderRadius.circular(SoneRadius.control),
             border: Border.all(
               color: accent
-                  ? SonePalette.accent.withValues(alpha: 0.28)
+                  ? palette.accent.withValues(alpha: 0.28)
                   : SonePalette.border.withValues(alpha: 0.7),
             ),
           ),
@@ -438,7 +458,7 @@ final class _LeadingIconBadge extends StatelessWidget {
           child: Icon(
             icon,
             size: 18,
-            color: accent ? SonePalette.accent : SonePalette.muted,
+            color: accent ? palette.accent : SonePalette.muted,
           ),
         ),
         if (dotColor != null)
@@ -554,7 +574,7 @@ final class _NavigationRowState extends State<_NavigationRow> {
           },
           hoverColor: SonePalette.hover,
           highlightColor: SonePalette.hover.withValues(alpha: 0.72),
-          splashColor: SonePalette.accent.withValues(alpha: 0.14),
+          splashColor: SonePalette.of(context).accent.withValues(alpha: 0.14),
           child: Padding(
             padding: const EdgeInsets.symmetric(
               horizontal: SoneSpace.lg,
@@ -739,13 +759,14 @@ final class _ActionChipButtonState extends State<_ActionChipButton> {
   @override
   Widget build(BuildContext context) {
     final errorColor = Theme.of(context).colorScheme.error;
+    final palette = SonePalette.of(context);
     final fg = widget.accent
-        ? SonePalette.onAccent
+        ? palette.onAccent
         : widget.destructive
         ? errorColor
         : SonePalette.foreground;
     final bg = widget.accent
-        ? SonePalette.accent
+        ? palette.accent
         : widget.destructive
         ? errorColor.withValues(alpha: 0.1)
         : SonePalette.elevated;
@@ -813,7 +834,7 @@ final class _TelegramStatusRow extends StatelessWidget {
     final statusColor = telegramSignOutFailed
         ? errorColor
         : telegramReady
-        ? SonePalette.accent
+        ? SonePalette.of(context).accent
         : SonePalette.dim;
 
     final chat = selectedChat;
@@ -956,6 +977,7 @@ final class _SegmentOptionState extends State<_SegmentOption> {
     final anim = MediaQuery.disableAnimationsOf(context)
         ? Duration.zero
         : const Duration(milliseconds: 140);
+    final palette = SonePalette.of(context);
     return Semantics(
       selected: widget.selected,
       button: true,
@@ -966,7 +988,7 @@ final class _SegmentOptionState extends State<_SegmentOption> {
           duration: anim,
           curve: Curves.easeOutCubic,
           decoration: BoxDecoration(
-            color: widget.selected ? SonePalette.accent : Colors.transparent,
+            color: widget.selected ? palette.accent : Colors.transparent,
             borderRadius: BorderRadius.circular(SoneRadius.control),
           ),
           child: Material(
@@ -983,7 +1005,7 @@ final class _SegmentOptionState extends State<_SegmentOption> {
               hoverColor: widget.selected
                   ? Colors.transparent
                   : SonePalette.hover,
-              splashColor: SonePalette.accent.withValues(alpha: 0.14),
+              splashColor: palette.accent.withValues(alpha: 0.14),
               child: ConstrainedBox(
                 constraints: BoxConstraints(
                   minHeight: widget.compact ? 40 : 34,
@@ -1000,7 +1022,7 @@ final class _SegmentOptionState extends State<_SegmentOption> {
                       style: SoneType.title.copyWith(
                         fontSize: 13,
                         color: widget.selected
-                            ? SonePalette.onAccent
+                            ? palette.onAccent
                             : SonePalette.muted,
                       ),
                     ),
@@ -1217,7 +1239,7 @@ final class _UpdateDownloadProgress extends StatelessWidget {
             Text(
               '$percentage%',
               style: SoneType.title.copyWith(
-                color: SonePalette.accent,
+                color: SonePalette.of(context).accent,
                 fontFeatures: tabularFigures,
               ),
             ),
@@ -1244,7 +1266,7 @@ final class _UpdateDownloadProgress extends StatelessWidget {
                   heightFactor: 1,
                   child: DecoratedBox(
                     decoration: BoxDecoration(
-                      color: SonePalette.accent,
+                      color: SonePalette.of(context).accent,
                       borderRadius: BorderRadius.circular(999),
                     ),
                   ),
@@ -1371,6 +1393,166 @@ final class _AmbientCheckRow extends StatelessWidget {
               ),
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+final class _AccentPresetRow extends StatelessWidget {
+  const _AccentPresetRow({required this.selected, required this.onSelect});
+
+  final AccentColorPreset selected;
+  final ValueChanged<AccentColorPreset> onSelect;
+
+  String _label(AppLocalizations l10n, AccentColorPreset preset) =>
+      switch (preset) {
+        AccentColorPreset.mint => l10n.accentMint,
+        AccentColorPreset.sky => l10n.accentSky,
+        AccentColorPreset.lavender => l10n.accentLavender,
+        AccentColorPreset.coral => l10n.accentCoral,
+        AccentColorPreset.amber => l10n.accentAmber,
+        AccentColorPreset.silver => l10n.accentSilver,
+      };
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    return Padding(
+      padding: const EdgeInsets.symmetric(
+        horizontal: SoneSpace.lg,
+        vertical: SoneSpace.md,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        spacing: SoneSpace.md,
+        children: [
+          Row(
+            spacing: SoneSpace.md,
+            children: [
+              const _LeadingIconBadge(
+                icon: Icons.palette_outlined,
+                accent: true,
+              ),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  spacing: 2,
+                  children: [
+                    Text(
+                      l10n.accentColor,
+                      style: SoneType.body.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    Text(l10n.accentColorHint, style: SoneType.caption),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          Padding(
+            padding: const EdgeInsets.only(left: 34 + SoneSpace.md),
+            child: Wrap(
+              spacing: SoneSpace.sm,
+              runSpacing: SoneSpace.sm,
+              children: [
+                for (final preset in AccentColorPreset.values)
+                  _AccentSwatch(
+                    key: ValueKey('accent-preset-${preset.name}'),
+                    color: Color(preset.argb),
+                    label: _label(l10n, preset),
+                    selected: preset == selected,
+                    onTap: () => onSelect(preset),
+                  ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+final class _AccentSwatch extends StatefulWidget {
+  const _AccentSwatch({
+    required this.color,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+    super.key,
+  });
+
+  final Color color;
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  State<_AccentSwatch> createState() => _AccentSwatchState();
+}
+
+final class _AccentSwatchState extends State<_AccentSwatch> {
+  bool _pressed = false;
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final checkColor = SoneAccentPalette.fromAccent(widget.color).onAccent;
+    final anim = MediaQuery.disableAnimationsOf(context)
+        ? Duration.zero
+        : const Duration(milliseconds: 140);
+    return Semantics(
+      button: true,
+      selected: widget.selected,
+      label: widget.label,
+      child: Tooltip(
+        message: widget.label,
+        child: SonePressScale(
+          pressed: _pressed,
+          scale: 0.90,
+          child: InkWell(
+            onTap: widget.onTap,
+            onHover: (value) {
+              if (_hovered != value && mounted) {
+                setState(() => _hovered = value);
+              }
+            },
+            onHighlightChanged: (value) {
+              if (_pressed != value && mounted) {
+                setState(() => _pressed = value);
+              }
+            },
+            focusColor: SonePalette.of(context).focusOverlay,
+            customBorder: const CircleBorder(),
+            child: AnimatedContainer(
+              duration: anim,
+              curve: Curves.easeOutCubic,
+              width: 34,
+              height: 34,
+              padding: const EdgeInsets.all(2.5),
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                border: Border.all(
+                  color: widget.selected
+                      ? SonePalette.foreground
+                      : _hovered
+                      ? SonePalette.border
+                      : Colors.transparent,
+                  width: 1.5,
+                ),
+              ),
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: widget.color,
+                ),
+                child: widget.selected
+                    ? Icon(Icons.check_rounded, size: 15, color: checkColor)
+                    : null,
+              ),
+            ),
+          ),
         ),
       ),
     );

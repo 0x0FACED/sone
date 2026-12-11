@@ -174,18 +174,40 @@ final class _SoneAppState extends State<SoneApp> {
           fullScreenMain: fullScreenMain,
           child: child!,
         ),
-        child: ValueListenableBuilder<Locale?>(
-          valueListenable: model.localeOverride,
+        child: ListenableBuilder(
+          listenable: Listenable.merge([model, model.accent]),
+          builder: (context, child) {
+            final track = model.current;
+            return ArtworkAccentObserver(
+              prefs: model.accent.value,
+              demo: model.demo,
+              artwork: track?.artwork,
+              localPath: track?.localPath,
+              title: track?.title ?? '',
+              artist: track?.artist ?? '',
+              album: track?.album ?? '',
+              builder: (context, accentColor) =>
+                  ValueListenableBuilder<Locale?>(
+                    valueListenable: model.localeOverride,
+                    child: child,
+                    builder: (context, locale, innerChild) => MaterialApp(
+                      title: 'Sone',
+                      debugShowCheckedModeBanner: false,
+                      locale: locale,
+                      localizationsDelegates:
+                          AppLocalizations.localizationsDelegates,
+                      supportedLocales: AppLocalizations.supportedLocales,
+                      theme: buildSoneTheme(accentColor),
+                      themeAnimationDuration:
+                          MediaQuery.disableAnimationsOf(context)
+                          ? Duration.zero
+                          : const Duration(milliseconds: 220),
+                      home: innerChild,
+                    ),
+                  ),
+            );
+          },
           child: home,
-          builder: (context, locale, child) => MaterialApp(
-            title: 'Sone',
-            debugShowCheckedModeBanner: false,
-            locale: locale,
-            localizationsDelegates: AppLocalizations.localizationsDelegates,
-            supportedLocales: AppLocalizations.supportedLocales,
-            theme: buildSoneTheme(),
-            home: child,
-          ),
         ),
       ),
     );
@@ -1156,9 +1178,10 @@ final class _NavRowState extends State<_NavRow> {
 
   @override
   Widget build(BuildContext context) {
+    final palette = SonePalette.of(context);
     final selected = widget.selected;
     final iconOnly = widget.iconOnly;
-    final color = selected ? SonePalette.accent : SonePalette.muted;
+    final color = selected ? palette.accent : SonePalette.muted;
     final glyph = Icon(widget.icon, size: 19, color: color);
     const shape = BorderRadius.all(Radius.circular(SoneRadius.control));
     return Semantics(
@@ -1174,7 +1197,7 @@ final class _NavRowState extends State<_NavRow> {
             pressed: _pressed,
             scale: 0.975,
             child: Material(
-              color: selected ? SonePalette.selected : Colors.transparent,
+              color: selected ? palette.selected : Colors.transparent,
               borderRadius: shape,
               child: InkWell(
                 onTap: widget.onTap,
@@ -1328,7 +1351,7 @@ final class _TabLabel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final color = selected ? SonePalette.accent : SonePalette.muted;
+    final color = selected ? SonePalette.of(context).accent : SonePalette.muted;
     return ConstrainedBox(
       constraints: const BoxConstraints(minHeight: 58),
       child: Column(
@@ -1403,7 +1426,9 @@ final class _CollectionsMenu extends StatelessWidget {
               child: Icon(
                 Icons.grid_view_rounded,
                 size: 19,
-                color: active ? SonePalette.accent : SonePalette.muted,
+                color: active
+                    ? SonePalette.of(context).accent
+                    : SonePalette.muted,
               ),
             ),
     );

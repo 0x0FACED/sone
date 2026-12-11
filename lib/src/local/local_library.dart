@@ -332,6 +332,65 @@ final class AmbientArtworkPrefs {
   int get hashCode => Object.hash(enabled, onMain, inMiniPlayer, inPlayer);
 }
 
+/// Curated accent color presets tuned for Sone's dark surfaces.
+enum AccentColorPreset {
+  mint(0xFFAAD8BE),
+  sky(0xFF98C4EC),
+  lavender(0xFFC2B0ED),
+  coral(0xFFEAA4A4),
+  amber(0xFFE7C389),
+  silver(0xFFCED3DC);
+
+  const AccentColorPreset(this.argb);
+
+  final int argb;
+
+  static AccentColorPreset parse(String raw) {
+    for (final preset in values) {
+      if (preset.name == raw) return preset;
+    }
+    return AccentColorPreset.mint;
+  }
+}
+
+/// Persisted configuration for UI and logo accent color.
+@immutable
+final class AccentPrefs {
+  const AccentPrefs({
+    this.preset = AccentColorPreset.mint,
+    this.followArtwork = false,
+  });
+
+  final AccentColorPreset preset;
+  final bool followArtwork;
+
+  AccentPrefs copyWith({AccentColorPreset? preset, bool? followArtwork}) =>
+      AccentPrefs(
+        preset: preset ?? this.preset,
+        followArtwork: followArtwork ?? this.followArtwork,
+      );
+
+  String encode() => '${preset.name}:${followArtwork ? 1 : 0}';
+
+  static AccentPrefs decode(String raw) {
+    final parts = raw.split(':');
+    if (parts.length != 2) return const AccentPrefs();
+    return AccentPrefs(
+      preset: AccentColorPreset.parse(parts[0]),
+      followArtwork: parts[1] == '1',
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is AccentPrefs &&
+      other.preset == preset &&
+      other.followArtwork == followArtwork;
+
+  @override
+  int get hashCode => Object.hash(preset, followArtwork);
+}
+
 /// Abstract lookup contract consumed by UI artwork widgets without coupling
 /// widgets to SQLite or HTTP details.
 abstract interface class RemoteArtworkResolver implements Listenable {
@@ -485,6 +544,7 @@ final class LocalLibraryController extends ChangeNotifier
   bool _scanning = false;
   bool _remoteArtworkEnabled = true;
   AmbientArtworkPrefs _ambientArtworkPrefs = const AmbientArtworkPrefs();
+  AccentPrefs _accentPrefs = const AccentPrefs();
   String? _error;
   int _generation = 0;
   int _artworkRevision = 0;
@@ -506,6 +566,7 @@ final class LocalLibraryController extends ChangeNotifier
   @override
   bool get remoteArtworkEnabled => _remoteArtworkEnabled;
   AmbientArtworkPrefs get ambientArtworkPrefs => _ambientArtworkPrefs;
+  AccentPrefs get accentPrefs => _accentPrefs;
   @override
   int get artworkRevision => _artworkRevision;
 
@@ -821,6 +882,12 @@ final class LocalLibraryController extends ChangeNotifier
         ambientRows.first['value'] as String,
       );
     }
+    final accentRows = _db.select(
+      "SELECT value FROM local_meta WHERE key = 'accent_theme'",
+    );
+    if (accentRows.isNotEmpty) {
+      _accentPrefs = AccentPrefs.decode(accentRows.first['value'] as String);
+    }
     _knownEmbeddedArt.clear();
     final embeddedRows = _db.select(
       'SELECT path, has_embedded FROM local_embedded_art',
@@ -871,6 +938,16 @@ final class LocalLibraryController extends ChangeNotifier
     _ambientArtworkPrefs = prefs;
     _db.execute(
       "INSERT OR REPLACE INTO local_meta (key, value) VALUES ('ambient_artwork', ?)",
+      [prefs.encode()],
+    );
+    notifyListeners();
+  }
+
+  Future<void> setAccentPrefs(AccentPrefs prefs) async {
+    if (_disposed || _accentPrefs == prefs) return;
+    _accentPrefs = prefs;
+    _db.execute(
+      "INSERT OR REPLACE INTO local_meta (key, value) VALUES ('accent_theme', ?)",
       [prefs.encode()],
     );
     notifyListeners();
