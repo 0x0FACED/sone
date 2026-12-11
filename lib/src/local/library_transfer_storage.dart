@@ -19,9 +19,10 @@ typedef _TransferTarget = ({
 });
 typedef _OutgoingTransfer = ({
   Uint8List manifest,
-  Iterable<({_TransferBlob blob, File file})> media,
-  Iterable<({_TransferBlob blob, File file})> artwork,
+  List<({_TransferBlob blob, File file})> media,
+  List<({_TransferBlob blob, File file})> artwork,
 });
+typedef _ReusedArtwork = ({String path, FileStat stat});
 
 final class _LibraryTransferStore {
   _LibraryTransferStore(this._library, {bool Function()? isCancelled})
@@ -69,38 +70,88 @@ final class _LibraryTransferStore {
     required int? queueIndex,
     required int positionMs,
   }) async* {
-    final outgoing = _prepareExport(favorites, queue, queueIndex, positionMs);
-    final ready = outgoing.then(
-      (_) => true,
-      onError: (Object _, StackTrace _) => true,
+    final exchange = exportDelta(
+      favorites: favorites,
+      queue: queue,
+      queueIndex: queueIndex,
+      positionMs: positionMs,
     );
-    try {
-      // Transport interprets empty chunks as authenticated progress; they are
-      // not part of the archive and also work with direct stream consumers.
-      while (true) {
-        final tick = Completer<bool>();
-        final timer = Timer(
-          const Duration(seconds: 5),
-          () => tick.complete(false),
-        );
-        final complete = await Future.any([ready, tick.future]);
-        timer.cancel();
-        if (complete) break;
-        yield const <int>[];
+    yield* exchange.head;
+    yield* exchange.tail(null);
+  }
+
+  ({
+    Stream<List<int>> head,
+    Stream<List<int>> Function(Uint8List? request) tail,
+  })
+  exportDelta({
+    required List<String> favorites,
+    required List<String> queue,
+    required int? queueIndex,
+    required int positionMs,
+  }) {
+    final outgoing = _prepareExport(favorites, queue, queueIndex, positionMs);
+    Stream<List<int>> head() async* {
+      final ready = outgoing.then(
+        (_) => true,
+        onError: (Object _, StackTrace _) => true,
+      );
+      try {
+        // Transport interprets empty chunks as authenticated progress; they are
+        // not part of the archive and also work with direct stream consumers.
+        while (true) {
+          final tick = Completer<bool>();
+          final timer = Timer(
+            const Duration(seconds: 5),
+            () => tick.complete(false),
+          );
+          final complete = await Future.any([ready, tick.future]);
+          timer.cancel();
+          if (complete) break;
+          yield const <int>[];
+        }
+        final archive = await outgoing;
+        final header = ByteData(4)..setUint32(0, archive.manifest.length);
+        yield header.buffer.asUint8List();
+        yield archive.manifest;
+      } catch (_) {
+        _cancelled = true;
+        rethrow;
       }
-      final archive = await outgoing;
-      final header = ByteData(4)..setUint32(0, archive.manifest.length);
-      yield header.buffer.asUint8List();
-      yield archive.manifest;
-      for (final files in [archive.media, archive.artwork]) {
-        for (final item in files) {
+    }
+
+    Stream<List<int>> tail(Uint8List? request) async* {
+      try {
+        final archive = await outgoing;
+        final selection = request == null
+            ? null
+            : _decodeBlobSelection(
+                request,
+                mediaCount: archive.media.length,
+                artworkCount: archive.artwork.length,
+              );
+        final mediaIndices =
+            selection?.media ??
+            [for (var i = 0; i < archive.media.length; i++) i];
+        final artIndices =
+            selection?.artwork ??
+            [for (var i = 0; i < archive.artwork.length; i++) i];
+        for (final i in mediaIndices) {
           _requireOpen();
+          final item = archive.media[i];
           yield* _sendTransferFile(item.file, item.blob);
         }
+        for (final i in artIndices) {
+          _requireOpen();
+          final item = archive.artwork[i];
+          yield* _sendTransferFile(item.file, item.blob);
+        }
+      } finally {
+        _cancelled = true;
       }
-    } finally {
-      _cancelled = true;
     }
+
+    return (head: head(), tail: tail);
   }
 
   Future<_OutgoingTransfer> _prepareExport(
@@ -278,7 +329,11 @@ final class _LibraryTransferStore {
       queueIndex: selectedQueueIndex,
       positionMs: selectedQueueIndex == null ? 0 : positionMs,
     ).encode();
-    return (manifest: manifest, media: media.values, artwork: artwork.values);
+    return (
+      manifest: manifest,
+      media: media.values.toList(growable: false),
+      artwork: artwork.values.toList(growable: false),
+    );
   }
 
   Future<_TransferResult> receive(Stream<List<int>> data) async {
@@ -301,198 +356,415 @@ final class _LibraryTransferStore {
       final media = <String, File>{};
       final artwork = <String, File>{};
       final signatures = <String, String>{};
-      var index = 0;
-      for (final blob in manifest.media) {
-        _requireOpen();
-        stagedBytes += blob.size;
-        final file = File(_join(stage.path, 'media-${index++}'));
-        await reader.readBlob(file, blob, checkCancelled: _requireOpen);
-        signatures[blob.hash] = await computeAudioContentSignature(file.path);
-        media[blob.hash] = file;
-      }
-      for (final blob in manifest.artwork) {
-        _requireOpen();
-        stagedBytes += blob.size;
-        final file = File(_join(stage.path, 'art-${index++}'));
-        await reader.readBlob(file, blob, checkCancelled: _requireOpen);
-        if (!await _validTransferArtwork(file)) {
-          throw const FormatException(
-            'Invalid custom artwork in library transfer.',
-          );
-        }
-        artwork[blob.hash] = file;
-      }
+      final staged = await _readBlobs(
+        reader: reader,
+        stage: stage,
+        mediaBlobs: manifest.media,
+        artworkBlobs: manifest.artwork,
+        media: media,
+        artwork: artwork,
+        signatures: signatures,
+        stagedBytes: stagedBytes,
+      );
+      stagedBytes = staged.stagedBytes;
       await reader.expectEnd();
       _requireOpen();
 
       await matching;
       _requireOpen();
-      // Stop an in-flight scan from publishing an old snapshot, but don't
-      // wait on a possibly slow tag read. A suspended scan can restart later.
       _publishing = Completer<void>();
       _library._generation++;
       final candidates = await _findExactMatches(manifest.media, checked);
       _requireOpen();
       final assignments = _assignMatches(manifest, candidates);
-      final targets = <String, _TransferTarget>{};
-      final nonce = _folderBasename(stage.path).substring(1);
-      final claimedStageFiles = <String>{};
-      Future<File> claim(File file) async {
-        if (claimedStageFiles.add(file.path)) return file;
-        stagedBytes += await file.length();
-        if (stagedBytes > _maxTransferBytes) _invalidArchive();
-        return file.copy(_join(stage!.path, 'copy-${index++}'));
-      }
-
-      for (final track in manifest.tracks) {
-        _requireOpen();
-        final assignment = assignments[track.id]!;
-        if (targets.containsKey(assignment.id)) continue;
-        final representative = assignment.track;
-        final match = assignment.existing;
-        final path =
-            match?.path ??
-            _join(
-              _library._transferredMusicDir.path,
-              '$nonce-${index++}${representative.extension}',
-            );
-        final cover = representative.override?.art;
-        final String artworkPath;
-        File? stagedArt;
-        FileStat? reusedArtwork;
-        if (cover == null) {
-          artworkPath = '';
-        } else {
-          final currentPath = _library._trackOverrides[path]?.artworkPath;
-          final current = currentPath == null || currentPath.isEmpty
-              ? null
-              : await _hashTransferFile(
-                  File(currentPath),
-                  maxSize: _maxArtworkBytes,
-                  strict: false,
-                  checkCancelled: _requireOpen,
-                );
-          if (current?.blob.hash == cover) {
-            // Revalidate the existing cover at publication below if reused.
-            artworkPath = currentPath!;
-            reusedArtwork = current!.stat;
-          } else {
-            stagedArt = await claim(artwork[cover]!);
-            artworkPath = _join(
-              _library._customArtworkDir.absolute.path,
-              'transfer-$nonce-${index++}.img',
-            );
-          }
-        }
-        final stagedMedia = match == null
-            ? await claim(media[track.media]!)
-            : null;
-        final meta = await _library._readMetadata(
-          (stagedMedia ?? File(match!.path)).path,
-        );
-        _requireOpen();
-        targets[assignment.id] = (
-          track: representative,
-          existing: match,
-          stagedMedia: stagedMedia,
-          path: path,
-          stagedArt: stagedArt,
-          reusedArtwork: reusedArtwork,
-          artworkPath: artworkPath,
-          albumArtist: meta.albumArtist,
-          artistsJson: LocalLibraryController._encodeArtistsJson(meta.artists),
-        );
-      }
-      _requireOpen();
-      for (final target in targets.values) {
-        final existing = target.existing;
-        if (existing != null &&
-            !_matchesTransferStat(existing.path, existing.stat)) {
-          throw StateError(
-            'A matching local track changed during the transfer.',
-          );
-        }
-        if (target.stagedArt == null &&
-            target.artworkPath.isNotEmpty &&
-            (_library._trackOverrides[target.path]?.artworkPath !=
-                    target.artworkPath ||
-                !_matchesTransferStat(
-                  target.artworkPath,
-                  target.reusedArtwork!,
-                ))) {
-          throw StateError(
-            'Matching custom artwork changed during the transfer.',
-          );
-        }
-        if (target.stagedMedia != null) {
-          _placeFile(
-            target.stagedMedia!,
-            target.path,
-            published,
-            createdDirectories,
-          );
-        }
-        if (target.stagedArt != null) {
-          _placeFile(
-            target.stagedArt!,
-            target.artworkPath,
-            published,
-            createdDirectories,
-          );
-        }
-      }
-      final paths = {
-        for (final track in manifest.tracks)
-          track.id: targets[assignments[track.id]!.id]!.path,
-      };
-      final oldArt = <String>{};
-      final result = _publish(
-        manifest,
-        targets.values,
-        signatures,
-        paths,
-        oldArt,
+      final result = await _stageAndPublish(
+        manifest: manifest,
+        assignments: assignments,
+        stage: stage,
+        media: media,
+        artwork: artwork,
+        signatures: signatures,
+        published: published,
+        createdDirectories: createdDirectories,
+        stagedBytes: stagedBytes,
+        startIndex: staged.nextIndex,
       );
       committed = true;
-      for (final path in oldArt) {
-        if (_db.select(
-              'SELECT 1 FROM local_track_override WHERE artwork_path = ? LIMIT 1',
-              [path],
-            ).isEmpty &&
-            File(path).parent.absolute.path ==
-                _library._customArtworkDir.absolute.path) {
-          LocalLibraryController._deleteFileQuietly(path);
-        }
-      }
-      _library._refreshAfterTransfer(
-        artworkChanged: result.touchedTracks.isNotEmpty,
-      );
       return result;
     } finally {
-      _cancelled = true;
-      _publishing?.complete();
-      _publishing = null;
-      if (!committed) {
-        for (final file in published) {
-          LocalLibraryController._deleteFileQuietly(file.path);
-        }
-        for (final directory in createdDirectories) {
-          try {
-            directory.deleteSync();
-          } on FileSystemException {
-            // Don't remove unrelated files or mask the transfer error.
-          }
-        }
-      }
-      if (stage != null) {
-        try {
-          await stage.delete(recursive: true);
-        } on FileSystemException {
-          // Staging is never scanned or published; don't mask the transfer result.
-        }
-      }
+      _finishReceive(
+        committed: committed,
+        published: published,
+        createdDirectories: createdDirectories,
+        stage: stage,
+      );
       await reader.cancel();
       _reader = null;
+    }
+  }
+
+  Future<_TransferResult> receiveDelta(
+    Stream<List<int>> head,
+    Future<Stream<List<int>>> Function(
+      Future<List<int>> Function() buildRequest,
+    )
+    requestBlobs,
+  ) async {
+    final headReader = _reader = _TransferReader(head);
+    _TransferReader? blobReader;
+    Directory? stage;
+    final published = <File>[];
+    final createdDirectories = <Directory>[];
+    var committed = false;
+    var stagedBytes = 0;
+    try {
+      _requireOpen();
+      final manifest = await headReader.readManifest();
+      await headReader.expectEnd();
+      await headReader.cancel();
+      _reader = null;
+      _requireOpen();
+
+      final checked = <String, _CheckedTransferPath>{};
+      late Map<String, _TransferAssignment> assignments;
+      final reusedArtwork = <String, _ReusedArtwork>{};
+      late List<int> missingMediaIndices;
+      late List<int> missingArtworkIndices;
+
+      final blobs = await requestBlobs(() async {
+        _requireOpen();
+        final candidates = await _findExactMatches(manifest.media, checked);
+        _requireOpen();
+        assignments = _assignMatches(manifest, candidates);
+
+        final neededMediaHashes = <String>{
+          for (final assignment in assignments.values)
+            if (assignment.existing == null) assignment.track.media,
+        };
+        missingMediaIndices = [
+          for (var i = 0; i < manifest.media.length; i++)
+            if (neededMediaHashes.contains(manifest.media[i].hash)) i,
+        ];
+
+        final neededArtworkHashes = <String>{};
+        final visited = <String>{};
+        for (final assignment in assignments.values) {
+          if (!visited.add(assignment.id)) continue;
+          final cover = assignment.track.override?.art;
+          if (cover == null) continue;
+          final match = assignment.existing;
+          if (match != null) {
+            final existing = await _reuseExistingArtwork(match.path, cover);
+            if (existing != null) {
+              reusedArtwork[assignment.id] = existing;
+              continue;
+            }
+          }
+          neededArtworkHashes.add(cover);
+        }
+        missingArtworkIndices = [
+          for (var i = 0; i < manifest.artwork.length; i++)
+            if (neededArtworkHashes.contains(manifest.artwork[i].hash)) i,
+        ];
+
+        return _encodeBlobSelection(
+          media: missingMediaIndices,
+          artwork: missingArtworkIndices,
+        );
+      });
+
+      _requireOpen();
+      blobReader = _reader = _TransferReader(blobs);
+      stage = await _parent.createTemp('.sone-transfer-');
+      final media = <String, File>{};
+      final artwork = <String, File>{};
+      final signatures = <String, String>{};
+      final staged = await _readBlobs(
+        reader: blobReader,
+        stage: stage,
+        mediaBlobs: [for (final i in missingMediaIndices) manifest.media[i]],
+        artworkBlobs: [
+          for (final i in missingArtworkIndices) manifest.artwork[i],
+        ],
+        media: media,
+        artwork: artwork,
+        signatures: signatures,
+        stagedBytes: stagedBytes,
+      );
+      stagedBytes = staged.stagedBytes;
+      await blobReader.expectEnd();
+      _requireOpen();
+
+      // Re-check local matches right before publication in case local files
+      // changed while missing blobs were transferred, keeping existing
+      // assignments when files are unchanged.
+      _publishing = Completer<void>();
+      _library._generation++;
+      final cachedSignatures = _existingAudioSignatures();
+      for (final assignment in assignments.values) {
+        final existing = assignment.existing;
+        if (existing == null) continue;
+        final hash = assignment.track.media;
+        if (signatures.containsKey(hash)) continue;
+        final cached = cachedSignatures[existing.path];
+        signatures[hash] = cached != null && cached.isNotEmpty
+            ? cached
+            : await computeAudioContentSignature(existing.path);
+      }
+
+      final result = await _stageAndPublish(
+        manifest: manifest,
+        assignments: assignments,
+        stage: stage,
+        media: media,
+        artwork: artwork,
+        signatures: signatures,
+        published: published,
+        createdDirectories: createdDirectories,
+        stagedBytes: stagedBytes,
+        startIndex: staged.nextIndex,
+        precheckedArt: reusedArtwork,
+      );
+      committed = true;
+      return result;
+    } finally {
+      _finishReceive(
+        committed: committed,
+        published: published,
+        createdDirectories: createdDirectories,
+        stage: stage,
+      );
+      await headReader.cancel();
+      await blobReader?.cancel();
+      _reader = null;
+    }
+  }
+
+  Future<({int stagedBytes, int nextIndex})> _readBlobs({
+    required _TransferReader reader,
+    required Directory stage,
+    required List<_TransferBlob> mediaBlobs,
+    required List<_TransferBlob> artworkBlobs,
+    required Map<String, File> media,
+    required Map<String, File> artwork,
+    required Map<String, String> signatures,
+    required int stagedBytes,
+  }) async {
+    var index = 0;
+    for (final blob in mediaBlobs) {
+      _requireOpen();
+      stagedBytes += blob.size;
+      if (stagedBytes > _maxTransferBytes) _invalidArchive();
+      final file = File(_join(stage.path, 'media-${index++}'));
+      await reader.readBlob(file, blob, checkCancelled: _requireOpen);
+      signatures[blob.hash] = await computeAudioContentSignature(file.path);
+      media[blob.hash] = file;
+    }
+    for (final blob in artworkBlobs) {
+      _requireOpen();
+      stagedBytes += blob.size;
+      if (stagedBytes > _maxTransferBytes) _invalidArchive();
+      final file = File(_join(stage.path, 'art-${index++}'));
+      await reader.readBlob(file, blob, checkCancelled: _requireOpen);
+      if (!await _validTransferArtwork(file)) {
+        throw const FormatException(
+          'Invalid custom artwork in library transfer.',
+        );
+      }
+      artwork[blob.hash] = file;
+    }
+    return (stagedBytes: stagedBytes, nextIndex: index);
+  }
+
+  Future<_ReusedArtwork?> _reuseExistingArtwork(
+    String trackPath,
+    String expectedHash,
+  ) async {
+    final currentPath = _library._trackOverrides[trackPath]?.artworkPath;
+    if (currentPath == null || currentPath.isEmpty) return null;
+    final current = await _hashTransferFile(
+      File(currentPath),
+      maxSize: _maxArtworkBytes,
+      strict: false,
+      checkCancelled: _requireOpen,
+    );
+    if (current?.blob.hash != expectedHash) return null;
+    return (path: currentPath, stat: current!.stat);
+  }
+
+  Map<String, String> _existingAudioSignatures() => {
+    for (final row in _db.select('SELECT path, audio_sig FROM local_track'))
+      row['path'] as String: row['audio_sig'] as String,
+  };
+
+  Future<_TransferResult> _stageAndPublish({
+    required _TransferManifest manifest,
+    required Map<String, _TransferAssignment> assignments,
+    required Directory stage,
+    required Map<String, File> media,
+    required Map<String, File> artwork,
+    required Map<String, String> signatures,
+    required List<File> published,
+    required List<Directory> createdDirectories,
+    required int stagedBytes,
+    required int startIndex,
+    Map<String, _ReusedArtwork> precheckedArt = const {},
+  }) async {
+    var index = startIndex;
+    final targets = <String, _TransferTarget>{};
+    final nonce = _folderBasename(stage.path).substring(1);
+    final claimedStageFiles = <String>{};
+    Future<File> claim(File file) async {
+      if (claimedStageFiles.add(file.path)) return file;
+      stagedBytes += await file.length();
+      if (stagedBytes > _maxTransferBytes) _invalidArchive();
+      return file.copy(_join(stage.path, 'copy-${index++}'));
+    }
+
+    for (final track in manifest.tracks) {
+      _requireOpen();
+      final assignment = assignments[track.id]!;
+      if (targets.containsKey(assignment.id)) continue;
+      final representative = assignment.track;
+      final match = assignment.existing;
+      final path =
+          match?.path ??
+          _join(
+            _library._transferredMusicDir.path,
+            '$nonce-${index++}${representative.extension}',
+          );
+      final cover = representative.override?.art;
+      final String artworkPath;
+      File? stagedArt;
+      FileStat? reusedArtwork;
+      if (cover == null) {
+        artworkPath = '';
+      } else {
+        final existingArt =
+            precheckedArt[assignment.id] ??
+            await _reuseExistingArtwork(path, cover);
+        if (existingArt != null) {
+          // Revalidate the existing cover at publication below if reused.
+          artworkPath = existingArt.path;
+          reusedArtwork = existingArt.stat;
+        } else {
+          stagedArt = await claim(artwork[cover]!);
+          artworkPath = _join(
+            _library._customArtworkDir.absolute.path,
+            'transfer-$nonce-${index++}.img',
+          );
+        }
+      }
+      final stagedMedia = match == null
+          ? await claim(media[track.media]!)
+          : null;
+      final meta = await _library._readMetadata(
+        (stagedMedia ?? File(match!.path)).path,
+      );
+      _requireOpen();
+      targets[assignment.id] = (
+        track: representative,
+        existing: match,
+        stagedMedia: stagedMedia,
+        path: path,
+        stagedArt: stagedArt,
+        reusedArtwork: reusedArtwork,
+        artworkPath: artworkPath,
+        albumArtist: meta.albumArtist,
+        artistsJson: LocalLibraryController._encodeArtistsJson(meta.artists),
+      );
+    }
+    _requireOpen();
+    for (final target in targets.values) {
+      final existing = target.existing;
+      if (existing != null &&
+          !_matchesTransferStat(existing.path, existing.stat)) {
+        throw StateError('A matching local track changed during the transfer.');
+      }
+      if (target.stagedArt == null &&
+          target.artworkPath.isNotEmpty &&
+          (_library._trackOverrides[target.path]?.artworkPath !=
+                  target.artworkPath ||
+              !_matchesTransferStat(
+                target.artworkPath,
+                target.reusedArtwork!,
+              ))) {
+        throw StateError(
+          'Matching custom artwork changed during the transfer.',
+        );
+      }
+      if (target.stagedMedia != null) {
+        _placeFile(
+          target.stagedMedia!,
+          target.path,
+          published,
+          createdDirectories,
+        );
+      }
+      if (target.stagedArt != null) {
+        _placeFile(
+          target.stagedArt!,
+          target.artworkPath,
+          published,
+          createdDirectories,
+        );
+      }
+    }
+    final paths = {
+      for (final track in manifest.tracks)
+        track.id: targets[assignments[track.id]!.id]!.path,
+    };
+    final oldArt = <String>{};
+    final result = _publish(
+      manifest,
+      targets.values,
+      signatures,
+      paths,
+      oldArt,
+    );
+    for (final path in oldArt) {
+      if (_db.select(
+            'SELECT 1 FROM local_track_override WHERE artwork_path = ? LIMIT 1',
+            [path],
+          ).isEmpty &&
+          File(path).parent.absolute.path ==
+              _library._customArtworkDir.absolute.path) {
+        LocalLibraryController._deleteFileQuietly(path);
+      }
+    }
+    _library._refreshAfterTransfer(
+      artworkChanged: result.touchedTracks.isNotEmpty,
+    );
+    return result;
+  }
+
+  void _finishReceive({
+    required bool committed,
+    required List<File> published,
+    required List<Directory> createdDirectories,
+    required Directory? stage,
+  }) {
+    _cancelled = true;
+    _publishing?.complete();
+    _publishing = null;
+    if (!committed) {
+      for (final file in published) {
+        LocalLibraryController._deleteFileQuietly(file.path);
+      }
+      for (final directory in createdDirectories) {
+        try {
+          directory.deleteSync();
+        } on FileSystemException {
+          // Don't remove unrelated files or mask the transfer error.
+        }
+      }
+    }
+    if (stage != null) {
+      try {
+        stage.deleteSync(recursive: true);
+      } on FileSystemException {
+        // Staging is never scanned or published; don't mask the transfer result.
+      }
     }
   }
 

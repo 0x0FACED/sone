@@ -121,4 +121,64 @@ void main() {
     expect(await committed.future, isFalse);
     await sent;
   });
+
+  test(
+    'two-phase exchange delivers head, request, and filtered tail',
+    () async {
+      final seenHead = BytesBuilder();
+      final seenTail = BytesBuilder();
+      final commit = Completer<void>();
+      final tailRead = Completer<void>();
+
+      final offer = await LanReceiver.openExchange(
+        loopbackOnly: true,
+        receive: (head, requestBlobs, _) async {
+          await for (final chunk in head) {
+            seenHead.add(chunk);
+          }
+          final blobs = await requestBlobs(() async => [7, 8, 9]);
+          await for (final chunk in blobs) {
+            seenTail.add(chunk);
+          }
+          tailRead.complete();
+          await commit.future;
+        },
+      );
+      addTearDown(offer.close);
+      addTearDown(() {
+        if (!commit.isCompleted) commit.complete();
+      });
+
+      final sender = await LanSender.connect(offer.code, allowLoopback: true);
+      addTearDown(sender.close);
+      expect(sender.supportsExchange, isTrue);
+
+      late Uint8List receivedRequest;
+      var acknowledged = false;
+      final sending = sender
+          .sendExchange(
+            head: Stream.fromIterable([
+              const <int>[],
+              [1, 2, 3, 4],
+            ]),
+            tail: (request) {
+              receivedRequest = request;
+              return Stream.value([10, 11, 12]);
+            },
+          )
+          .then((_) => acknowledged = true);
+      sending.ignore();
+
+      await tailRead.future;
+      expect(seenHead.takeBytes(), [1, 2, 3, 4]);
+      expect(receivedRequest, [7, 8, 9]);
+      expect(seenTail.takeBytes(), [10, 11, 12]);
+      expect(acknowledged, isFalse);
+
+      commit.complete();
+      await sending;
+      await offer.done;
+      expect(acknowledged, isTrue);
+    },
+  );
 }

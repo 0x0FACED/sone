@@ -219,12 +219,14 @@ and acknowledgement; the receiver acknowledges only after catalog publication.
 The transport and archive are independently versioned.
 
 The archive is an explicit catalog snapshot, not a copied database or
-an archive of arbitrary paths. It streams audio and validated custom images.
-SQLite remaps playlist, local favorite and playback references to receiver
-paths, updates matching records, and retains receiver-only records. Full
-SHA-256 matches reuse receiver files without rewriting them. New audio is
-staged and verified before publication in `transferred_music/` next to the
-local database. Telegram credentials, source state, device settings and caches
+an archive of arbitrary paths. In LAN transfer (`sone-transfer:2:`), the
+sender first streams the manifest; the receiver matches existing audio and
+custom covers by SHA-256 on disk and requests only missing media and artwork
+indices before the sender streams those blobs. SQLite remaps playlist, local
+favorite and playback references to receiver paths, updates matching records,
+and retains receiver-only records. Full SHA-256 matches reuse receiver files
+without rewriting them or retransferring their bytes. New audio is staged and
+verified before publication in `transferred_music/` next to the local database. Telegram credentials, source state, device settings and caches
 stay local. Queue order, selected track and seek position are session state;
 they never start audio automatically on import.
 

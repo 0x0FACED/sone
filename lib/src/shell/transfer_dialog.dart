@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
@@ -10,12 +11,23 @@ import '../transfer/lan_transfer.dart';
 import 'components.dart';
 import 'design.dart';
 
+typedef LibraryTransferExport = ({
+  Stream<List<int>> head,
+  Stream<List<int>> Function(Uint8List request) tail,
+});
+
+typedef LibraryTransferImport =
+    Future<void> Function(
+      Stream<List<int>> head,
+      LanExchangeRequestBlobs requestBlobs,
+      bool Function() isCancelled,
+    );
+
 Future<void> showLibraryTransferDialog(
   BuildContext context, {
   required bool receive,
-  required Stream<List<int>> Function() exportLibrary,
-  required Future<void> Function(Stream<List<int>>, bool Function())
-  importLibrary,
+  required LibraryTransferExport Function() exportLibrary,
+  required LibraryTransferImport importLibrary,
 }) async {
   await showDialog<void>(
     context: context,
@@ -48,8 +60,8 @@ class _LibraryTransferDialog extends StatefulWidget {
   });
 
   final bool receive;
-  final Stream<List<int>> Function() exportLibrary;
-  final Future<void> Function(Stream<List<int>>, bool Function()) importLibrary;
+  final LibraryTransferExport Function() exportLibrary;
+  final LibraryTransferImport importLibrary;
 
   @override
   State<_LibraryTransferDialog> createState() => _LibraryTransferDialogState();
@@ -74,15 +86,16 @@ class _LibraryTransferDialogState extends State<_LibraryTransferDialog> {
 
   Future<void> _receive() async {
     try {
-      final receiver = await LanReceiver.open(
-        receive: (stream, disconnected) {
+      final receiver = await LanReceiver.openExchange(
+        receive: (head, requestBlobs, disconnected) {
           if (!_active) throw StateError('Transfer dialog was dismissed');
           setState(() {
             _code = null;
             _stage = _Stage.transferring;
           });
           return widget.importLibrary(
-            stream,
+            head,
+            requestBlobs,
             () => !_active || _stage != _Stage.transferring || disconnected(),
           );
         },
@@ -144,7 +157,8 @@ class _LibraryTransferDialogState extends State<_LibraryTransferDialog> {
       }
       _sender = sender;
       setState(() => _stage = _Stage.transferring);
-      await sender.send(widget.exportLibrary());
+      final export = widget.exportLibrary();
+      await sender.sendExchange(head: export.head, tail: export.tail);
       if (_active) setState(() => _stage = _Stage.complete);
     } catch (_) {
       if (_active) setState(() => _stage = _Stage.failed);

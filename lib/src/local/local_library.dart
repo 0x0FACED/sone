@@ -485,6 +485,27 @@ final class LocalLibraryController extends ChangeNotifier
     positionMs: positionMs,
   );
 
+  /// Prepares a delta export whose [head] yields the manifest and whose [tail]
+  /// streams only the media/artwork indices requested by the receiver.
+  ({Stream<List<int>> head, Stream<List<int>> Function(Uint8List request) tail})
+  exportLibraryDelta({
+    List<String> favorites = const [],
+    List<String> queue = const [],
+    int? queueIndex,
+    int positionMs = 0,
+  }) {
+    final exchange = _LibraryTransferStore(this).exportDelta(
+      favorites: favorites,
+      queue: queue,
+      queueIndex: queueIndex,
+      positionMs: positionMs,
+    );
+    return (
+      head: exchange.head,
+      tail: (Uint8List request) => exchange.tail(request),
+    );
+  }
+
   /// Imports a complete, verified archive. Returned keys are local to this DB.
   ///
   /// Matching uses exact file bytes, not tags or the UI duplicate heuristic.
@@ -499,7 +520,36 @@ final class LocalLibraryController extends ChangeNotifier
       int positionMs,
     })
   >
-  importLibrary(Stream<List<int>> data, {bool Function()? isCancelled}) async {
+  importLibrary(Stream<List<int>> data, {bool Function()? isCancelled}) =>
+      _runImport((store) => store.receive(data), isCancelled: isCancelled);
+
+  /// Imports a library via two-phase delta negotiation, downloading only blobs
+  /// not already matched by SHA-256 on this device.
+  Future<
+    ({
+      List<String> touchedTracks,
+      List<String> favorites,
+      List<String> queue,
+      int? queueIndex,
+      int positionMs,
+    })
+  >
+  importLibraryDelta(
+    Stream<List<int>> head,
+    Future<Stream<List<int>>> Function(
+      Future<List<int>> Function() buildRequest,
+    )
+    requestBlobs, {
+    bool Function()? isCancelled,
+  }) => _runImport(
+    (store) => store.receiveDelta(head, requestBlobs),
+    isCancelled: isCancelled,
+  );
+
+  Future<T> _runImport<T>(
+    Future<T> Function(_LibraryTransferStore store) action, {
+    bool Function()? isCancelled,
+  }) async {
     if (_disposed) throw StateError('The local library is closed.');
     if (_activeImport != null) {
       throw StateError('A library import is already in progress.');
@@ -509,7 +559,7 @@ final class LocalLibraryController extends ChangeNotifier
       isCancelled: isCancelled,
     );
     try {
-      return await transfer.receive(data);
+      return await action(transfer);
     } finally {
       _activeImport = null;
     }

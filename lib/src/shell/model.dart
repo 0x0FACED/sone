@@ -572,12 +572,54 @@ final class ShellController extends ChangeNotifier {
     );
   }
 
+  ({Stream<List<int>> head, Stream<List<int>> Function(Uint8List request) tail})
+  exportLocalLibraryDelta() {
+    final queue = _playback.snapshotQueue();
+    return _localLibrary!.exportLibraryDelta(
+      queue: [for (final track in queue.tracks) track.localPath ?? ''],
+      queueIndex: queue.index < 0 ? null : queue.index,
+      positionMs: queue.position.inMilliseconds,
+    );
+  }
+
   Future<void> importLocalLibrary(
     Stream<List<int>> data,
     bool Function() isCancelled,
   ) async {
     final local = _localLibrary!;
     final imported = await local.importLibrary(data, isCancelled: isCancelled);
+    _applyImportedLibrary(local, imported, isCancelled);
+  }
+
+  Future<void> importLocalLibraryDelta(
+    Stream<List<int>> head,
+    Future<Stream<List<int>>> Function(
+      Future<List<int>> Function() buildRequest,
+    )
+    requestBlobs,
+    bool Function() isCancelled,
+  ) async {
+    final local = _localLibrary!;
+    final imported = await local.importLibraryDelta(
+      head,
+      requestBlobs,
+      isCancelled: isCancelled,
+    );
+    _applyImportedLibrary(local, imported, isCancelled);
+  }
+
+  void _applyImportedLibrary(
+    LocalLibraryController local,
+    ({
+      List<String> touchedTracks,
+      List<String> favorites,
+      List<String> queue,
+      int? queueIndex,
+      int positionMs,
+    })
+    imported,
+    bool Function() isCancelled,
+  ) {
     if (_disposed || isCancelled()) return;
     final queue = <PlayableTrack>[];
     var selected = 0;

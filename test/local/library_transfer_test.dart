@@ -189,4 +189,120 @@ void main() {
       expect(managed.existsSync() ? managed.listSync() : [], isEmpty);
     },
   );
+
+  test(
+    'delta LAN transfer skips already-present audio and custom covers on resync',
+    () async {
+      final phone = music('phone');
+      final track1Bytes = utf8.encode('track one audio bytes ' * 20);
+      final track2Bytes = utf8.encode('track two audio bytes ' * 20);
+      final track3Bytes = utf8.encode('track three brand new ' * 20);
+      final t1 = File('${phone.path}/01.mp3')..writeAsBytesSync(track1Bytes);
+      final t2 = File('${phone.path}/02.mp3')..writeAsBytesSync(track2Bytes);
+
+      final sender = open('phone', folders: [phone]);
+      final receiver = open('desktop');
+      addTearDown(sender.close);
+      addTearDown(receiver.close);
+      await sender.rescan();
+
+      final cover = base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAwAAAAMCAIAAADZF8uwAAABmklEQVQY0wXBy47SUBgA4P9cei8gKZcOGY3E0Yw6a5fO3qVb'
+        'X8A3c+UbmGiMGyeROBoGhIIBpnJpej8tnF79PvQlHV8rmuso+s6XFDy9yMJfdrvXfWZeAuTsYLNWSd6+u5pA1J8wq3B0Xqxu'
+        'fopR+ScNGy7jfPYtLImcUf9DEryxt/6oIi/H1voVk6JcTMzF104Na5Mfp1slwO3L5ug2nAvqnkaacY4Fzk+ERAZL1urB1nC'
+        'gLypa3Me8WZ+lQzd1vxdW7tGVJlP5UWkJf6umIZKsjUhlPF+6pXSzKT7hze/yozTfm/Fny7IvMrufH8tTP7olL15f4ya2'
+        'VjGgE35K4HEtOVupltieNUSn4cw8lNHkNF4STO3zXZSXND3CJPV0Ac06g16ww/Oh8KTw0PuHMCLGSCwUsd/dVH4o5FBImp'
+        'SJMTeHQldTzH/0MDB9EZFAj+VAhSsftgCUJcoAMsO+r9oieD3SaZV3P3yuqkoQB8SGRBNhUQLS6+yAmLeMaRQgHT8wqnAF'
+        'tQCgQYsBKoDLcIaAH6nWknCYTP8Dyqje6s5/+nMAAAAASUVORK5CYII=',
+      );
+      await sender.updateTrackMetadata(
+        path: t1.path,
+        title: 'First Title',
+        artist: 'Initial Artist',
+        artworkBytes: cover,
+      );
+      sender.setFavorite(t1.path, true);
+      final playlist = sender.createPlaylist('Mix', initialTrackKey: t1.path)!;
+
+      Future<int> runDeltaSync() async {
+        var tailBytes = 0;
+        final offer = await LanReceiver.openExchange(
+          loopbackOnly: true,
+          receive: (head, requestBlobs, isCancelled) async {
+            await receiver.importLibraryDelta(
+              head,
+              requestBlobs,
+              isCancelled: isCancelled,
+            );
+          },
+        );
+        try {
+          final done = offer.done;
+          done.ignore();
+          final peer = await LanSender.connect(offer.code, allowLoopback: true);
+          try {
+            final export = sender.exportLibraryDelta();
+            await peer.sendExchange(
+              head: export.head,
+              tail: (request) => export.tail(request).map((chunk) {
+                tailBytes += chunk.length;
+                return chunk;
+              }),
+            );
+            await done;
+          } finally {
+            await peer.close();
+          }
+        } finally {
+          await offer.close();
+        }
+        return tailBytes;
+      }
+
+      // First sync sends both audio files and the custom cover.
+      final firstTailBytes = await runDeltaSync();
+      expect(
+        firstTailBytes,
+        track1Bytes.length + track2Bytes.length + cover.length,
+      );
+      expect(receiver.tracks.length, 2);
+
+      // Edit Track 1 metadata + playlist, and add Track 3.
+      await sender.updateTrackMetadata(
+        path: t1.path,
+        title: 'Edited Title',
+        artist: 'Updated Artist A, Guest B',
+        artworkBytes: cover,
+      );
+      final t3 = File('${phone.path}/03.mp3')..writeAsBytesSync(track3Bytes);
+      await sender.rescan();
+      sender.addTracksToPlaylist(playlist.id, [t3.path]);
+
+      // Second sync sends ONLY Track 3's audio bytes, skipping Track 1, Track 2, and cover.
+      final secondTailBytes = await runDeltaSync();
+      expect(secondTailBytes, track3Bytes.length);
+      expect(receiver.tracks.length, 3);
+      final syncedTrack1 = receiver.tracks.singleWhere(
+        (track) => track.title == 'Edited Title',
+      );
+      expect(syncedTrack1.artist, 'Updated Artist A, Guest B');
+      expect(await receiver.readCustomArtwork(syncedTrack1.localPath!), cover);
+      expect(receiver.userPlaylists.single.trackKeys.length, 2);
+
+      // Third sync with only a metadata edit on Track 2 sends 0 blob bytes.
+      await sender.updateTrackMetadata(
+        path: t2.path,
+        title: 'Second Edited',
+        artist: 'New Artist Two',
+      );
+      final thirdTailBytes = await runDeltaSync();
+      expect(thirdTailBytes, 0);
+      expect(
+        receiver.tracks
+            .singleWhere((track) => track.title == 'Second Edited')
+            .artist,
+        'New Artist Two',
+      );
+    },
+  );
 }

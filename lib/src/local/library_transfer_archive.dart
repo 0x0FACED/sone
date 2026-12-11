@@ -289,6 +289,40 @@ final class _ManifestBytes implements Sink<List<int>> {
   void close() {}
 }
 
+Uint8List _encodeBlobSelection({
+  required List<int> media,
+  required List<int> artwork,
+}) => utf8.encode(jsonEncode({'media': media, 'artwork': artwork}));
+
+({List<int> media, List<int> artwork}) _decodeBlobSelection(
+  Uint8List bytes, {
+  required int mediaCount,
+  required int artworkCount,
+}) {
+  final root = _archiveObject(jsonDecode(utf8.decode(bytes)), const {
+    'media',
+    'artwork',
+  });
+  List<int> readIndices(Object? value, int limit) {
+    final list = _archiveList(value, max: limit);
+    final indices = <int>[];
+    var previous = -1;
+    for (final item in list) {
+      if (item is! int || item <= previous || item >= limit) {
+        _invalidArchive();
+      }
+      indices.add(item);
+      previous = item;
+    }
+    return indices;
+  }
+
+  return (
+    media: readIndices(root['media'], mediaCount),
+    artwork: readIndices(root['artwork'], artworkCount),
+  );
+}
+
 Never _invalidArchive() =>
     throw const FormatException('Invalid library transfer manifest.');
 

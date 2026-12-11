@@ -197,8 +197,8 @@ final class _SettingsViewState extends State<SettingsView> {
                     onTap: () => showLibraryTransferDialog(
                       context,
                       receive: receiveTransfer,
-                      exportLibrary: model.exportLocalLibrary,
-                      importLibrary: model.importLocalLibrary,
+                      exportLibrary: model.exportLocalLibraryDelta,
+                      importLibrary: model.importLocalLibraryDelta,
                     ),
                   ),
                 ],

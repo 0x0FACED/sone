@@ -6,7 +6,8 @@ import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
 
-const _codePrefix = 'sone-transfer:1:';
+const _codePrefixV1 = 'sone-transfer:1:';
+const _codePrefixV2 = 'sone-transfer:2:';
 const _maxEndpoints = 8;
 const _maxPendingPeers = 4;
 const _pairingTimeout = Duration(minutes: 2);
@@ -15,7 +16,7 @@ const _handshakeTimeout = Duration(seconds: 4);
 const _idleTimeout = Duration(seconds: 30);
 const _commitTimeout = Duration(minutes: 5);
 
-const _hello = [0x53, 0x4f, 0x4e, 0x45, 1]; // SONE, protocol v1.
+const _helloMagic = [0x53, 0x4f, 0x4e, 0x45]; // SONE
 const _keyBytes = 32;
 const _proofBytes = 32;
 const _challengeBytes = 32;
@@ -31,9 +32,12 @@ const _data = 2;
 const _end = 3;
 const _ack = 4;
 const _progress = 5;
+const _headEnd = 6;
+const _needEnd = 7;
 const _headerBytes = 5;
 const _tagBytes = 16;
 const _maxChunk = 64 * 1024;
+const _maxExchangeControlBytes = 16 * 1024 * 1024;
 final _cipher = Chacha20.poly1305Aead();
 
 const _invalidCode = _Failure('Invalid LAN transfer code.');
@@ -49,12 +53,26 @@ const _notCommitted = _Failure('LAN transfer was not committed.');
 typedef _Receive =
     Future<void> Function(Stream<List<int>> data, bool Function() isCancelled);
 
+typedef LanExchangeRequestBlobs =
+    Future<Stream<List<int>>> Function(
+      Future<List<int>> Function() buildRequest,
+    );
+
+typedef LanExchangeReceive =
+    Future<void> Function(
+      Stream<List<int>> head,
+      LanExchangeRequestBlobs requestBlobs,
+      bool Function() isCancelled,
+    );
+
 /// One receiver, one authenticated sender. The QR code is a temporary secret.
 final class LanReceiver {
   LanReceiver._(
     this._listener,
     this._secret,
+    this._version,
     this._receive,
+    this._receiveExchange,
     this._loopbackOnly,
     this.code,
   ) {
@@ -70,12 +88,28 @@ final class LanReceiver {
     );
   }
 
-  /// Starts listening. [receive] must consume the entire stream and return
-  /// only after committing it; otherwise no success acknowledgement is sent.
-  /// Check cancellation before publication, including after the stream ends.
+  /// Starts listening for a single-stream transfer (`sone-transfer:1:`).
+  /// [receive] must consume the entire stream and return only after committing
+  /// it; otherwise no success acknowledgement is sent.
   static Future<LanReceiver> open({
     required Future<void> Function(Stream<List<int>>, bool Function()) receive,
     bool loopbackOnly = false,
+  }) => _open(version: 1, receive: receive, loopbackOnly: loopbackOnly);
+
+  /// Starts listening for a two-phase delta transfer (`sone-transfer:2:`).
+  /// The callback reads [head], computes the missing-item request inside
+  /// [requestBlobs], consumes the returned blob stream, and commits before
+  /// returning so `_ack` is sent only after publication.
+  static Future<LanReceiver> openExchange({
+    required LanExchangeReceive receive,
+    bool loopbackOnly = false,
+  }) => _open(version: 2, receiveExchange: receive, loopbackOnly: loopbackOnly);
+
+  static Future<LanReceiver> _open({
+    required int version,
+    _Receive? receive,
+    LanExchangeReceive? receiveExchange,
+    required bool loopbackOnly,
   }) async {
     final List<InternetAddress> addresses;
     try {
@@ -97,12 +131,15 @@ final class LanReceiver {
       );
       final endpoints = addresses.map((address) => address.address).join(',');
       final token = base64Url.encode(secret.bytes).substring(0, 43);
+      final prefix = version == 2 ? _codePrefixV2 : _codePrefixV1;
       return LanReceiver._(
         listener,
         secret,
+        version,
         receive,
+        receiveExchange,
         loopbackOnly,
-        '$_codePrefix${listener.port}:$endpoints:$token',
+        '$prefix${listener.port}:$endpoints:$token',
       );
     } catch (_) {
       secret.destroy();
@@ -120,7 +157,9 @@ final class LanReceiver {
   final String code;
   final ServerSocket _listener;
   final SecretKeyData _secret;
-  final _Receive _receive;
+  final int _version;
+  final _Receive? _receive;
+  final LanExchangeReceive? _receiveExchange;
   final bool _loopbackOnly;
   final _done = Completer<void>();
   final _pending = <_Channel, InternetAddress>{};
@@ -166,11 +205,17 @@ final class LanReceiver {
   Future<void> _serve(_Channel channel) async {
     _Keys? keys;
     try {
-      final hello = await channel.read(_hello.length + _challengeBytes);
-      for (var i = 0; i < _hello.length; i++) {
-        if (hello[i] != _hello[i]) return;
+      final hello = await channel.read(
+        _helloMagic.length + 1 + _challengeBytes,
+      );
+      for (var i = 0; i < _helloMagic.length; i++) {
+        if (hello[i] != _helloMagic[i]) return;
       }
-      final clientChallenge = Uint8List.sublistView(hello, _hello.length);
+      if (hello[_helloMagic.length] != _version) return;
+      final clientChallenge = Uint8List.sublistView(
+        hello,
+        _helloMagic.length + 1,
+      );
       final serverChallenge = _newChallenge();
       keys = await _Keys.derive(_secret, clientChallenge, serverChallenge);
       final proof = await keys.makeProof(_serverProof);
@@ -202,32 +247,63 @@ final class LanReceiver {
         if (!received) channel.close(_interrupted);
       }
 
-      Stream<List<int>> payload() async* {
-        try {
-          while (true) {
-            final frame = await incoming.read(
-              _data,
-              alternate: _end,
-              allowProgress: true,
-            );
-            if (frame.type == _end) {
-              channel.waitForCommit();
-              ended = true;
-              unawaited(watchDisconnect());
-              return;
-            }
-            if (frame.type == _progress) continue;
-            yield frame.bytes;
-          }
-        } catch (_) {
-          throw channel.failure ?? _interrupted;
+      void markEnded() {
+        channel.waitForCommit();
+        ended = true;
+        unawaited(watchDisconnect());
+      }
+
+      Future<void> runCallback() {
+        final receive = _receive;
+        if (receive != null) {
+          return receive(
+            incoming.readStream(endType: _end, onEnd: markEnded),
+            () => channel.failure != null,
+          );
         }
+        var requested = false;
+        var headEnded = false;
+        final head = incoming.readStream(
+          endType: _headEnd,
+          onEnd: () => headEnded = true,
+        );
+        Future<Stream<List<int>>> requestBlobs(
+          Future<List<int>> Function() buildRequest,
+        ) async {
+          if (requested || !headEnded) throw _interrupted;
+          requested = true;
+          final requestFuture = buildRequest();
+          final ready = requestFuture.then(
+            (_) => true,
+            onError: (Object _, StackTrace _) => true,
+          );
+          while (true) {
+            final tick = Completer<bool>();
+            final timer = Timer(
+              const Duration(seconds: 5),
+              () => tick.complete(false),
+            );
+            final complete = await Future.any([ready, tick.future]);
+            timer.cancel();
+            if (complete) break;
+            await outgoing.write(_progress);
+          }
+          final request = await requestFuture;
+          await outgoing.writeBytes(request, endType: _needEnd);
+          return incoming.readStream(endType: _end, onEnd: markEnded);
+        }
+
+        return _receiveExchange!(
+          head,
+          requestBlobs,
+          () => channel.failure != null,
+        );
       }
 
       // A stalled callback cannot hold the socket open indefinitely, even if
       // it stops listening. Its future is still observed after cancellation.
       await Future.any<void>([
-        _receive(payload(), () => channel.failure != null),
+        runCallback(),
         channel.closed.then<void>((reason) => throw reason),
       ]);
       if (!ended) throw _notCommitted;
@@ -278,7 +354,7 @@ final class LanReceiver {
 
 /// Connects to and authenticates a one-shot LAN receiver using its QR code.
 final class LanSender {
-  LanSender._(this._channel, _Keys keys)
+  LanSender._(this._channel, _Keys keys, this._version)
     : _outgoing = _Frames(_channel, keys.toReceiver),
       _incoming = _Frames(_channel, keys.toSender) {
     _channel.closed.then((_) {
@@ -316,7 +392,10 @@ final class LanSender {
           cancellation.abort = () => channel?.close(_cancelled);
           cancellation.check();
           final clientChallenge = _newChallenge();
-          await channel.write(_hello, clientChallenge);
+          await channel.write([
+            ..._helloMagic,
+            pairing.version,
+          ], clientChallenge);
           final response = await channel.read(_challengeBytes + _proofBytes);
           final serverChallenge = Uint8List.sublistView(
             response,
@@ -335,7 +414,7 @@ final class LanSender {
           final proof = await keys.makeProof(_clientProof);
           keys.proof.destroy();
           await channel.write(proof.bytes);
-          final sender = LanSender._(channel, keys);
+          final sender = LanSender._(channel, keys, pairing.version);
           await sender._incoming.read(_ready);
           cancellation.check();
           channel.startTransfer();
@@ -360,21 +439,90 @@ final class LanSender {
   final _Channel _channel;
   final _Frames _outgoing;
   final _Frames _incoming;
+  final int _version;
   StreamIterator<List<int>>? _source;
   bool _used = false;
+
+  bool get supportsExchange => _version == 2;
 
   /// Streams the data exactly once. Success means the receiver authenticated
   /// the complete stream and its callback returned after committing it.
   /// An empty source chunk reports preparation progress without adding bytes
   /// to the received stream.
   Future<void> send(Stream<List<int>> data) async {
+    if (_version != 1) {
+      throw StateError('This pairing code requires two-phase exchange.');
+    }
+    await _sendImpl((ending) async {
+      await _writeSource(data, endType: _end);
+      ending();
+    });
+  }
+
+  /// Streams [head], waits for the receiver's authenticated request, then
+  /// streams the requested [tail] blobs and awaits commit acknowledgement.
+  Future<void> sendExchange({
+    required Stream<List<int>> head,
+    required Stream<List<int>> Function(Uint8List request) tail,
+  }) async {
+    if (_version != 2) {
+      throw StateError('This pairing code does not support delta exchange.');
+    }
     if (_used) throw StateError('A LAN sender can only be used once.');
     _channel.checkOpen();
     _used = true;
-    final input = _source = StreamIterator(data);
+    try {
+      await _writeSource(head, endType: _headEnd);
+      final request = await _incoming.readBytes(
+        endType: _needEnd,
+        maxBytes: _maxExchangeControlBytes,
+      );
+      _channel.checkOpen();
+      var ending = false;
+      final acknowledged = _readAcknowledgement(() => ending);
+      await _writeSource(tail(request), endType: _end);
+      _channel.checkOpen();
+      ending = true;
+      await _outgoing.write(_end);
+      _channel.waitForCommit();
+      if (!await acknowledged) throw _interrupted;
+    } catch (error) {
+      throw _channel.failure ?? (error is _Failure ? error : _interrupted);
+    } finally {
+      _channel.close();
+      _source = null;
+    }
+  }
+
+  Future<void> _sendImpl(
+    Future<void> Function(void Function() markEnding) writeBody,
+  ) async {
+    if (_used) throw StateError('A LAN sender can only be used once.');
+    _channel.checkOpen();
+    _used = true;
     var ending = false;
     // Listen concurrently so a receiver failure cancels a stalled data source.
     final acknowledged = _readAcknowledgement(() => ending);
+    try {
+      await writeBody(() => ending = true);
+      _channel.checkOpen();
+      ending = true;
+      await _outgoing.write(_end);
+      _channel.waitForCommit();
+      if (!await acknowledged) throw _interrupted;
+    } catch (error) {
+      throw _channel.failure ?? (error is _Failure ? error : _interrupted);
+    } finally {
+      _channel.close();
+      _source = null;
+    }
+  }
+
+  Future<void> _writeSource(
+    Stream<List<int>> data, {
+    required int endType,
+  }) async {
+    final input = _source = StreamIterator(data);
     try {
       while (await input.moveNext()) {
         final chunk = input.current;
@@ -387,15 +535,10 @@ final class LanSender {
           await _outgoing.write(_data, _slice(chunk, offset, end));
         }
       }
-      _channel.checkOpen();
-      ending = true;
-      await _outgoing.write(_end);
-      _channel.waitForCommit();
-      if (!await acknowledged) throw _interrupted;
-    } catch (error) {
-      throw _channel.failure ?? (error is _Failure ? error : _interrupted);
+      if (endType != _end) {
+        await _outgoing.write(endType);
+      }
     } finally {
-      _channel.close();
       _source = null;
       input.cancel().ignore();
     }
@@ -416,8 +559,9 @@ final class LanSender {
 }
 
 final class _Pairing {
-  _Pairing(this.port, this.addresses, this.secret);
+  _Pairing(this.version, this.port, this.addresses, this.secret);
 
+  final int version;
   final int port;
   final List<InternetAddress> addresses;
   final SecretKeyData secret;
@@ -430,8 +574,18 @@ final class _Pairing {
   static _Pairing? parse(String input, {required bool allowLoopback}) {
     if (input.length > 256) return null;
     final code = input.trim();
-    if (!code.startsWith(_codePrefix)) return null;
-    final fields = code.substring(_codePrefix.length).split(':');
+    final int version;
+    final String rest;
+    if (code.startsWith(_codePrefixV2)) {
+      version = 2;
+      rest = code.substring(_codePrefixV2.length);
+    } else if (code.startsWith(_codePrefixV1)) {
+      version = 1;
+      rest = code.substring(_codePrefixV1.length);
+    } else {
+      return null;
+    }
+    final fields = rest.split(':');
     if (fields.length != 3 || !_tokenPattern.hasMatch(fields[2])) return null;
     final port = int.tryParse(fields[0]);
     if (port == null || port < 1024 || port > 65535 || '$port' != fields[0]) {
@@ -454,6 +608,7 @@ final class _Pairing {
     try {
       final bytes = base64Url.decode('${fields[2]}=');
       return _Pairing(
+        version,
         port,
         addresses,
         SecretKeyData(bytes, overwriteWhenDestroyed: true),
@@ -639,6 +794,14 @@ final class _Frames {
     channel.activity();
   }
 
+  Future<void> writeBytes(List<int> bytes, {required int endType}) async {
+    for (var offset = 0; offset < bytes.length; offset += _maxChunk) {
+      final end = min(offset + _maxChunk, bytes.length);
+      await write(_data, _slice(bytes, offset, end));
+    }
+    await write(endType);
+  }
+
   Future<({int type, List<int> bytes})> read(
     int expected, {
     int? alternate,
@@ -663,6 +826,41 @@ final class _Frames {
     channel.checkOpen();
     channel.activity();
     return (type: type, bytes: bytes);
+  }
+
+  Stream<List<int>> readStream({
+    required int endType,
+    void Function()? onEnd,
+  }) async* {
+    try {
+      while (true) {
+        final frame = await read(
+          _data,
+          alternate: endType,
+          allowProgress: true,
+        );
+        if (frame.type == endType) {
+          onEnd?.call();
+          return;
+        }
+        if (frame.type == _progress) continue;
+        yield frame.bytes;
+      }
+    } catch (_) {
+      throw channel.failure ?? _interrupted;
+    }
+  }
+
+  Future<Uint8List> readBytes({
+    required int endType,
+    required int maxBytes,
+  }) async {
+    final builder = BytesBuilder(copy: false);
+    await for (final chunk in readStream(endType: endType)) {
+      if (builder.length + chunk.length > maxBytes) throw _interrupted;
+      builder.add(chunk);
+    }
+    return builder.takeBytes();
   }
 }
 
