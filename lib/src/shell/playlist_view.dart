@@ -836,8 +836,20 @@ Future<void> showAddTrackToPlaylistSheet(
   ShellController model,
   ShellTrack track,
 ) async {
+  await showAddTracksToPlaylistSheet(context, model, [track]);
+}
+
+/// Shows playlists to add [tracks] into, with an inline button to create a new playlist.
+Future<String?> showAddTracksToPlaylistSheet(
+  BuildContext context,
+  ShellController model,
+  List<ShellTrack> tracks,
+) async {
+  if (tracks.isEmpty) return null;
   final compact = MediaQuery.sizeOf(context).width < 640;
   final l10n = AppLocalizations.of(context);
+  final single = tracks.length == 1 ? tracks.single : null;
+  String? addedPlaylistId;
   Widget buildBody(BuildContext sheetContext) {
     return ListenableBuilder(
       listenable: model,
@@ -877,10 +889,16 @@ Future<void> showAddTrackToPlaylistSheet(
                   final createdId = await showCreatePlaylistDialog(
                     context,
                     model,
-                    initialTrack: track,
+                    initialTrack: tracks.first,
                   );
-                  if (createdId != null && sheetContext.mounted) {
-                    Navigator.of(sheetContext).pop();
+                  if (createdId != null) {
+                    if (tracks.length > 1) {
+                      model.addTracksToPlaylist(createdId, tracks.skip(1));
+                    }
+                    addedPlaylistId = createdId;
+                    if (sheetContext.mounted) {
+                      Navigator.of(sheetContext).pop();
+                    }
                   }
                 },
               ),
@@ -892,14 +910,17 @@ Future<void> showAddTrackToPlaylistSheet(
                     itemCount: playlists.length,
                     itemBuilder: (context, index) {
                       final id = playlists[index];
-                      final included = model.isTrackInPlaylist(id, track);
-                      final tracks = model.playlistTracks(id);
+                      final included = tracks.every(
+                        (track) => model.isTrackInPlaylist(id, track),
+                      );
+                      final playlistItems = model.playlistTracks(id);
                       return SoneTapCard(
                         onTap: () {
-                          if (included) {
-                            model.removeFromPlaylist(id, track);
+                          if (single != null && included) {
+                            model.removeFromPlaylist(id, single);
                           } else {
-                            model.addToPlaylist(id, track);
+                            model.addTracksToPlaylist(id, tracks);
+                            addedPlaylistId = id;
                           }
                           Navigator.of(sheetContext).pop();
                         },
@@ -914,7 +935,7 @@ Future<void> showAddTrackToPlaylistSheet(
                           child: Row(
                             spacing: SoneSpace.md,
                             children: [
-                              PlaylistArtwork(tracks: tracks, size: 42),
+                              PlaylistArtwork(tracks: playlistItems, size: 42),
                               Expanded(
                                 child: Text(
                                   playlistName(l10n, id, model),
@@ -960,7 +981,7 @@ Future<void> showAddTrackToPlaylistSheet(
         child: buildBody(sheetContext),
       ),
     );
-    return;
+    return addedPlaylistId;
   }
 
   await showDialog<void>(
@@ -980,6 +1001,7 @@ Future<void> showAddTrackToPlaylistSheet(
       ),
     ),
   );
+  return addedPlaylistId;
 }
 
 /// Opens a picker modal to bulk-add library tracks to [playlistId].

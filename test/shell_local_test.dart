@@ -265,11 +265,14 @@ void main() {
       final second = find.text('Second track');
       final third = find.text('Third track');
       final actions = find.byKey(const ValueKey('local-library-selection'));
+      final deleteMenu = find.byKey(const ValueKey('selection-delete-menu'));
       final remove = find.byKey(const ValueKey('remove-local-tracks'));
+      final firstYBefore = tester.getTopLeft(first).dy;
 
       await tester.longPress(first, kind: kind);
       await tester.pumpAndSettle();
       expect(actions, findsOneWidget);
+      expect(tester.getTopLeft(first).dy, firstYBefore);
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
       await tester.pumpAndSettle();
       expect(actions, findsNothing);
@@ -278,6 +281,8 @@ void main() {
       await tester.longPress(first, kind: kind);
       await tester.pumpAndSettle();
       await tester.tap(second, kind: kind);
+      await tester.pumpAndSettle();
+      await tester.tap(deleteMenu);
       await tester.pumpAndSettle();
       await tester.tap(remove);
       await tester.pumpAndSettle();
@@ -315,6 +320,8 @@ void main() {
       final confirmation = find.byKey(
         const ValueKey('delete-local-files-confirmation'),
       );
+      await tester.tap(deleteMenu);
+      await tester.pumpAndSettle();
       await tester.tap(delete);
       await tester.pumpAndSettle();
       expect(confirmation, findsOneWidget);
@@ -335,6 +342,8 @@ void main() {
 
         local.addListener(onTracksChanged);
         try {
+          await tester.tap(deleteMenu);
+          await tester.pumpAndSettle();
           await tester.tap(delete);
           await tester.pumpAndSettle();
           await tester.tap(

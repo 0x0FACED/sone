@@ -10,6 +10,7 @@ import 'artwork.dart';
 import 'components.dart';
 import 'design.dart';
 import 'model.dart';
+import 'playlist_view.dart';
 
 const _androidMediaPickerChannel = MethodChannel(
   'dev.sone.sone/android_storage',
@@ -21,47 +22,66 @@ Future<void> showTrackEditor(
   BuildContext context,
   ShellController model,
   ShellTrack track,
+) => showBatchTrackEditor(context, model, [track]);
+
+/// Opens a bottom sheet or dialog to edit metadata and cover art for one or
+/// more local tracks. Single-track mode also edits the track title.
+Future<bool> showBatchTrackEditor(
+  BuildContext context,
+  ShellController model,
+  List<ShellTrack> tracks,
 ) async {
-  if (!model.canEditTrack(track)) return;
+  final editable = tracks.where(model.canEditTrack).toList(growable: false);
+  if (editable.isEmpty) return false;
   final compact = MediaQuery.sizeOf(context).width < 640;
+  bool saved = false;
   if (compact) {
-    await showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: SonePalette.surface,
-      isScrollControlled: true,
-      useSafeArea: true,
-      showDragHandle: true,
-      builder: (context) => SoneSheetKeyboardPadding(
-        child: _TrackEditorSheet(model: model, track: track),
-      ),
-    );
-    return;
+    saved =
+        await showModalBottomSheet<bool>(
+          context: context,
+          backgroundColor: SonePalette.surface,
+          isScrollControlled: true,
+          useSafeArea: true,
+          showDragHandle: true,
+          builder: (context) => SoneSheetKeyboardPadding(
+            child: _TrackEditorSheet(model: model, tracks: editable),
+          ),
+        ) ??
+        false;
+    return saved;
   }
-  await showDialog<void>(
-    context: context,
-    builder: (context) => Dialog(
-      backgroundColor: SonePalette.surface,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(SoneRadius.panel),
-        side: const BorderSide(color: SonePalette.border),
-      ),
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 440),
-        child: _TrackEditorSheet(model: model, track: track, dialog: true),
-      ),
-    ),
-  );
+  saved =
+      await showDialog<bool>(
+        context: context,
+        builder: (context) => Dialog(
+          backgroundColor: SonePalette.surface,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(SoneRadius.panel),
+            side: const BorderSide(color: SonePalette.border),
+          ),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 440),
+            child: _TrackEditorSheet(
+              model: model,
+              tracks: editable,
+              dialog: true,
+            ),
+          ),
+        ),
+      ) ??
+      false;
+  return saved;
 }
 
 final class _TrackEditorSheet extends StatefulWidget {
   const _TrackEditorSheet({
     required this.model,
-    required this.track,
+    required this.tracks,
     this.dialog = false,
   });
 
   final ShellController model;
-  final ShellTrack track;
+  final List<ShellTrack> tracks;
   final bool dialog;
 
   @override
@@ -69,20 +89,31 @@ final class _TrackEditorSheet extends StatefulWidget {
 }
 
 final class _TrackEditorSheetState extends State<_TrackEditorSheet> {
+  bool get _isBatch => widget.tracks.length > 1;
+  ShellTrack get _first => widget.tracks.first;
+
   late final TextEditingController _titleController = TextEditingController(
-    text: widget.track.title,
+    text: _isBatch ? '' : _first.title,
   );
   late final TextEditingController _artistController = TextEditingController(
-    text: widget.track.artist,
+    text: _initialArtist(),
   );
-  late final bool _hasCustomArtwork = widget.model.hasCustomArtwork(
-    widget.track,
+  late final bool _hasCustomArtwork = widget.tracks.any(
+    widget.model.hasCustomArtwork,
   );
+  bool _artistDirty = false;
   Uint8List? _pendingArtwork;
   bool _clearArtwork = false;
   bool _saving = false;
   bool _pickingImage = false;
   String? _error;
+
+  String _initialArtist() {
+    if (!_isBatch) return _first.artist;
+    final firstArtist = _first.artist;
+    final same = widget.tracks.every((track) => track.artist == firstArtist);
+    return same ? firstArtist : '';
+  }
 
   @override
   void dispose() {
@@ -160,20 +191,29 @@ final class _TrackEditorSheetState extends State<_TrackEditorSheet> {
     if (_saving) return;
     setState(() => _saving = true);
     try {
-      final track = widget.track;
-      final path = track.localPath;
       final changedArt = _pendingArtwork != null || _clearArtwork;
-      if (changedArt && path != null) {
-        invalidateTrackArtwork(path);
+      if (!_isBatch) {
+        final track = _first;
+        final path = track.localPath;
+        if (changedArt && path != null) {
+          invalidateTrackArtwork(path);
+        }
+        await widget.model.updateTrackMetadata(
+          track,
+          title: _titleController.text,
+          artist: _artistController.text,
+          artworkBytes: _pendingArtwork,
+          clearArtwork: _clearArtwork,
+        );
+      } else {
+        await widget.model.updateBatchTrackMetadata(
+          widget.tracks,
+          artist: _artistDirty ? _artistController.text : null,
+          artworkBytes: _pendingArtwork,
+          clearArtwork: _clearArtwork,
+        );
       }
-      await widget.model.updateTrackMetadata(
-        track,
-        title: _titleController.text,
-        artist: _artistController.text,
-        artworkBytes: _pendingArtwork,
-        clearArtwork: _clearArtwork,
-      );
-      if (mounted) Navigator.of(context).pop();
+      if (mounted) Navigator.of(context).pop(true);
     } finally {
       if (mounted) setState(() => _saving = false);
     }
@@ -182,7 +222,7 @@ final class _TrackEditorSheetState extends State<_TrackEditorSheet> {
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
-    final track = widget.track;
+    final track = _first;
     final showReset =
         _pendingArtwork != null || (_hasCustomArtwork && !_clearArtwork);
 
@@ -203,6 +243,12 @@ final class _TrackEditorSheetState extends State<_TrackEditorSheet> {
         title: track.title,
         artist: track.artist,
         album: track.album,
+        size: 88,
+        radius: SoneRadius.control,
+      );
+    } else if (_isBatch) {
+      preview = PlaylistArtwork(
+        tracks: widget.tracks.take(4).toList(),
         size: 88,
         radius: SoneRadius.control,
       );
@@ -235,7 +281,12 @@ final class _TrackEditorSheetState extends State<_TrackEditorSheet> {
             Row(
               children: [
                 Expanded(
-                  child: Text(l10n.editTrack, style: SoneType.sectionTitle),
+                  child: Text(
+                    _isBatch
+                        ? l10n.editTracks(widget.tracks.length)
+                        : l10n.editTrack,
+                    style: SoneType.sectionTitle,
+                  ),
                 ),
                 if (widget.dialog)
                   SoneIconButton(
@@ -283,27 +334,32 @@ final class _TrackEditorSheetState extends State<_TrackEditorSheet> {
                   color: Theme.of(context).colorScheme.error,
                 ),
               ),
-            TextField(
-              controller: _titleController,
-              textInputAction: TextInputAction.next,
-              decoration: InputDecoration(
-                labelText: l10n.trackTitleLabel,
-                filled: true,
-                fillColor: SonePalette.elevated,
-                border: const OutlineInputBorder(
-                  borderRadius: BorderRadius.all(
-                    Radius.circular(SoneRadius.control),
+            if (!_isBatch)
+              TextField(
+                controller: _titleController,
+                textInputAction: TextInputAction.next,
+                decoration: InputDecoration(
+                  labelText: l10n.trackTitleLabel,
+                  filled: true,
+                  fillColor: SonePalette.elevated,
+                  border: const OutlineInputBorder(
+                    borderRadius: BorderRadius.all(
+                      Radius.circular(SoneRadius.control),
+                    ),
+                    borderSide: BorderSide(color: SonePalette.border),
                   ),
-                  borderSide: BorderSide(color: SonePalette.border),
                 ),
               ),
-            ),
             TextField(
               controller: _artistController,
+              onChanged: (_) => _artistDirty = true,
               textInputAction: TextInputAction.done,
               onSubmitted: (_) => unawaited(_save()),
               decoration: InputDecoration(
                 labelText: l10n.trackArtistLabel,
+                hintText: _isBatch && _initialArtist().isEmpty
+                    ? l10n.batchArtistHint
+                    : null,
                 filled: true,
                 fillColor: SonePalette.elevated,
                 border: const OutlineInputBorder(

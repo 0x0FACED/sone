@@ -357,6 +357,15 @@ final class ShellController extends ChangeNotifier {
     }
   }
 
+  void removeTracksFromPlaylist(
+    String playlistId,
+    Iterable<ShellTrack> tracks,
+  ) {
+    for (final track in tracks) {
+      removeFromPlaylist(playlistId, track);
+    }
+  }
+
   bool isPlaylistActive(String playlistId) {
     if (_activePlaylistId != playlistId) return false;
     final current = _current;
@@ -476,6 +485,24 @@ final class ShellController extends ChangeNotifier {
     }
   }
 
+  Future<void> updateBatchTrackMetadata(
+    Iterable<ShellTrack> tracks, {
+    String? artist,
+    Uint8List? artworkBytes,
+    bool clearArtwork = false,
+  }) async {
+    for (final track in tracks) {
+      if (!canEditTrack(track)) continue;
+      await updateTrackMetadata(
+        track,
+        title: track.title,
+        artist: artist ?? track.artist,
+        artworkBytes: artworkBytes,
+        clearArtwork: clearArtwork,
+      );
+    }
+  }
+
   void setLocaleOverride(Locale? locale) {
     if (localeOverride.value == locale) return;
     localeOverride.value = locale;
@@ -561,6 +588,28 @@ final class ShellController extends ChangeNotifier {
     if (_favorites.remove(track.id) == null) _favorites[track.id] = track;
     if (_section == LibrarySection.favorites) _refreshVisible();
     notifyListeners();
+  }
+
+  void setTracksFavorite(Iterable<ShellTrack> tracks, bool favorite) {
+    final local = _localLibrary;
+    var memoryChanged = false;
+    for (final track in tracks) {
+      final path = track.localPath;
+      if (!demo && path != null && local != null) {
+        local.setFavorite(path, favorite);
+      } else if (favorite) {
+        if (!_favorites.containsKey(track.id)) {
+          _favorites[track.id] = track;
+          memoryChanged = true;
+        }
+      } else if (_favorites.remove(track.id) != null) {
+        memoryChanged = true;
+      }
+    }
+    if (memoryChanged) {
+      if (_section == LibrarySection.favorites) _refreshVisible();
+      notifyListeners();
+    }
   }
 
   Stream<List<int>> exportLocalLibrary() {
@@ -689,6 +738,13 @@ final class ShellController extends ChangeNotifier {
 
   void addToQueue(ShellTrack track, {bool playNext = false}) =>
       _run(_playback.addToQueue(_playable(track), playNext: playNext));
+
+  void addTracksToQueue(Iterable<ShellTrack> tracks, {bool playNext = false}) {
+    final ordered = playNext ? tracks.toList().reversed : tracks;
+    for (final track in ordered) {
+      addToQueue(track, playNext: playNext);
+    }
+  }
 
   void moveUpcoming(int from, int to) => _playback.moveUpcoming(from, to);
 

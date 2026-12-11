@@ -203,9 +203,12 @@ ThemeData buildSoneTheme() {
     ),
     popupMenuTheme: const PopupMenuThemeData(
       color: SonePalette.elevated,
+      elevation: 0,
+      shadowColor: Colors.transparent,
       surfaceTintColor: Colors.transparent,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.all(Radius.circular(SoneRadius.control)),
+        side: BorderSide(color: SonePalette.border),
       ),
     ),
     tooltipTheme: const TooltipThemeData(
