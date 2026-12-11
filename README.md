@@ -68,6 +68,16 @@ The interface is available in English and Russian.
 
 ## Installation
 
+### Quick install and update (Linux x64 & macOS)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/0x0FACED/sone/master/scripts/install.sh | bash
+```
+
+Re-run the same command to update an existing installation (existing libraries and settings are preserved). You can also pass `--version vX.Y.Z` or `--skip-checksum` for releases published before `SHA256SUMS`.
+
+### Manual download
+
 Open [Releases](../../releases) and pick a build from **Assets**:
 
 | Platform | How to run |

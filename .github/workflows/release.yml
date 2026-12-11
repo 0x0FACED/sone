@@ -162,6 +162,16 @@ jobs:
           pattern: release-*
           path: dist
           merge-multiple: true
+      - name: Generate SHA-256 checksums
+        working-directory: dist
+        run: |
+          tag="$GITHUB_REF_NAME"
+          sha256sum \
+            "sone-$tag-linux-x64.tar.gz" \
+            "sone-$tag-android.apk" \
+            "sone-$tag-windows-x64.zip" \
+            "sone-$tag-macos-universal.zip" \
+            "sone-android.apk" > SHA256SUMS
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -171,4 +181,4 @@ jobs:
             --verify-tag --title "$tag" --notes-file dist/release-notes.md \
             "dist/sone-$tag-linux-x64.tar.gz" "dist/sone-$tag-android.apk" \
             "dist/sone-$tag-windows-x64.zip" "dist/sone-$tag-macos-universal.zip" \
-            dist/sone-android.apk
+            dist/sone-android.apk dist/SHA256SUMS
