@@ -17,19 +17,51 @@ typedef _TransferTarget = ({
   String albumArtist,
   String artistsJson,
 });
+typedef _OutgoingBlob = ({_TransferBlob blob, File file, String label});
 typedef _OutgoingTransfer = ({
   Uint8List manifest,
-  List<({_TransferBlob blob, File file})> media,
-  List<({_TransferBlob blob, File file})> artwork,
+  List<_OutgoingBlob> media,
+  List<_OutgoingBlob> artwork,
+  int trackCount,
+  int playlistsCount,
+  int favoritesCount,
+  bool queueRestored,
+  Map<String, ({String title, String? artist})> mediaTracks,
 });
 typedef _ReusedArtwork = ({String path, FileStat stat});
 
+final class _ProgressEmitter {
+  _ProgressEmitter(this._callback);
+
+  final void Function(LibraryTransferProgress progress)? _callback;
+  final Stopwatch _clock = Stopwatch()..start();
+  int _lastMs = -1000;
+  LibraryTransferPhase? _lastPhase;
+
+  void emit(LibraryTransferProgress progress, {bool force = false}) {
+    final callback = _callback;
+    if (callback == null) return;
+    final now = _clock.elapsedMilliseconds;
+    if (!force && _lastPhase == progress.phase && now - _lastMs < 65) {
+      return;
+    }
+    _lastPhase = progress.phase;
+    _lastMs = now;
+    callback(progress);
+  }
+}
+
 final class _LibraryTransferStore {
-  _LibraryTransferStore(this._library, {bool Function()? isCancelled})
-    : _isCancelled = isCancelled;
+  _LibraryTransferStore(
+    this._library, {
+    bool Function()? isCancelled,
+    void Function(LibraryTransferProgress progress)? onProgress,
+  }) : _isCancelled = isCancelled,
+       _progress = _ProgressEmitter(onProgress);
 
   final LocalLibraryController _library;
   final bool Function()? _isCancelled;
+  final _ProgressEmitter _progress;
   bool _cancelled = false;
   _TransferReader? _reader;
   Completer<void>? _publishing;
@@ -83,6 +115,7 @@ final class _LibraryTransferStore {
   ({
     Stream<List<int>> head,
     Stream<List<int>> Function(Uint8List? request) tail,
+    Future<LibraryTransferSummary> summary,
   })
   exportDelta({
     required List<String> favorites,
@@ -91,6 +124,8 @@ final class _LibraryTransferStore {
     required int positionMs,
   }) {
     final outgoing = _prepareExport(favorites, queue, queueIndex, positionMs);
+    final summary = Completer<LibraryTransferSummary>();
+    summary.future.ignore();
     Stream<List<int>> head() async* {
       final ready = outgoing.then(
         (_) => true,
@@ -111,11 +146,24 @@ final class _LibraryTransferStore {
           yield const <int>[];
         }
         final archive = await outgoing;
+        _progress.emit(
+          const LibraryTransferProgress(
+            phase: LibraryTransferPhase.sendingManifest,
+          ),
+          force: true,
+        );
         final header = ByteData(4)..setUint32(0, archive.manifest.length);
         yield header.buffer.asUint8List();
         yield archive.manifest;
-      } catch (_) {
+        _progress.emit(
+          const LibraryTransferProgress(
+            phase: LibraryTransferPhase.awaitingRequest,
+          ),
+          force: true,
+        );
+      } catch (error, stackTrace) {
         _cancelled = true;
+        if (!summary.isCompleted) summary.completeError(error, stackTrace);
         rethrow;
       }
     }
@@ -136,22 +184,160 @@ final class _LibraryTransferStore {
         final artIndices =
             selection?.artwork ??
             [for (var i = 0; i < archive.artwork.length; i++) i];
+        final totalFiles = mediaIndices.length + artIndices.length;
+        var totalBytes = 0;
+        for (final i in mediaIndices) {
+          totalBytes += archive.media[i].blob.size;
+        }
+        for (final i in artIndices) {
+          totalBytes += archive.artwork[i].blob.size;
+        }
+        var completedFiles = 0;
+        var transferredBytes = 0;
+        if (totalFiles == 0) {
+          _progress.emit(
+            const LibraryTransferProgress(
+              phase: LibraryTransferPhase.transferring,
+              completedItems: 0,
+              totalItems: 0,
+              transferredBytes: 0,
+              totalBytes: 0,
+            ),
+            force: true,
+          );
+        }
+        final sentChanges = <LibraryTransferChange>[];
         for (final i in mediaIndices) {
           _requireOpen();
           final item = archive.media[i];
-          yield* _sendTransferFile(item.file, item.blob);
+          final meta = archive.mediaTracks[item.blob.hash];
+          if (meta != null) {
+            sentChanges.add(
+              LibraryTransferChange(
+                kind: LibraryTransferChangeKind.addedTrack,
+                title: meta.title,
+                detail: meta.artist,
+              ),
+            );
+          }
+          _progress.emit(
+            LibraryTransferProgress(
+              phase: LibraryTransferPhase.transferring,
+              completedItems: completedFiles,
+              totalItems: totalFiles,
+              transferredBytes: transferredBytes,
+              totalBytes: totalBytes,
+              currentItem: item.label,
+            ),
+            force: true,
+          );
+          yield* _sendTransferFile(
+            item.file,
+            item.blob,
+            onBytes: (count) {
+              transferredBytes += count;
+              _progress.emit(
+                LibraryTransferProgress(
+                  phase: LibraryTransferPhase.transferring,
+                  completedItems: completedFiles,
+                  totalItems: totalFiles,
+                  transferredBytes: transferredBytes,
+                  totalBytes: totalBytes,
+                  currentItem: item.label,
+                ),
+              );
+            },
+          );
+          completedFiles++;
+          _progress.emit(
+            LibraryTransferProgress(
+              phase: LibraryTransferPhase.transferring,
+              completedItems: completedFiles,
+              totalItems: totalFiles,
+              transferredBytes: transferredBytes,
+              totalBytes: totalBytes,
+              currentItem: item.label,
+            ),
+            force: true,
+          );
         }
         for (final i in artIndices) {
           _requireOpen();
           final item = archive.artwork[i];
-          yield* _sendTransferFile(item.file, item.blob);
+          _progress.emit(
+            LibraryTransferProgress(
+              phase: LibraryTransferPhase.transferring,
+              completedItems: completedFiles,
+              totalItems: totalFiles,
+              transferredBytes: transferredBytes,
+              totalBytes: totalBytes,
+              currentItem: item.label,
+            ),
+            force: true,
+          );
+          yield* _sendTransferFile(
+            item.file,
+            item.blob,
+            onBytes: (count) {
+              transferredBytes += count;
+              _progress.emit(
+                LibraryTransferProgress(
+                  phase: LibraryTransferPhase.transferring,
+                  completedItems: completedFiles,
+                  totalItems: totalFiles,
+                  transferredBytes: transferredBytes,
+                  totalBytes: totalBytes,
+                  currentItem: item.label,
+                ),
+              );
+            },
+          );
+          completedFiles++;
+          _progress.emit(
+            LibraryTransferProgress(
+              phase: LibraryTransferPhase.transferring,
+              completedItems: completedFiles,
+              totalItems: totalFiles,
+              transferredBytes: transferredBytes,
+              totalBytes: totalBytes,
+              currentItem: item.label,
+            ),
+            force: true,
+          );
         }
+        _progress.emit(
+          const LibraryTransferProgress(phase: LibraryTransferPhase.committing),
+          force: true,
+        );
+        if (!summary.isCompleted) {
+          summary.complete(
+            LibraryTransferSummary(
+              received: false,
+              totalTracks: archive.trackCount,
+              transferredFiles: totalFiles,
+              skippedFiles:
+                  (archive.media.length - mediaIndices.length) +
+                  (archive.artwork.length - artIndices.length),
+              transferredBytes: totalBytes,
+              addedTracks: 0,
+              updatedTracks: 0,
+              updatedPlaylists: 0,
+              playlistsCount: archive.playlistsCount,
+              favoritesCount: archive.favoritesCount,
+              queueRestored: archive.queueRestored,
+              changes: sentChanges,
+            ),
+          );
+        }
+      } catch (error, stackTrace) {
+        if (!summary.isCompleted) summary.completeError(error, stackTrace);
+        rethrow;
       } finally {
         _cancelled = true;
       }
     }
 
-    return (head: head(), tail: tail);
+    return (head: head(), tail: tail, summary: summary.future);
   }
 
   Future<_OutgoingTransfer> _prepareExport(
@@ -205,16 +391,37 @@ final class _LibraryTransferStore {
     }
     final favoriteKeys = {..._library.favoritePaths, ...favorites};
     final queueKeys = List<String>.of(queue);
-    final media = <String, ({_TransferBlob blob, File file})>{};
-    final artwork = <String, ({_TransferBlob blob, File file})>{};
+    final media = <String, _OutgoingBlob>{};
+    final artwork = <String, _OutgoingBlob>{};
+    final mediaTracks = <String, ({String title, String? artist})>{};
     final trackIds = <String, String>{};
     final tracks = <_TransferTrack>[];
     var payloadBytes = 0;
 
+    _progress.emit(
+      LibraryTransferProgress(
+        phase: LibraryTransferPhase.preparing,
+        completedItems: 0,
+        totalItems: rows.length,
+      ),
+      force: true,
+    );
+
+    var processedRows = 0;
     for (final row in rows) {
       _requireOpen();
+      processedRows++;
       final path = row['path'] as String;
       if (!isSupportedAudioPath(path)) continue;
+      final fileName = _folderBasename(path);
+      _progress.emit(
+        LibraryTransferProgress(
+          phase: LibraryTransferPhase.preparing,
+          completedItems: processedRows - 1,
+          totalItems: rows.length,
+          currentItem: fileName,
+        ),
+      );
       final file = File(path);
       final hashed = await _hashTransferFile(
         file,
@@ -222,14 +429,11 @@ final class _LibraryTransferStore {
         checkCancelled: _requireOpen,
       );
       if (hashed == null) continue; // An unavailable or stale catalog entry.
-      if (!media.containsKey(hashed.blob.hash)) {
-        media[hashed.blob.hash] = (blob: hashed.blob, file: file);
-        payloadBytes += hashed.blob.size;
-      }
       if (payloadBytes > _maxTransferBytes) _invalidArchive();
       final id = ids.convert(utf8.encode('track\u0000$path')).toString();
       trackIds[path] = id;
       _TransferOverride? override;
+      String? pendingArtHash;
       if (row['override_title'] != null) {
         String? artHash;
         final artworkPath = row['artwork_path'] as String;
@@ -242,13 +446,18 @@ final class _LibraryTransferStore {
           );
           if (art != null) {
             artHash = art.blob.hash;
+            pendingArtHash = artHash;
             if (!artwork.containsKey(artHash)) {
               if (!await _validTransferArtwork(artFile)) {
                 throw const FormatException(
                   'Invalid custom artwork in the local library.',
                 );
               }
-              artwork[artHash] = (blob: art.blob, file: artFile);
+              artwork[artHash] = (
+                blob: art.blob,
+                file: artFile,
+                label: _folderBasename(artworkPath),
+              );
               payloadBytes += art.blob.size;
             }
           }
@@ -269,18 +478,54 @@ final class _LibraryTransferStore {
           : null;
       final duration =
           reread?.duration.inMicroseconds ?? row['duration_us'] as int;
+      final tagTitle = _archiveText(reread?.title ?? row['title']);
+      final tagArtist = _archiveText(reread?.artist ?? row['artist']);
+      final displayTitle = (override?.title ?? tagTitle).trim();
+      final displayArtist = (override?.artist ?? tagArtist).trim();
+      final label = displayTitle.isEmpty
+          ? fileName
+          : (displayArtist.isEmpty
+                ? displayTitle
+                : '$displayArtist — $displayTitle');
+      if (!media.containsKey(hashed.blob.hash)) {
+        media[hashed.blob.hash] = (blob: hashed.blob, file: file, label: label);
+        mediaTracks[hashed.blob.hash] = (
+          title: displayTitle.isEmpty ? fileName : displayTitle,
+          artist: displayArtist.isEmpty ? null : displayArtist,
+        );
+        payloadBytes += hashed.blob.size;
+      }
+      if (pendingArtHash != null && artwork.containsKey(pendingArtHash)) {
+        final existingArt = artwork[pendingArtHash]!;
+        if (existingArt.label == _folderBasename(existingArt.file.path)) {
+          artwork[pendingArtHash] = (
+            blob: existingArt.blob,
+            file: existingArt.file,
+            label: displayTitle.isEmpty ? fileName : displayTitle,
+          );
+        }
+      }
+      if (payloadBytes > _maxTransferBytes) _invalidArchive();
       tracks.add((
         id: id,
         media: hashed.blob.hash,
         extension: path.substring(path.lastIndexOf('.')).toLowerCase(),
-        title: _archiveText(reread?.title ?? row['title']),
-        artist: _archiveText(reread?.artist ?? row['artist']),
+        title: tagTitle,
+        artist: tagArtist,
         album: _archiveText(reread?.album ?? row['album']),
         durationUs: _archiveInt(max(0, duration), _maxTransferTime),
         override: override,
         decision: row['decision'] as String?,
       ));
     }
+    _progress.emit(
+      LibraryTransferProgress(
+        phase: LibraryTransferPhase.preparing,
+        completedItems: rows.length,
+        totalItems: rows.length,
+      ),
+      force: true,
+    );
 
     final playlistTracks = <String, List<String>>{};
     var referenceCount = 0;
@@ -333,6 +578,11 @@ final class _LibraryTransferStore {
       manifest: manifest,
       media: media.values.toList(growable: false),
       artwork: artwork.values.toList(growable: false),
+      trackCount: tracks.length,
+      playlistsCount: playlists.length,
+      favoritesCount: selectedFavorites.length,
+      queueRestored: selectedQueue.isNotEmpty,
+      mediaTracks: mediaTracks,
     );
   }
 
@@ -345,22 +595,35 @@ final class _LibraryTransferStore {
     var stagedBytes = 0;
     try {
       _requireOpen();
+      _progress.emit(
+        const LibraryTransferProgress(
+          phase: LibraryTransferPhase.receivingManifest,
+        ),
+        force: true,
+      );
       final manifest = await reader.readManifest();
       _requireOpen();
       // Overlap hashing existing, size-matched originals with the download.
       // The future is awaited before publication; don't surface errors twice.
       final checked = <String, _CheckedTransferPath>{};
-      final matching = _findExactMatches(manifest.media, checked);
+      final matching = _findExactMatches(
+        manifest.media,
+        checked,
+        reportProgress: false,
+      );
       matching.ignore();
       stage = await _parent.createTemp('.sone-transfer-');
       final media = <String, File>{};
       final artwork = <String, File>{};
       final signatures = <String, String>{};
+      final labels = _blobLabelMaps(manifest);
       final staged = await _readBlobs(
         reader: reader,
         stage: stage,
         mediaBlobs: manifest.media,
         artworkBlobs: manifest.artwork,
+        mediaLabels: labels.media,
+        artworkLabels: labels.artwork,
         media: media,
         artwork: artwork,
         signatures: signatures,
@@ -372,9 +635,17 @@ final class _LibraryTransferStore {
 
       await matching;
       _requireOpen();
+      _progress.emit(
+        const LibraryTransferProgress(phase: LibraryTransferPhase.committing),
+        force: true,
+      );
       _publishing = Completer<void>();
       _library._generation++;
-      final candidates = await _findExactMatches(manifest.media, checked);
+      final candidates = await _findExactMatches(
+        manifest.media,
+        checked,
+        reportProgress: false,
+      );
       _requireOpen();
       final assignments = _assignMatches(manifest, candidates);
       final result = await _stageAndPublish(
@@ -388,6 +659,9 @@ final class _LibraryTransferStore {
         createdDirectories: createdDirectories,
         stagedBytes: stagedBytes,
         startIndex: staged.nextIndex,
+        transferredFiles: manifest.media.length + manifest.artwork.length,
+        skippedFiles: 0,
+        transferredBytes: staged.transferredBytes,
       );
       committed = true;
       return result;
@@ -419,6 +693,12 @@ final class _LibraryTransferStore {
     var stagedBytes = 0;
     try {
       _requireOpen();
+      _progress.emit(
+        const LibraryTransferProgress(
+          phase: LibraryTransferPhase.receivingManifest,
+        ),
+        force: true,
+      );
       final manifest = await headReader.readManifest();
       await headReader.expectEnd();
       await headReader.cancel();
@@ -433,7 +713,11 @@ final class _LibraryTransferStore {
 
       final blobs = await requestBlobs(() async {
         _requireOpen();
-        final candidates = await _findExactMatches(manifest.media, checked);
+        final candidates = await _findExactMatches(
+          manifest.media,
+          checked,
+          reportProgress: true,
+        );
         _requireOpen();
         assignments = _assignMatches(manifest, candidates);
 
@@ -479,13 +763,20 @@ final class _LibraryTransferStore {
       final media = <String, File>{};
       final artwork = <String, File>{};
       final signatures = <String, String>{};
+      final missingMediaBlobs = [
+        for (final i in missingMediaIndices) manifest.media[i],
+      ];
+      final missingArtworkBlobs = [
+        for (final i in missingArtworkIndices) manifest.artwork[i],
+      ];
+      final labels = _blobLabelMaps(manifest);
       final staged = await _readBlobs(
         reader: blobReader,
         stage: stage,
-        mediaBlobs: [for (final i in missingMediaIndices) manifest.media[i]],
-        artworkBlobs: [
-          for (final i in missingArtworkIndices) manifest.artwork[i],
-        ],
+        mediaBlobs: missingMediaBlobs,
+        artworkBlobs: missingArtworkBlobs,
+        mediaLabels: labels.media,
+        artworkLabels: labels.artwork,
         media: media,
         artwork: artwork,
         signatures: signatures,
@@ -494,6 +785,11 @@ final class _LibraryTransferStore {
       stagedBytes = staged.stagedBytes;
       await blobReader.expectEnd();
       _requireOpen();
+
+      _progress.emit(
+        const LibraryTransferProgress(phase: LibraryTransferPhase.committing),
+        force: true,
+      );
 
       // Re-check local matches right before publication in case local files
       // changed while missing blobs were transferred, keeping existing
@@ -512,6 +808,11 @@ final class _LibraryTransferStore {
             : await computeAudioContentSignature(existing.path);
       }
 
+      final transferredFiles =
+          missingMediaIndices.length + missingArtworkIndices.length;
+      final skippedFiles =
+          (manifest.media.length - missingMediaIndices.length) +
+          (manifest.artwork.length - missingArtworkIndices.length);
       final result = await _stageAndPublish(
         manifest: manifest,
         assignments: assignments,
@@ -524,6 +825,9 @@ final class _LibraryTransferStore {
         stagedBytes: stagedBytes,
         startIndex: staged.nextIndex,
         precheckedArt: reusedArtwork,
+        transferredFiles: transferredFiles,
+        skippedFiles: skippedFiles,
+        transferredBytes: staged.transferredBytes,
       );
       committed = true;
       return result;
@@ -540,23 +844,109 @@ final class _LibraryTransferStore {
     }
   }
 
-  Future<({int stagedBytes, int nextIndex})> _readBlobs({
+  ({Map<String, String> media, Map<String, String> artwork}) _blobLabelMaps(
+    _TransferManifest manifest,
+  ) {
+    final media = <String, String>{};
+    final artwork = <String, String>{};
+    for (final track in manifest.tracks) {
+      final title = (track.override?.title ?? track.title).trim();
+      final artist = (track.override?.artist ?? track.artist).trim();
+      final displayTitle = title.isEmpty ? 'track${track.extension}' : title;
+      media.putIfAbsent(
+        track.media,
+        () => artist.isEmpty ? displayTitle : '$artist — $displayTitle',
+      );
+      final art = track.override?.art;
+      if (art != null) {
+        artwork.putIfAbsent(art, () => displayTitle);
+      }
+    }
+    return (media: media, artwork: artwork);
+  }
+
+  Future<({int stagedBytes, int nextIndex, int transferredBytes})> _readBlobs({
     required _TransferReader reader,
     required Directory stage,
     required List<_TransferBlob> mediaBlobs,
     required List<_TransferBlob> artworkBlobs,
+    required Map<String, String> mediaLabels,
+    required Map<String, String> artworkLabels,
     required Map<String, File> media,
     required Map<String, File> artwork,
     required Map<String, String> signatures,
     required int stagedBytes,
   }) async {
+    final totalFiles = mediaBlobs.length + artworkBlobs.length;
+    var totalBytes = 0;
+    for (final blob in mediaBlobs) {
+      totalBytes += blob.size;
+    }
+    for (final blob in artworkBlobs) {
+      totalBytes += blob.size;
+    }
+    var completedFiles = 0;
+    var transferredBytes = 0;
+    if (totalFiles == 0) {
+      _progress.emit(
+        const LibraryTransferProgress(
+          phase: LibraryTransferPhase.transferring,
+          completedItems: 0,
+          totalItems: 0,
+          transferredBytes: 0,
+          totalBytes: 0,
+        ),
+        force: true,
+      );
+    }
     var index = 0;
     for (final blob in mediaBlobs) {
       _requireOpen();
       stagedBytes += blob.size;
       if (stagedBytes > _maxTransferBytes) _invalidArchive();
+      final label = mediaLabels[blob.hash];
+      _progress.emit(
+        LibraryTransferProgress(
+          phase: LibraryTransferPhase.transferring,
+          completedItems: completedFiles,
+          totalItems: totalFiles,
+          transferredBytes: transferredBytes,
+          totalBytes: totalBytes,
+          currentItem: label,
+        ),
+        force: true,
+      );
       final file = File(_join(stage.path, 'media-${index++}'));
-      await reader.readBlob(file, blob, checkCancelled: _requireOpen);
+      await reader.readBlob(
+        file,
+        blob,
+        checkCancelled: _requireOpen,
+        onBytes: (count) {
+          transferredBytes += count;
+          _progress.emit(
+            LibraryTransferProgress(
+              phase: LibraryTransferPhase.transferring,
+              completedItems: completedFiles,
+              totalItems: totalFiles,
+              transferredBytes: transferredBytes,
+              totalBytes: totalBytes,
+              currentItem: label,
+            ),
+          );
+        },
+      );
+      completedFiles++;
+      _progress.emit(
+        LibraryTransferProgress(
+          phase: LibraryTransferPhase.transferring,
+          completedItems: completedFiles,
+          totalItems: totalFiles,
+          transferredBytes: transferredBytes,
+          totalBytes: totalBytes,
+          currentItem: label,
+        ),
+        force: true,
+      );
       signatures[blob.hash] = await computeAudioContentSignature(file.path);
       media[blob.hash] = file;
     }
@@ -564,8 +954,49 @@ final class _LibraryTransferStore {
       _requireOpen();
       stagedBytes += blob.size;
       if (stagedBytes > _maxTransferBytes) _invalidArchive();
+      final label = artworkLabels[blob.hash];
+      _progress.emit(
+        LibraryTransferProgress(
+          phase: LibraryTransferPhase.transferring,
+          completedItems: completedFiles,
+          totalItems: totalFiles,
+          transferredBytes: transferredBytes,
+          totalBytes: totalBytes,
+          currentItem: label,
+        ),
+        force: true,
+      );
       final file = File(_join(stage.path, 'art-${index++}'));
-      await reader.readBlob(file, blob, checkCancelled: _requireOpen);
+      await reader.readBlob(
+        file,
+        blob,
+        checkCancelled: _requireOpen,
+        onBytes: (count) {
+          transferredBytes += count;
+          _progress.emit(
+            LibraryTransferProgress(
+              phase: LibraryTransferPhase.transferring,
+              completedItems: completedFiles,
+              totalItems: totalFiles,
+              transferredBytes: transferredBytes,
+              totalBytes: totalBytes,
+              currentItem: label,
+            ),
+          );
+        },
+      );
+      completedFiles++;
+      _progress.emit(
+        LibraryTransferProgress(
+          phase: LibraryTransferPhase.transferring,
+          completedItems: completedFiles,
+          totalItems: totalFiles,
+          transferredBytes: transferredBytes,
+          totalBytes: totalBytes,
+          currentItem: label,
+        ),
+        force: true,
+      );
       if (!await _validTransferArtwork(file)) {
         throw const FormatException(
           'Invalid custom artwork in library transfer.',
@@ -573,7 +1004,11 @@ final class _LibraryTransferStore {
       }
       artwork[blob.hash] = file;
     }
-    return (stagedBytes: stagedBytes, nextIndex: index);
+    return (
+      stagedBytes: stagedBytes,
+      nextIndex: index,
+      transferredBytes: transferredBytes,
+    );
   }
 
   Future<_ReusedArtwork?> _reuseExistingArtwork(
@@ -608,6 +1043,9 @@ final class _LibraryTransferStore {
     required List<Directory> createdDirectories,
     required int stagedBytes,
     required int startIndex,
+    required int transferredFiles,
+    required int skippedFiles,
+    required int transferredBytes,
     Map<String, _ReusedArtwork> precheckedArt = const {},
   }) async {
     var index = startIndex;
@@ -721,6 +1159,9 @@ final class _LibraryTransferStore {
       signatures,
       paths,
       oldArt,
+      transferredFiles: transferredFiles,
+      skippedFiles: skippedFiles,
+      transferredBytes: transferredBytes,
     );
     for (final path in oldArt) {
       if (_db.select(
@@ -770,8 +1211,9 @@ final class _LibraryTransferStore {
 
   Future<Map<String, List<_TransferCandidate>>> _findExactMatches(
     List<_TransferBlob> media,
-    Map<String, _CheckedTransferPath> checked,
-  ) async {
+    Map<String, _CheckedTransferPath> checked, {
+    bool reportProgress = true,
+  }) async {
     final hashes = {for (final blob in media) blob.hash};
     final sizes = {for (final blob in media) blob.size};
     final matches = <String, List<_TransferCandidate>>{};
@@ -779,10 +1221,32 @@ final class _LibraryTransferStore {
     final paths = _db.select(
       'SELECT path, size, mtime_ms FROM local_track ORDER BY path',
     );
+    if (reportProgress) {
+      _progress.emit(
+        LibraryTransferProgress(
+          phase: LibraryTransferPhase.matching,
+          completedItems: 0,
+          totalItems: paths.length,
+        ),
+        force: true,
+      );
+    }
     final visible = {for (final track in _library.tracks) track.localPath};
+    var checkedCount = 0;
     for (final row in paths) {
       _requireOpen();
+      checkedCount++;
       final path = row['path'] as String;
+      if (reportProgress) {
+        _progress.emit(
+          LibraryTransferProgress(
+            phase: LibraryTransferPhase.matching,
+            completedItems: checkedCount - 1,
+            totalItems: paths.length,
+            currentItem: _folderBasename(path),
+          ),
+        );
+      }
       final catalog = (row['size'] as int, row['mtime_ms'] as int);
       final previous = checked[path];
       final hashed = previous?.catalog == catalog
@@ -797,6 +1261,16 @@ final class _LibraryTransferStore {
       checked[path] = (catalog: catalog, file: hashed);
       if (hashed == null || !hashes.contains(hashed.blob.hash)) continue;
       (matches[hashed.blob.hash] ??= []).add((path: path, stat: hashed.stat));
+    }
+    if (reportProgress) {
+      _progress.emit(
+        LibraryTransferProgress(
+          phase: LibraryTransferPhase.matching,
+          completedItems: paths.length,
+          totalItems: paths.length,
+        ),
+        force: true,
+      );
     }
     for (final candidates in matches.values) {
       // Prefer the receiver's visible copy, then a deterministic path order.
@@ -897,13 +1371,19 @@ final class _LibraryTransferStore {
     Iterable<_TransferTarget> targets,
     Map<String, String> signatures,
     Map<String, String> paths,
-    Set<String> oldArt,
-  ) {
+    Set<String> oldArt, {
+    required int transferredFiles,
+    required int skippedFiles,
+    required int transferredBytes,
+  }) {
     final now = DateTime.now().millisecondsSinceEpoch;
     final touched = paths.values.toSet();
     final favorites = {for (final id in manifest.favorites) paths[id]!};
     final queue = [for (final id in manifest.queue) paths[id]!];
     final managedPath = _library._transferredMusicDir.path;
+    var addedTracks = 0;
+    var updatedTracks = 0;
+    final changes = <LibraryTransferChange>[];
     _db.execute('BEGIN IMMEDIATE');
     try {
       if (targets.any((target) => target.stagedMedia != null)) {
@@ -917,9 +1397,19 @@ final class _LibraryTransferStore {
         final track = target.track;
         final existing = target.existing;
         var folder = managedPath;
+        var trackChanged = false;
         if (existing != null) {
           final rows = _db.select(
-            'SELECT folder_path, size, mtime_ms FROM local_track WHERE path = ?',
+            '''
+            SELECT t.folder_path, t.size, t.mtime_ms, t.title, t.artist, t.album,
+              o.title AS override_title, o.artist AS override_artist, o.artwork_path,
+              d.decision,
+              EXISTS(SELECT 1 FROM local_favorite f WHERE f.path = t.path) AS is_fav
+            FROM local_track t
+            LEFT JOIN local_track_override o ON t.path = o.path
+            LEFT JOIN local_duplicate_decision d ON t.path = d.path
+            WHERE t.path = ?
+            ''',
             [path],
           );
           if (rows.isEmpty) {
@@ -927,18 +1417,59 @@ final class _LibraryTransferStore {
               'A matching local track was removed during the transfer.',
             );
           }
-          folder = rows.single['folder_path'] as String;
-          if (rows.single['size'] != existing.stat.size ||
-              rows.single['mtime_ms'] !=
+          final prev = rows.single;
+          folder = prev['folder_path'] as String;
+          if (prev['size'] != existing.stat.size ||
+              prev['mtime_ms'] !=
                   existing.stat.modified.millisecondsSinceEpoch) {
             _db.execute('DELETE FROM local_embedded_art WHERE path = ?', [
               path,
             ]);
           }
+          final prevOverrideTitle = prev['override_title'] as String?;
+          final prevOverrideArtist = prev['override_artist'] as String?;
+          final prevArt = (prev['artwork_path'] as String?) ?? '';
+          final prevDecision = prev['decision'] as String?;
+          final prevFav = (prev['is_fav'] as int) != 0;
+          final nextOverride = track.override;
+          trackChanged =
+              prev['title'] != track.title ||
+              prev['artist'] != track.artist ||
+              prev['album'] != track.album ||
+              prevOverrideTitle != nextOverride?.title ||
+              prevOverrideArtist != nextOverride?.artist ||
+              prevArt != target.artworkPath ||
+              prevDecision != track.decision ||
+              prevFav != favorites.contains(path);
         } else {
           _db.execute('INSERT INTO local_transfer_media (path) VALUES (?)', [
             path,
           ]);
+        }
+        final displayTitle = (track.override?.title ?? track.title).trim();
+        final displayArtist = (track.override?.artist ?? track.artist).trim();
+        final changeTitle = displayTitle.isEmpty
+            ? _folderBasename(path)
+            : displayTitle;
+        final changeDetail = displayArtist.isEmpty ? null : displayArtist;
+        if (existing == null) {
+          addedTracks++;
+          changes.add(
+            LibraryTransferChange(
+              kind: LibraryTransferChangeKind.addedTrack,
+              title: changeTitle,
+              detail: changeDetail,
+            ),
+          );
+        } else if (trackChanged) {
+          updatedTracks++;
+          changes.add(
+            LibraryTransferChange(
+              kind: LibraryTransferChangeKind.updatedTrack,
+              title: changeTitle,
+              detail: changeDetail,
+            ),
+          );
         }
         final stat = existing?.stat ?? File(path).statSync();
         _db.execute(
@@ -1026,26 +1557,46 @@ final class _LibraryTransferStore {
           [manifest.device, entry.key, entry.value],
         );
       }
-      _restorePlaylists(manifest.playlists, paths);
+      final updatedPlaylists = _restorePlaylists(
+        manifest.playlists,
+        paths,
+        changes,
+      );
       _db.execute('COMMIT');
+      return (
+        touchedTracks: touched.toList(),
+        favorites: favorites.toList(),
+        queue: queue,
+        queueIndex: manifest.queueIndex,
+        positionMs: manifest.positionMs,
+        summary: LibraryTransferSummary(
+          received: true,
+          totalTracks: targets.length,
+          transferredFiles: transferredFiles,
+          skippedFiles: skippedFiles,
+          transferredBytes: transferredBytes,
+          addedTracks: addedTracks,
+          updatedTracks: updatedTracks,
+          updatedPlaylists: updatedPlaylists,
+          playlistsCount: manifest.playlists.length,
+          favoritesCount: favorites.length,
+          queueRestored: queue.isNotEmpty,
+          changes: changes,
+        ),
+      );
     } catch (_) {
       _db.execute('ROLLBACK');
       rethrow;
     }
-    return (
-      touchedTracks: touched.toList(),
-      favorites: favorites.toList(),
-      queue: queue,
-      queueIndex: manifest.queueIndex,
-      positionMs: manifest.positionMs,
-    );
   }
 
-  void _restorePlaylists(
+  int _restorePlaylists(
     List<_TransferPlaylist> playlists,
     Map<String, String> paths,
+    List<LibraryTransferChange> changes,
   ) {
-    if (playlists.isEmpty) return;
+    if (playlists.isEmpty) return 0;
+    var updatedPlaylists = 0;
     final secret = utf8.encode(_deviceSecret());
     final device = sha256.convert(secret).toString();
     final ids = Hmac(sha256, secret);
@@ -1075,6 +1626,24 @@ final class _LibraryTransferStore {
                         )
                         .single['id']
                     as String);
+      final prevRows = _db.select(
+        'SELECT name FROM user_playlist WHERE id = ?',
+        [id],
+      );
+      final prevTracks = [
+        for (final row in _db.select(
+          'SELECT track_key FROM user_playlist_track WHERE playlist_id = ? ORDER BY position, added_at',
+          [id],
+        ))
+          row['track_key'] as String,
+      ];
+      final nextTracks = {
+        for (final track in playlist.tracks) paths[track]!,
+      }.toList(growable: false);
+      final playlistChanged =
+          prevRows.isEmpty ||
+          prevRows.single['name'] != playlist.name ||
+          !listEquals(prevTracks, nextTracks);
       _db.execute(
         '''
         INSERT INTO user_playlist (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)
@@ -1095,7 +1664,7 @@ final class _LibraryTransferStore {
         id,
       ]);
       var position = 0;
-      for (final path in {for (final track in playlist.tracks) paths[track]!}) {
+      for (final path in nextTracks) {
         _db.execute(
           '''
           INSERT INTO user_playlist_track (playlist_id, track_key, position, added_at) VALUES (?, ?, ?, ?)
@@ -1103,7 +1672,18 @@ final class _LibraryTransferStore {
           [id, path, position++, playlist.createdAt],
         );
       }
+      if (playlistChanged) {
+        updatedPlaylists++;
+        changes.add(
+          LibraryTransferChange(
+            kind: LibraryTransferChangeKind.updatedPlaylist,
+            title: playlist.name,
+            detail: '${nextTracks.length}',
+          ),
+        );
+      }
     }
+    return updatedPlaylists;
   }
 }
 
@@ -1204,7 +1784,11 @@ Future<_HashedFile?> _hashTransferFile(
   }
 }
 
-Stream<List<int>> _sendTransferFile(File file, _TransferBlob blob) async* {
+Stream<List<int>> _sendTransferFile(
+  File file,
+  _TransferBlob blob, {
+  void Function(int bytes)? onBytes,
+}) async* {
   final digest = _TransferDigest();
   var size = 0;
   await for (final chunk in file.openRead()) {
@@ -1216,6 +1800,7 @@ Stream<List<int>> _sendTransferFile(File file, _TransferBlob blob) async* {
     }
     digest.input.add(chunk);
     yield chunk;
+    onBytes?.call(chunk.length);
   }
   digest.input.close();
   if (size != blob.size || digest.value.toString() != blob.hash) {

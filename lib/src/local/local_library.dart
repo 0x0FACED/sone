@@ -54,6 +54,94 @@ final class UserPlaylist {
   final int updatedAtMs;
 }
 
+enum LibraryTransferPhase {
+  preparing,
+  sendingManifest,
+  receivingManifest,
+  matching,
+  awaitingRequest,
+  transferring,
+  committing,
+}
+
+@immutable
+final class LibraryTransferProgress {
+  const LibraryTransferProgress({
+    required this.phase,
+    this.completedItems = 0,
+    this.totalItems = 0,
+    this.transferredBytes = 0,
+    this.totalBytes = 0,
+    this.currentItem,
+  });
+
+  final LibraryTransferPhase phase;
+  final int completedItems;
+  final int totalItems;
+  final int transferredBytes;
+  final int totalBytes;
+  final String? currentItem;
+
+  double? get fraction {
+    if (phase == LibraryTransferPhase.transferring) {
+      if (totalBytes <= 0) return 1.0;
+      return (transferredBytes / totalBytes).clamp(0.0, 1.0);
+    }
+    if (phase == LibraryTransferPhase.preparing ||
+        phase == LibraryTransferPhase.matching) {
+      if (totalItems <= 0) return null;
+      return (completedItems / totalItems).clamp(0.0, 1.0);
+    }
+    return null;
+  }
+}
+
+enum LibraryTransferChangeKind { addedTrack, updatedTrack, updatedPlaylist }
+
+@immutable
+final class LibraryTransferChange {
+  const LibraryTransferChange({
+    required this.kind,
+    required this.title,
+    this.detail,
+  });
+
+  final LibraryTransferChangeKind kind;
+  final String title;
+  final String? detail;
+}
+
+@immutable
+final class LibraryTransferSummary {
+  const LibraryTransferSummary({
+    required this.received,
+    required this.totalTracks,
+    required this.transferredFiles,
+    required this.skippedFiles,
+    required this.transferredBytes,
+    required this.addedTracks,
+    required this.updatedTracks,
+    required this.updatedPlaylists,
+    required this.playlistsCount,
+    required this.favoritesCount,
+    required this.queueRestored,
+    required this.changes,
+  });
+
+  final bool received;
+  final int totalTracks;
+  final int transferredFiles;
+  final int skippedFiles;
+  final int transferredBytes;
+  final int addedTracks;
+  final int updatedTracks;
+  final int updatedPlaylists;
+  final int playlistsCount;
+  final int favoritesCount;
+  final bool queueRestored;
+  final List<LibraryTransferChange> changes;
+}
+
 /// Suggests common user media folders that exist on disk.
 List<LocalFolder> defaultSuggestedFolders({Map<String, String>? environment}) {
   final List<String> candidates;
@@ -487,22 +575,29 @@ final class LocalLibraryController extends ChangeNotifier
 
   /// Prepares a delta export whose [head] yields the manifest and whose [tail]
   /// streams only the media/artwork indices requested by the receiver.
-  ({Stream<List<int>> head, Stream<List<int>> Function(Uint8List request) tail})
+  ({
+    Stream<List<int>> head,
+    Stream<List<int>> Function(Uint8List request) tail,
+    Future<LibraryTransferSummary> summary,
+  })
   exportLibraryDelta({
     List<String> favorites = const [],
     List<String> queue = const [],
     int? queueIndex,
     int positionMs = 0,
+    void Function(LibraryTransferProgress progress)? onProgress,
   }) {
-    final exchange = _LibraryTransferStore(this).exportDelta(
-      favorites: favorites,
-      queue: queue,
-      queueIndex: queueIndex,
-      positionMs: positionMs,
-    );
+    final exchange = _LibraryTransferStore(this, onProgress: onProgress)
+        .exportDelta(
+          favorites: favorites,
+          queue: queue,
+          queueIndex: queueIndex,
+          positionMs: positionMs,
+        );
     return (
       head: exchange.head,
       tail: (Uint8List request) => exchange.tail(request),
+      summary: exchange.summary,
     );
   }
 
@@ -518,10 +613,18 @@ final class LocalLibraryController extends ChangeNotifier
       List<String> queue,
       int? queueIndex,
       int positionMs,
+      LibraryTransferSummary summary,
     })
   >
-  importLibrary(Stream<List<int>> data, {bool Function()? isCancelled}) =>
-      _runImport((store) => store.receive(data), isCancelled: isCancelled);
+  importLibrary(
+    Stream<List<int>> data, {
+    bool Function()? isCancelled,
+    void Function(LibraryTransferProgress progress)? onProgress,
+  }) => _runImport(
+    (store) => store.receive(data),
+    isCancelled: isCancelled,
+    onProgress: onProgress,
+  );
 
   /// Imports a library via two-phase delta negotiation, downloading only blobs
   /// not already matched by SHA-256 on this device.
@@ -532,6 +635,7 @@ final class LocalLibraryController extends ChangeNotifier
       List<String> queue,
       int? queueIndex,
       int positionMs,
+      LibraryTransferSummary summary,
     })
   >
   importLibraryDelta(
@@ -541,14 +645,17 @@ final class LocalLibraryController extends ChangeNotifier
     )
     requestBlobs, {
     bool Function()? isCancelled,
+    void Function(LibraryTransferProgress progress)? onProgress,
   }) => _runImport(
     (store) => store.receiveDelta(head, requestBlobs),
     isCancelled: isCancelled,
+    onProgress: onProgress,
   );
 
   Future<T> _runImport<T>(
     Future<T> Function(_LibraryTransferStore store) action, {
     bool Function()? isCancelled,
+    void Function(LibraryTransferProgress progress)? onProgress,
   }) async {
     if (_disposed) throw StateError('The local library is closed.');
     if (_activeImport != null) {
@@ -557,6 +664,7 @@ final class LocalLibraryController extends ChangeNotifier
     final transfer = _activeImport = _LibraryTransferStore(
       this,
       isCancelled: isCancelled,
+      onProgress: onProgress,
     );
     try {
       return await action(transfer);

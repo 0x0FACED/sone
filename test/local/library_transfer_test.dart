@@ -224,16 +224,31 @@ void main() {
       sender.setFavorite(t1.path, true);
       final playlist = sender.createPlaylist('Mix', initialTrackKey: t1.path)!;
 
-      Future<int> runDeltaSync() async {
+      Future<
+        ({
+          int tailBytes,
+          LibraryTransferSummary senderSummary,
+          LibraryTransferSummary receiverSummary,
+          List<LibraryTransferProgress> senderProgress,
+          List<LibraryTransferProgress> receiverProgress,
+        })
+      >
+      runDeltaSync() async {
         var tailBytes = 0;
+        final senderProgress = <LibraryTransferProgress>[];
+        final receiverProgress = <LibraryTransferProgress>[];
+        late LibraryTransferSummary receiverSummary;
+        late LibraryTransferSummary senderSummary;
         final offer = await LanReceiver.openExchange(
           loopbackOnly: true,
           receive: (head, requestBlobs, isCancelled) async {
-            await receiver.importLibraryDelta(
+            final imported = await receiver.importLibraryDelta(
               head,
               requestBlobs,
               isCancelled: isCancelled,
+              onProgress: receiverProgress.add,
             );
+            receiverSummary = imported.summary;
           },
         );
         try {
@@ -241,7 +256,9 @@ void main() {
           done.ignore();
           final peer = await LanSender.connect(offer.code, allowLoopback: true);
           try {
-            final export = sender.exportLibraryDelta();
+            final export = sender.exportLibraryDelta(
+              onProgress: senderProgress.add,
+            );
             await peer.sendExchange(
               head: export.head,
               tail: (request) => export.tail(request).map((chunk) {
@@ -249,6 +266,7 @@ void main() {
                 return chunk;
               }),
             );
+            senderSummary = await export.summary;
             await done;
           } finally {
             await peer.close();
@@ -256,14 +274,36 @@ void main() {
         } finally {
           await offer.close();
         }
-        return tailBytes;
+        return (
+          tailBytes: tailBytes,
+          senderSummary: senderSummary,
+          receiverSummary: receiverSummary,
+          senderProgress: senderProgress,
+          receiverProgress: receiverProgress,
+        );
       }
 
       // First sync sends both audio files and the custom cover.
-      final firstTailBytes = await runDeltaSync();
+      final first = await runDeltaSync();
       expect(
-        firstTailBytes,
+        first.tailBytes,
         track1Bytes.length + track2Bytes.length + cover.length,
+      );
+      expect(first.receiverSummary.addedTracks, 2);
+      expect(first.receiverSummary.updatedTracks, 0);
+      expect(first.receiverSummary.transferredFiles, 3);
+      expect(first.receiverSummary.skippedFiles, 0);
+      expect(first.receiverSummary.updatedPlaylists, 1);
+      expect(first.senderSummary.transferredFiles, 3);
+      expect(first.senderSummary.skippedFiles, 0);
+      expect(
+        first.receiverProgress.any(
+          (p) =>
+              p.phase == LibraryTransferPhase.transferring &&
+              p.fraction == 1.0 &&
+              p.transferredBytes == first.tailBytes,
+        ),
+        isTrue,
       );
       expect(receiver.tracks.length, 2);
 
@@ -279,8 +319,23 @@ void main() {
       sender.addTracksToPlaylist(playlist.id, [t3.path]);
 
       // Second sync sends ONLY Track 3's audio bytes, skipping Track 1, Track 2, and cover.
-      final secondTailBytes = await runDeltaSync();
-      expect(secondTailBytes, track3Bytes.length);
+      final second = await runDeltaSync();
+      expect(second.tailBytes, track3Bytes.length);
+      expect(second.receiverSummary.addedTracks, 1);
+      expect(second.receiverSummary.updatedTracks, 1);
+      expect(second.receiverSummary.updatedPlaylists, 1);
+      expect(second.receiverSummary.transferredFiles, 1);
+      expect(second.receiverSummary.skippedFiles, 3);
+      expect(second.senderSummary.transferredFiles, 1);
+      expect(second.senderSummary.skippedFiles, 3);
+      expect(
+        second.receiverSummary.changes.map((c) => (c.kind, c.title)),
+        containsAll([
+          (LibraryTransferChangeKind.updatedTrack, 'Edited Title'),
+          (LibraryTransferChangeKind.addedTrack, '03'),
+          (LibraryTransferChangeKind.updatedPlaylist, 'Mix'),
+        ]),
+      );
       expect(receiver.tracks.length, 3);
       final syncedTrack1 = receiver.tracks.singleWhere(
         (track) => track.title == 'Edited Title',
@@ -295,8 +350,12 @@ void main() {
         title: 'Second Edited',
         artist: 'New Artist Two',
       );
-      final thirdTailBytes = await runDeltaSync();
-      expect(thirdTailBytes, 0);
+      final third = await runDeltaSync();
+      expect(third.tailBytes, 0);
+      expect(third.receiverSummary.addedTracks, 0);
+      expect(third.receiverSummary.updatedTracks, 1);
+      expect(third.receiverSummary.updatedPlaylists, 0);
+      expect(third.receiverSummary.skippedFiles, 4);
       expect(
         receiver.tracks
             .singleWhere((track) => track.title == 'Second Edited')

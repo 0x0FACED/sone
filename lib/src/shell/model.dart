@@ -572,40 +572,56 @@ final class ShellController extends ChangeNotifier {
     );
   }
 
-  ({Stream<List<int>> head, Stream<List<int>> Function(Uint8List request) tail})
-  exportLocalLibraryDelta() {
+  ({
+    Stream<List<int>> head,
+    Stream<List<int>> Function(Uint8List request) tail,
+    Future<LibraryTransferSummary> summary,
+  })
+  exportLocalLibraryDelta({
+    void Function(LibraryTransferProgress progress)? onProgress,
+  }) {
     final queue = _playback.snapshotQueue();
     return _localLibrary!.exportLibraryDelta(
       queue: [for (final track in queue.tracks) track.localPath ?? ''],
       queueIndex: queue.index < 0 ? null : queue.index,
       positionMs: queue.position.inMilliseconds,
+      onProgress: onProgress,
     );
   }
 
-  Future<void> importLocalLibrary(
+  Future<LibraryTransferSummary> importLocalLibrary(
     Stream<List<int>> data,
-    bool Function() isCancelled,
-  ) async {
+    bool Function() isCancelled, {
+    void Function(LibraryTransferProgress progress)? onProgress,
+  }) async {
     final local = _localLibrary!;
-    final imported = await local.importLibrary(data, isCancelled: isCancelled);
+    final imported = await local.importLibrary(
+      data,
+      isCancelled: isCancelled,
+      onProgress: onProgress,
+    );
     _applyImportedLibrary(local, imported, isCancelled);
+    return imported.summary;
   }
 
-  Future<void> importLocalLibraryDelta(
+  Future<LibraryTransferSummary> importLocalLibraryDelta(
     Stream<List<int>> head,
     Future<Stream<List<int>>> Function(
       Future<List<int>> Function() buildRequest,
     )
     requestBlobs,
-    bool Function() isCancelled,
-  ) async {
+    bool Function() isCancelled, {
+    void Function(LibraryTransferProgress progress)? onProgress,
+  }) async {
     final local = _localLibrary!;
     final imported = await local.importLibraryDelta(
       head,
       requestBlobs,
       isCancelled: isCancelled,
+      onProgress: onProgress,
     );
     _applyImportedLibrary(local, imported, isCancelled);
+    return imported.summary;
   }
 
   void _applyImportedLibrary(
@@ -616,6 +632,7 @@ final class ShellController extends ChangeNotifier {
       List<String> queue,
       int? queueIndex,
       int positionMs,
+      LibraryTransferSummary summary,
     })
     imported,
     bool Function() isCancelled,

@@ -39,6 +39,7 @@ typedef _TransferResult = ({
   List<String> queue,
   int? queueIndex,
   int positionMs,
+  LibraryTransferSummary summary,
 });
 
 final class _TransferManifest {
@@ -419,6 +420,7 @@ final class _TransferReader {
     File file,
     _TransferBlob blob, {
     required void Function() checkCancelled,
+    void Function(int bytes)? onBytes,
   }) async {
     final hash = _TransferDigest();
     final output = await file.open(mode: FileMode.writeOnly);
@@ -435,6 +437,7 @@ final class _TransferReader {
         await output.writeFrom(_chunk, _offset, end);
         _offset = end;
         remaining -= count;
+        onBytes?.call(count);
       }
       hash.input.close();
       if (hash.value.toString() != blob.hash) {
