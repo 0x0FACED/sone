@@ -6,6 +6,17 @@
 
 ## [Unreleased]
 
+## [1.1.2] - 2026-12-11
+
+### Added
+
+- Скрипт `scripts/install.sh` для установки и обновления Sone одной командой `curl` на Linux x64 и macOS (с проверкой контрольных сумм `SHA256SUMS`).
+- Публикация файла контрольных сумм `SHA256SUMS` в релизах на GitHub.
+
+### Changed
+
+- Локальный перенос по LAN (`sone-transfer:2:`) переведён на двухфазный дельта-обмен: приёмник сначала получает манифест и запрашивает с телефона только отсутствующие аудиофайлы и кастомные обложки, не пересылая заново уже совпавшие по SHA-256.
+
 ## [1.1.1] - 2026-12-03
 
 ### Added
@@ -94,7 +105,9 @@
 - Android запрашивает аудиофокус перед стартом, ставит музыку на паузу при потере фокуса или отключении гарнитуры и принимает системную команду возобновления.
 - На Linux потеря активного аудиовыхода ставит воспроизведение на паузу; отключение другого устройства его не прерывает.
 
-[Unreleased]: https://github.com/0x0FACED/sone/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/0x0FACED/sone/compare/v1.1.2...HEAD
+[1.1.2]: https://github.com/0x0FACED/sone/compare/v1.1.1...v1.1.2
+[1.1.1]: https://github.com/0x0FACED/sone/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/0x0FACED/sone/compare/v1.0.2...v1.1.0
 [1.0.2]: https://github.com/0x0FACED/sone/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/0x0FACED/sone/compare/v1.0.0...v1.0.1
