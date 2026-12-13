@@ -249,7 +249,7 @@ render the pairing QR. [`mobile_scanner` 7.1.4](https://pub.dev/packages/mobile_
 (BSD-3-Clause) uses Android CameraX and bundled ML Kit for offline scan.
 ML Kit is subject to [Google's terms and metrics disclosure](https://developers.google.com/ml-kit/terms).
 
-### Local cover-art enrichment
+### Local cover-art and lyrics enrichment
 
 For tracks missing embedded ID3/FLAC/MP4 cover art, `RemoteArtworkStore`
 cascades across key-free HTTP endpoints (iTunes Search, Deezer Search, and
@@ -257,3 +257,11 @@ MusicBrainz + Cover Art Archive) using `dart:io`'s `HttpClient` without extra
 third-party packages, persists validated images in `artwork_cache/` indexed by
 SQLite `remote_artwork_cache` with negative-cache TTL and cache-size bounds, and
 is gated by the persisted `remote_artwork_enabled` preference in Settings.
+
+For lyrics, `RemoteLyricsStore` checks adjacent `.lrc` sidecar files first,
+then SQLite `remote_lyrics_cache` (7-day negative-cache TTL on misses, skipped
+on transient network failures), and falls back to LRCLIB (`/api/get` then
+duration/metadata-scored `/api/search`) via the shared `RemoteLookupHttp` client
+when `remote_lyrics_enabled` is enabled in Settings. `LyricsView` drives karaoke
+highlighting and auto-scroll directly from `ShellController.position` and seeks
+via `ShellController.seek`.

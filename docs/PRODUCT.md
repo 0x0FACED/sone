@@ -18,13 +18,13 @@ Linux desktop first (including Wayland). Desktop keyboard and mouse interactions
 - Authentication including applicable Telegram 2FA and recoverable errors.
 - Source management and incremental, resumable synchronization.
 - Tracks list with artwork, title, artist, duration, source and date where available; inline local search by title, artist and album, and sorting.
-- Persistent queue, favorites and local playlists; previous/next, volume, seek, shuffle, repeat, optional crossfade (1–6 s) and adaptive equalizer (5 bands on narrow screens, 10 bands on wide screens with built-in and custom presets).
+- Persistent queue, favorites and local playlists; previous/next, volume, seek, shuffle, repeat, optional crossfade (1–6 s), adaptive equalizer (5 bands on narrow screens, 10 bands on wide screens with built-in and custom presets), and synchronized/plain lyrics (local `.lrc` sidecars and configurable LRCLIB lookup with karaoke auto-scroll and tap-to-seek).
 - On-demand download, bounded disk cache, prefetch upcoming tracks, cancellation and error/retry UX.
 - Linux media integration; settings, sign out and clear local data.
 - Explicit manual LAN transfer between Android, Linux, Windows and macOS (both send and receive on every supported device) via a temporary QR code or copyable pairing code. Preserve receiver-only media; replace metadata, custom art and favorites on exact matches, and update previously imported playlists in place.
 
 ## Not MVP
-True streaming by byte range, gapless, lyrics, Last.fm, continuous or automatic background cross-device sync and other music sources. No music download scraping, recommendation service or social feed. (Opt-in/configurable cover art lookup from open music catalogs for tracks without embedded artwork is cached locally on disk.)
+True streaming by byte range, gapless, Last.fm, continuous or automatic background cross-device sync and other music sources. No music download scraping, recommendation service or social feed. (Opt-in/configurable cover art and lyrics lookups from open music catalogs are cached locally on disk.)
 
 ## Future: discovery and import
 Keep external discovery separate from the local library filter. A dedicated

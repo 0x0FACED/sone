@@ -8,6 +8,8 @@ import '../artist_parser.dart';
 import '../equalizer.dart';
 import '../library.dart';
 import '../local/local_library.dart';
+import '../local/remote_lyrics.dart';
+import '../lyrics.dart';
 import '../playback.dart';
 import '../session/session.dart';
 import 'demo_audio.dart';
@@ -94,6 +96,7 @@ final class ShellController extends ChangeNotifier {
   ShellController({
     required PlaybackController playback,
     LocalLibraryController? localLibrary,
+    LyricsResolver? lyricsResolver,
     MusicSession? session,
     this.demo = false,
     AmbientArtworkPrefs? ambientArtworkOverride,
@@ -102,6 +105,7 @@ final class ShellController extends ChangeNotifier {
     EqualizerPrefs? equalizerOverride,
   }) : _playback = playback,
        _localLibrary = localLibrary,
+       _lyricsResolver = lyricsResolver ?? localLibrary,
        _session = session,
        _ambientArtworkOverride = ambientArtworkOverride,
        _accentOverride = accentOverride,
@@ -142,11 +146,13 @@ final class ShellController extends ChangeNotifier {
     _readPlayback(playback.state, initial: true);
     _playbackChanges = playback.changes.listen(_readPlayback);
     _localLibrary?.addListener(_onLibraryChanged);
+    _lyricsResolver?.addListener(_onLyricsConfigChanged);
     _session?.addListener(_onLibraryChanged);
   }
 
   final PlaybackController _playback;
   final LocalLibraryController? _localLibrary;
+  final LyricsResolver? _lyricsResolver;
   final MusicSession? _session;
   final AmbientArtworkPrefs? _ambientArtworkOverride;
   final AccentPrefs? _accentOverride;
@@ -193,7 +199,10 @@ final class ShellController extends ChangeNotifier {
   final accent = ValueNotifier<AccentPrefs>(const AccentPrefs());
   final crossfade = ValueNotifier<CrossfadePrefs>(const CrossfadePrefs());
   final equalizer = ValueNotifier<EqualizerPrefs>(EqualizerPrefs());
+  final lyrics = ValueNotifier<LyricsViewState>(const LyricsViewState());
   Timer? _eqSaveTimer;
+  String? _activeLyricsKey;
+  int _lyricsRequestGen = 0;
 
   bool get isPlaying => _state.status == PlaybackStatus.playing;
   bool get isLoading => _state.isLoading;
@@ -207,6 +216,8 @@ final class ShellController extends ChangeNotifier {
   bool get miniPlayerVisible => _current != null && !_miniPlayerDismissed;
   bool get canPrevious => _state.canPrevious || _state.canSeek;
   bool get canNext => _state.canNext;
+  bool get remoteLyricsEnabled =>
+      demo || (_lyricsResolver?.remoteLyricsEnabled ?? false);
   Object? get selectedId => _selectedId;
   LibrarySection get section => _section;
   String? get sectionValue => _sectionValue;
@@ -863,6 +874,125 @@ final class ShellController extends ChangeNotifier {
 
   void seek(Duration target) => _run(_playback.seek(target));
 
+  void refreshLyrics() => _resolveCurrentLyrics(forceRefresh: true);
+
+  void _onLyricsConfigChanged() {
+    if (_disposed) return;
+    if ((_lyricsResolver?.remoteLyricsEnabled ?? false) &&
+        lyrics.value.status == LyricsLoadStatus.networkDisabled) {
+      _resolveCurrentLyrics(forceRefresh: false, ignoreSameKey: true);
+    }
+  }
+
+  String _lyricsTrackKey(ShellTrack track) =>
+      '${track.storageKey}|${track.title}|${track.artist}|${track.album}';
+
+  void _resolveCurrentLyrics({
+    bool forceRefresh = false,
+    bool ignoreSameKey = false,
+  }) {
+    if (_disposed) return;
+    final track = _current;
+    if (track == null) {
+      _lyricsRequestGen++;
+      _activeLyricsKey = null;
+      if (lyrics.value.status != LyricsLoadStatus.idle ||
+          lyrics.value.trackKey != null) {
+        lyrics.value = const LyricsViewState();
+      }
+      return;
+    }
+
+    final key = _lyricsTrackKey(track);
+    if (!forceRefresh && !ignoreSameKey && _activeLyricsKey == key) {
+      return;
+    }
+    _activeLyricsKey = key;
+    final gen = ++_lyricsRequestGen;
+
+    if (demo) {
+      lyrics.value = LyricsViewState(
+        trackKey: key,
+        status: LyricsLoadStatus.loaded,
+        lyrics: demoTrackLyrics(title: track.title, artist: track.artist),
+      );
+      return;
+    }
+
+    lyrics.value = LyricsViewState(
+      trackKey: key,
+      status: LyricsLoadStatus.loading,
+    );
+
+    final duration = track.duration > Duration.zero
+        ? track.duration
+        : _state.duration;
+    unawaited(
+      _fetchLyricsFor(
+        gen: gen,
+        key: key,
+        track: track,
+        duration: duration,
+        forceRefresh: forceRefresh,
+      ),
+    );
+  }
+
+  Future<void> _fetchLyricsFor({
+    required int gen,
+    required String key,
+    required ShellTrack track,
+    required Duration duration,
+    required bool forceRefresh,
+  }) async {
+    final resolver = _lyricsResolver;
+    bool isCancelled() => _disposed || gen != _lyricsRequestGen;
+
+    final LyricsLookupResult result;
+    if (resolver != null) {
+      result = await resolver.resolveLyrics(
+        title: track.title,
+        artist: track.artist,
+        album: track.album,
+        duration: duration,
+        localPath: track.localPath,
+        forceRefresh: forceRefresh,
+        isCancelled: isCancelled,
+      );
+    } else if (track.localPath case final localPath?) {
+      final sidecar = await readSidecarLyrics(localPath);
+      result = sidecar != null
+          ? LyricsLookupResult.found(sidecar)
+          : const LyricsLookupResult.notFound();
+    } else {
+      result = const LyricsLookupResult.notFound();
+    }
+
+    if (isCancelled()) return;
+
+    switch (result.status) {
+      case LyricsOutcomeStatus.found:
+        lyrics.value = LyricsViewState(
+          trackKey: key,
+          status: LyricsLoadStatus.loaded,
+          lyrics: result.lyrics,
+        );
+      case LyricsOutcomeStatus.transientError:
+        lyrics.value = LyricsViewState(
+          trackKey: key,
+          status: LyricsLoadStatus.error,
+        );
+      case LyricsOutcomeStatus.notFound:
+        final disabled = resolver != null && !resolver.remoteLyricsEnabled;
+        lyrics.value = LyricsViewState(
+          trackKey: key,
+          status: disabled
+              ? LyricsLoadStatus.networkDisabled
+              : LyricsLoadStatus.notFound,
+        );
+    }
+  }
+
   void previous() => _run(_playback.previous(restartCurrent: true));
 
   void next() => _run(_playback.next());
@@ -1128,6 +1258,7 @@ final class ShellController extends ChangeNotifier {
     if (trackChanged) {
       _current = track == null ? null : _project(track);
       _selectedId = _current?.id;
+      _resolveCurrentLyrics();
     }
     if (track != null &&
         track.localPath != null &&
@@ -1207,6 +1338,7 @@ final class ShellController extends ChangeNotifier {
       }
     }
     _localLibrary?.removeListener(_onLibraryChanged);
+    _lyricsResolver?.removeListener(_onLyricsConfigChanged);
     _session?.removeListener(_onLibraryChanged);
     _playbackChanges.cancel().ignore();
     position.dispose();
@@ -1215,6 +1347,7 @@ final class ShellController extends ChangeNotifier {
     accent.dispose();
     crossfade.dispose();
     equalizer.dispose();
+    lyrics.dispose();
     super.dispose();
   }
 }

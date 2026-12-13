@@ -243,6 +243,16 @@ final class _SettingsViewState extends State<SettingsView> {
                   subtitle: equalizerStatusLabel(l10n, eqPrefs),
                   onTap: () => unawaited(showEqualizerSheet(context, model)),
                 ),
+                if (local != null)
+                  _SwitchRow(
+                    icon: Icons.lyrics_outlined,
+                    title: l10n.lyricsFetchTitle,
+                    subtitle: l10n.lyricsFetchHint,
+                    switchKey: const ValueKey('remote-lyrics-switch'),
+                    value: local.remoteLyricsEnabled,
+                    onChanged: (value) =>
+                        unawaited(local.setRemoteLyricsEnabled(value)),
+                  ),
               ],
             ),
             _SettingsGroup(

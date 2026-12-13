@@ -6,8 +6,9 @@ import 'dart:typed_data';
 
 import 'package:sqlite3/sqlite3.dart';
 
-typedef RemoteHttpGet =
-    Future<({int statusCode, Uint8List body})?> Function(Uri uri);
+import 'remote_lookup_support.dart';
+
+export 'remote_lookup_support.dart' show RemoteHttpGet;
 
 final class _RemoteJob {
   _RemoteJob({required this.key, required this.priority});
@@ -61,7 +62,11 @@ final class RemoteArtworkStore {
   late final RemoteHttpGet _httpGet;
   late final List<RemoteArtworkSource> _sources;
 
-  HttpClient? _client;
+  late final RemoteLookupHttp _http = RemoteLookupHttp(
+    userAgent: 'Sone/1.0.1',
+    accept: 'application/json,image/*',
+    maxBytes: _maxImageBytes,
+  );
   bool _disposed = false;
   int _running = 0;
   final _foundPaths = <String, String>{};
@@ -122,7 +127,7 @@ final class RemoteArtworkStore {
     bool Function()? isCancelled,
   }) {
     if (_disposed) return Future.value();
-    final split = _splitCommaMetadata(title: title, artist: artist);
+    final split = splitCommaMetadata(title: title, artist: artist);
     final key = buildCacheKey(
       title: split.title,
       artist: split.artist,
@@ -154,9 +159,12 @@ final class RemoteArtworkStore {
     unawaited(
       _runJob(
         job: job,
-        title: _cleanTerm(split.title, isPlaceholder: _isPlaceholderTitle),
-        artist: _cleanTerm(split.artist, isPlaceholder: _isPlaceholderArtist),
-        album: _cleanTerm(album, isPlaceholder: _isPlaceholderAlbum),
+        title: cleanRemoteTerm(split.title, isPlaceholder: isPlaceholderTitle),
+        artist: cleanRemoteTerm(
+          split.artist,
+          isPlaceholder: isPlaceholderArtist,
+        ),
+        album: cleanRemoteTerm(album, isPlaceholder: isPlaceholderAlbum),
         allowNetwork: allowNetwork && _networkEnabled,
       ),
     );
@@ -292,7 +300,7 @@ final class RemoteArtworkStore {
   Future<void> _storeFound(String key, String provider, Uint8List bytes) async {
     if (_disposed) return;
     await _cacheDir.create(recursive: true);
-    final fileName = '${_fnv1a64Hex(key)}.img';
+    final fileName = '${fnv1a64Hex(key)}.img';
     final targetPath = '${_cacheDir.path}${Platform.pathSeparator}$fileName';
     final tmpFile = File('$targetPath.tmp');
     await tmpFile.writeAsBytes(bytes);
@@ -373,32 +381,8 @@ final class RemoteArtworkStore {
     }
   }
 
-  Future<({int statusCode, Uint8List body})?> _defaultHttpGet(Uri uri) async {
-    if (_disposed) return null;
-    final client = _client ??= HttpClient()
-      ..connectionTimeout = const Duration(seconds: 4)
-      ..idleTimeout = const Duration(seconds: 10);
-    try {
-      final request = await client
-          .getUrl(uri)
-          .timeout(const Duration(seconds: 4));
-      request.headers.set(HttpHeaders.userAgentHeader, 'Sone/1.0.1');
-      request.headers.set(HttpHeaders.acceptHeader, 'application/json,image/*');
-      final response = await request.close().timeout(
-        const Duration(seconds: 5),
-      );
-      final builder = BytesBuilder(copy: false);
-      await for (final chunk in response.timeout(const Duration(seconds: 5))) {
-        if (builder.length + chunk.length > _maxImageBytes) {
-          return null;
-        }
-        builder.add(chunk);
-      }
-      return (statusCode: response.statusCode, body: builder.takeBytes());
-    } on Object {
-      return null;
-    }
-  }
+  Future<({int statusCode, Uint8List body})?> _defaultHttpGet(Uri uri) =>
+      _http.get(uri);
 
   void dispose() {
     if (_disposed) return;
@@ -407,26 +391,7 @@ final class RemoteArtworkStore {
       final entry = _slotQueue.removeFirst();
       if (!entry.ready.isCompleted) entry.ready.complete();
     }
-    _client?.close(force: true);
-    _client = null;
-  }
-
-  static ({String title, String artist}) _splitCommaMetadata({
-    required String title,
-    required String artist,
-  }) {
-    if (artist.trim().isNotEmpty) return (title: title, artist: artist);
-    final comma = title.indexOf(',');
-    if (comma > 0 &&
-        comma + 1 < title.length &&
-        title.indexOf(',', comma + 1) < 0) {
-      final left = title.substring(0, comma).trim();
-      final right = title.substring(comma + 1).trim();
-      if (left.isNotEmpty && right.isNotEmpty) {
-        return (title: right, artist: left);
-      }
-    }
-    return (title: title, artist: artist);
+    _http.dispose();
   }
 
   static String? buildCacheKey({
@@ -434,15 +399,15 @@ final class RemoteArtworkStore {
     required String artist,
     required String album,
   }) {
-    final split = _splitCommaMetadata(title: title, artist: artist);
-    final normArtist = _normalizeKeyPart(
-      _cleanTerm(split.artist, isPlaceholder: _isPlaceholderArtist),
+    final split = splitCommaMetadata(title: title, artist: artist);
+    final normArtist = normalizeRemoteKeyPart(
+      cleanRemoteTerm(split.artist, isPlaceholder: isPlaceholderArtist),
     );
-    final normAlbum = _normalizeKeyPart(
-      _cleanTerm(album, isPlaceholder: _isPlaceholderAlbum),
+    final normAlbum = normalizeRemoteKeyPart(
+      cleanRemoteTerm(album, isPlaceholder: isPlaceholderAlbum),
     );
-    final normTitle = _normalizeKeyPart(
-      _cleanTerm(split.title, isPlaceholder: _isPlaceholderTitle),
+    final normTitle = normalizeRemoteKeyPart(
+      cleanRemoteTerm(split.title, isPlaceholder: isPlaceholderTitle),
     );
     if (normAlbum.isNotEmpty) {
       return 'album|$normArtist|$normAlbum';
@@ -559,7 +524,7 @@ final class ItunesArtworkSource implements RemoteArtworkSource {
       if (raw is! Map<String, Object?>) continue;
       final artUrl = (raw['artworkUrl100'] ?? raw['artworkUrl60']) as String?;
       if (artUrl == null || artUrl.isEmpty) continue;
-      final score = _scoreCandidate(
+      final score = scoreRemoteCandidate(
         wantedArtist: artist,
         wantedTitle: title,
         wantedAlbum: album,
@@ -649,7 +614,7 @@ final class DeezerArtworkSource implements RemoteArtworkSource {
           ? (albumObj['title'] as String? ?? '')
           : (raw['title'] as String? ?? '');
       final gotTitle = raw['title'] as String? ?? '';
-      final score = _scoreCandidate(
+      final score = scoreRemoteCandidate(
         wantedArtist: artist,
         wantedTitle: title,
         wantedAlbum: album,
@@ -782,62 +747,6 @@ final class MusicBrainzArtworkSource implements RemoteArtworkSource {
       input.replaceAll(r'\', r'\\').replaceAll('"', r'\"');
 }
 
-final _audioExtPattern = RegExp(
-  r'\.(mp3|flac|wav|m4a|aac|ogg|opus)$',
-  caseSensitive: false,
-);
-final _trackPrefixPattern = RegExp(r'^\d{1,3}[\s._-]+');
-final _duplicateSuffixPattern = RegExp(r'\s*\(\d+\)\s*$');
-final _bracketNoisePattern = RegExp(
-  r'[\[(](official\s*(video|audio|music\s*video|lyric\s*video)?|lyrics?|audio|hd|hq|320\s*kbps|flac|original\s*mix|radio\s*edit|explicit|remastered(\s*\d{4})?)[\])]',
-  caseSensitive: false,
-);
-final _featPattern = RegExp(
-  r'\s+[\[(]?(feat\.?|ft\.?|featuring)\s+[^)\]]+[\])]?',
-  caseSensitive: false,
-);
-final _whitespacePattern = RegExp(r'\s+');
-final _nonWordPattern = RegExp(r'[^\p{L}\p{N}\s]+', unicode: true);
-
-bool _isPlaceholderTitle(String lower) =>
-    lower.isEmpty ||
-    lower == 'untitled' ||
-    lower == 'untitled track' ||
-    lower == 'трек без названия' ||
-    lower == 'track';
-
-bool _isPlaceholderArtist(String lower) =>
-    lower.isEmpty ||
-    lower == 'unknown' ||
-    lower == 'unknown artist' ||
-    lower == 'неизвестный исполнитель' ||
-    lower == 'various artists';
-
-bool _isPlaceholderAlbum(String lower) =>
-    lower.isEmpty ||
-    lower == 'no album' ||
-    lower == 'unknown album' ||
-    lower == 'без альбома';
-
-String _cleanTerm(String raw, {required bool Function(String) isPlaceholder}) {
-  var value = raw.trim();
-  if (value.isEmpty) return '';
-  value = value.replaceAll(_audioExtPattern, '');
-  value = value.replaceAll(_duplicateSuffixPattern, '');
-  value = value.replaceAll(_bracketNoisePattern, ' ');
-  value = value.replaceAll(_featPattern, ' ');
-  value = value.replaceAll(_trackPrefixPattern, '');
-  value = value.replaceAll(_whitespacePattern, ' ').trim();
-  if (isPlaceholder(value.toLowerCase())) return '';
-  return value;
-}
-
-String _normalizeKeyPart(String cleaned) => cleaned
-    .toLowerCase()
-    .replaceAll(_nonWordPattern, ' ')
-    .replaceAll(_whitespacePattern, ' ')
-    .trim();
-
 String _buildSearchQuery({
   required String title,
   required String artist,
@@ -848,56 +757,4 @@ String _buildSearchQuery({
     if (album.isNotEmpty) album else if (title.isNotEmpty) title,
   ];
   return parts.join(' ').trim();
-}
-
-int _scoreCandidate({
-  required String wantedArtist,
-  required String wantedTitle,
-  required String wantedAlbum,
-  required String gotArtist,
-  required String gotTitle,
-  required String gotAlbum,
-}) {
-  final wa = _normalizeKeyPart(wantedArtist);
-  final wt = _normalizeKeyPart(wantedTitle);
-  final wal = _normalizeKeyPart(wantedAlbum);
-  final ga = _normalizeKeyPart(gotArtist);
-  final gt = _normalizeKeyPart(gotTitle);
-  final gal = _normalizeKeyPart(gotAlbum);
-
-  var score = 0;
-  if (wa.isNotEmpty && ga.isNotEmpty) {
-    if (ga == wa) {
-      score += 4;
-    } else if (ga.contains(wa) || wa.contains(ga)) {
-      score += 2;
-    } else {
-      return 0;
-    }
-  }
-  if (wal.isNotEmpty && gal.isNotEmpty) {
-    if (gal == wal) {
-      score += 4;
-    } else if (gal.contains(wal) || wal.contains(gal)) {
-      score += 2;
-    }
-  }
-  if (wt.isNotEmpty && gt.isNotEmpty) {
-    if (gt == wt) {
-      score += 4;
-    } else if (gt.contains(wt) || wt.contains(gt)) {
-      score += 2;
-    }
-  }
-  if (score == 0 && wa.isEmpty && wt.isEmpty && wal.isEmpty) return 0;
-  return score == 0 ? 1 : score;
-}
-
-String _fnv1a64Hex(String input) {
-  var hash = 0xcbf29ce484222325;
-  for (final byte in utf8.encode(input)) {
-    hash ^= byte;
-    hash = (hash * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF;
-  }
-  return hash.toRadixString(16).padLeft(16, '0');
 }

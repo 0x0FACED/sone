@@ -257,6 +257,30 @@ final class _WorkspaceState extends State<_Workspace> {
   final _searchFocus = FocusNode(debugLabel: 'Sone search');
   bool _showPanel = true;
   bool _drawerOpen = false;
+  NowPlayingPanelTab _panelTab = NowPlayingPanelTab.queue;
+
+  void _selectPanelTab(
+    NowPlayingPanelTab tab, {
+    required bool canPin,
+    required bool toggleIfActive,
+  }) {
+    final visible = canPin ? _showPanel : _drawerOpen;
+    if (visible && _panelTab == tab && toggleIfActive) {
+      if (canPin) {
+        setState(() => _showPanel = false);
+      } else {
+        _scaffold.currentState?.closeEndDrawer();
+      }
+      return;
+    }
+    setState(() {
+      _panelTab = tab;
+      if (canPin) _showPanel = true;
+    });
+    if (!canPin && !_drawerOpen) {
+      _scaffold.currentState?.openEndDrawer();
+    }
+  }
 
   @override
   void dispose() {
@@ -403,6 +427,9 @@ final class _WorkspaceState extends State<_Workspace> {
                           listenable: _model,
                           builder: (context, _) => NowPlayingPanel(
                             model: _model,
+                            tab: _panelTab,
+                            onTabChanged: (tab) =>
+                                setState(() => _panelTab = tab),
                             onClose: () =>
                                 _scaffold.currentState?.closeEndDrawer(),
                           ),
@@ -498,7 +525,12 @@ final class _WorkspaceState extends State<_Workspace> {
                     child: FocusTraversalGroup(
                       child: ListenableBuilder(
                         listenable: _model,
-                        builder: (context, _) => NowPlayingPanel(model: _model),
+                        builder: (context, _) => NowPlayingPanel(
+                          model: _model,
+                          tab: _panelTab,
+                          onTabChanged: (tab) =>
+                              setState(() => _panelTab = tab),
+                        ),
                       ),
                     ),
                   ),
@@ -513,15 +545,17 @@ final class _WorkspaceState extends State<_Workspace> {
               builder: (context, _) => DesktopPlayerBar(
                 model: _model,
                 queueVisible: canPin ? pinned : _drawerOpen,
-                onShowQueue: () {
-                  if (canPin) {
-                    setState(() => _showPanel = !_showPanel);
-                  } else if (_drawerOpen) {
-                    _scaffold.currentState?.closeEndDrawer();
-                  } else {
-                    _scaffold.currentState?.openEndDrawer();
-                  }
-                },
+                panelTab: _panelTab,
+                onShowQueue: () => _selectPanelTab(
+                  NowPlayingPanelTab.queue,
+                  canPin: canPin,
+                  toggleIfActive: true,
+                ),
+                onShowLyrics: () => _selectPanelTab(
+                  NowPlayingPanelTab.lyrics,
+                  canPin: canPin,
+                  toggleIfActive: true,
+                ),
               ),
             ),
           ),

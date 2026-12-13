@@ -13,9 +13,11 @@ import 'package:sqlite3/sqlite3.dart';
 
 import '../equalizer.dart';
 import '../library.dart';
+import '../lyrics.dart';
 import 'audio_metadata.dart';
 import 'duplicate_detector.dart';
 import 'remote_artwork.dart';
+import 'remote_lyrics.dart';
 
 export 'duplicate_detector.dart'
     show DuplicateCandidate, DuplicateDecision, DuplicateGroup;
@@ -478,7 +480,7 @@ abstract interface class RemoteArtworkResolver implements Listenable {
 
 /// SQLite-backed store and incremental scanner for local audio folders.
 final class LocalLibraryController extends ChangeNotifier
-    implements RemoteArtworkResolver {
+    implements RemoteArtworkResolver, LyricsResolver {
   LocalLibraryController._(
     this._db,
     this._readMetadata,
@@ -497,6 +499,11 @@ final class LocalLibraryController extends ChangeNotifier
       networkEnabled: remoteArtworkNetwork,
       httpGet: remoteHttpGet,
       sources: remoteSources,
+    );
+    _remoteLyrics = RemoteLyricsStore(
+      db: _db,
+      networkEnabled: remoteArtworkNetwork,
+      httpGet: remoteHttpGet,
     );
     _seedIfNeeded(initialSeed);
     _reloadPreferences();
@@ -587,6 +594,7 @@ final class LocalLibraryController extends ChangeNotifier
     ),
   );
   late final RemoteArtworkStore _remoteArtwork;
+  late final RemoteLyricsStore _remoteLyrics;
   final Map<String, bool> _knownEmbeddedArt = {};
   final Map<String, ({String title, String artist, String artworkPath})>
   _trackOverrides = {};
@@ -599,6 +607,7 @@ final class LocalLibraryController extends ChangeNotifier
   bool _disposed = false;
   bool _scanning = false;
   bool _remoteArtworkEnabled = true;
+  bool _remoteLyricsEnabled = true;
   AmbientArtworkPrefs _ambientArtworkPrefs = const AmbientArtworkPrefs();
   AccentPrefs _accentPrefs = const AccentPrefs();
   CrossfadePrefs _crossfadePrefs = const CrossfadePrefs();
@@ -623,6 +632,8 @@ final class LocalLibraryController extends ChangeNotifier
   String? get error => _error;
   @override
   bool get remoteArtworkEnabled => _remoteArtworkEnabled;
+  @override
+  bool get remoteLyricsEnabled => _remoteLyricsEnabled;
   AmbientArtworkPrefs get ambientArtworkPrefs => _ambientArtworkPrefs;
   AccentPrefs get accentPrefs => _accentPrefs;
   CrossfadePrefs get crossfadePrefs => _crossfadePrefs;
@@ -934,6 +945,12 @@ final class LocalLibraryController extends ChangeNotifier
     if (rows.isNotEmpty) {
       _remoteArtworkEnabled = rows.first['value'] != '0';
     }
+    final lyricsRows = _db.select(
+      "SELECT value FROM local_meta WHERE key = 'remote_lyrics_enabled'",
+    );
+    if (lyricsRows.isNotEmpty) {
+      _remoteLyricsEnabled = lyricsRows.first['value'] != '0';
+    }
     final ambientRows = _db.select(
       "SELECT value FROM local_meta WHERE key = 'ambient_artwork'",
     );
@@ -1007,6 +1024,16 @@ final class LocalLibraryController extends ChangeNotifier
     notifyListeners();
   }
 
+  Future<void> setRemoteLyricsEnabled(bool enabled) async {
+    if (_disposed || _remoteLyricsEnabled == enabled) return;
+    _remoteLyricsEnabled = enabled;
+    _db.execute(
+      "INSERT OR REPLACE INTO local_meta (key, value) VALUES ('remote_lyrics_enabled', ?)",
+      [enabled ? '1' : '0'],
+    );
+    notifyListeners();
+  }
+
   Future<void> setAmbientArtworkPrefs(AmbientArtworkPrefs prefs) async {
     if (_disposed || _ambientArtworkPrefs == prefs) return;
     _ambientArtworkPrefs = prefs;
@@ -1068,6 +1095,26 @@ final class LocalLibraryController extends ChangeNotifier
     album: album,
     allowNetwork: _remoteArtworkEnabled,
     priority: priority,
+    isCancelled: isCancelled,
+  );
+
+  @override
+  Future<LyricsLookupResult> resolveLyrics({
+    required String title,
+    required String artist,
+    required String album,
+    required Duration duration,
+    String? localPath,
+    bool forceRefresh = false,
+    bool Function()? isCancelled,
+  }) => _remoteLyrics.resolve(
+    title: title,
+    artist: artist,
+    album: album,
+    duration: duration,
+    localPath: localPath,
+    allowNetwork: _remoteLyricsEnabled,
+    forceRefresh: forceRefresh,
     isCancelled: isCancelled,
   );
 
@@ -2081,6 +2128,7 @@ final class LocalLibraryController extends ChangeNotifier
     await _activeScan?.catchError((Object _) {});
     await _activeImport?.cancel();
     _remoteArtwork.dispose();
+    _remoteLyrics.dispose();
     _db.dispose();
     super.dispose();
   }

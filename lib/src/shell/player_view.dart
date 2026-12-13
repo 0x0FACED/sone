@@ -11,8 +11,11 @@ import 'artwork.dart';
 import 'components.dart';
 import 'design.dart';
 import 'equalizer_sheet.dart';
+import 'lyrics_view.dart';
 import 'model.dart';
 import 'track_editor_sheet.dart';
+
+enum NowPlayingPanelTab { queue, lyrics }
 
 String _displayTitle(AppLocalizations l10n, ShellTrack track) =>
     track.title.isEmpty ? l10n.untitledTrack : track.title;
@@ -22,12 +25,16 @@ final class DesktopPlayerBar extends StatelessWidget {
     required this.model,
     required this.onShowQueue,
     required this.queueVisible,
+    this.panelTab = NowPlayingPanelTab.queue,
+    this.onShowLyrics,
     super.key,
   });
 
   final ShellController model;
   final VoidCallback onShowQueue;
   final bool queueVisible;
+  final NowPlayingPanelTab panelTab;
+  final VoidCallback? onShowLyrics;
 
   @override
   Widget build(BuildContext context) {
@@ -98,12 +105,31 @@ final class DesktopPlayerBar extends StatelessWidget {
                             size: 36,
                           ),
                         ),
+                        if (onShowLyrics != null)
+                          SoneIconButton(
+                            key: const ValueKey('desktop-lyrics-button'),
+                            icon: Icons.lyrics_outlined,
+                            tooltip:
+                                queueVisible &&
+                                    panelTab == NowPlayingPanelTab.lyrics
+                                ? l10n.lyricsHide
+                                : l10n.lyricsShow,
+                            selected:
+                                queueVisible &&
+                                panelTab == NowPlayingPanelTab.lyrics,
+                            onPressed: onShowLyrics,
+                            size: 36,
+                          ),
                         SoneIconButton(
                           icon: Icons.queue_music_rounded,
-                          tooltip: queueVisible
+                          tooltip:
+                              queueVisible &&
+                                  panelTab == NowPlayingPanelTab.queue
                               ? l10n.hideQueue
                               : l10n.showQueue,
-                          selected: queueVisible,
+                          selected:
+                              queueVisible &&
+                              panelTab == NowPlayingPanelTab.queue,
                           onPressed: onShowQueue,
                           size: 36,
                         ),
@@ -127,75 +153,160 @@ final class DesktopPlayerBar extends StatelessWidget {
 }
 
 final class NowPlayingPanel extends StatelessWidget {
-  const NowPlayingPanel({required this.model, this.onClose, super.key});
+  const NowPlayingPanel({
+    required this.model,
+    this.tab = NowPlayingPanelTab.queue,
+    this.onTabChanged,
+    this.onClose,
+    super.key,
+  });
 
   final ShellController model;
+  final NowPlayingPanelTab tab;
+  final ValueChanged<NowPlayingPanelTab>? onTabChanged;
   final VoidCallback? onClose;
 
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
     final track = model.current;
+    final showLyrics = tab == NowPlayingPanelTab.lyrics;
     return SoneSurface(
       child: Column(
         children: [
-          _PanelHeading(title: l10n.nowPlaying, onClose: onClose),
-          Expanded(
-            child: CustomScrollView(
-              primary: false,
-              slivers: [
-                SliverPadding(
-                  padding: const EdgeInsets.fromLTRB(
-                    SoneSpace.lg,
-                    0,
-                    SoneSpace.lg,
-                    SoneSpace.sm,
+          _PanelHeading(
+            title: showLyrics ? l10n.lyricsTitle : l10n.nowPlaying,
+            onClose: onClose,
+          ),
+          if (onTabChanged != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(
+                SoneSpace.lg,
+                0,
+                SoneSpace.lg,
+                SoneSpace.sm,
+              ),
+              child: SoneSegmentedTabs<NowPlayingPanelTab>(
+                options: [
+                  (
+                    value: NowPlayingPanelTab.queue,
+                    label: l10n.lyricsTabQueue,
+                    key: const ValueKey('panel-tab-queue'),
                   ),
-                  sliver: SliverToBoxAdapter(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        TrackArtwork(
-                          artwork: track?.artwork,
-                          localPath: track?.localPath,
-                          title: track?.title ?? '',
-                          artist: track?.artist ?? '',
-                          album: track?.album ?? '',
-                          radius: SoneRadius.control,
-                          priority: true,
-                          crossfade: true,
-                        ),
-                        const SizedBox(height: SoneSpace.md),
-                        Row(
-                          children: [
-                            Expanded(
-                              child: _TrackLabels(
-                                track: track,
-                                playback: model,
-                                titleSize: 20,
-                                subtitleSize: 13,
-                                marquee: true,
-                                fadeColor: SonePalette.surface,
+                  (
+                    value: NowPlayingPanelTab.lyrics,
+                    label: l10n.lyricsTabLyrics,
+                    key: const ValueKey('panel-tab-lyrics'),
+                  ),
+                ],
+                selected: tab,
+                onSelect: onTabChanged!,
+              ),
+            ),
+          if (showLyrics) ...[
+            if (track != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(
+                  SoneSpace.lg,
+                  SoneSpace.xs,
+                  SoneSpace.md,
+                  SoneSpace.sm,
+                ),
+                child: Row(
+                  spacing: SoneSpace.sm,
+                  children: [
+                    TrackArtwork(
+                      artwork: track.artwork,
+                      localPath: track.localPath,
+                      title: track.title,
+                      artist: track.artist,
+                      album: track.album,
+                      size: 40,
+                      radius: SoneRadius.artwork,
+                      priority: true,
+                      crossfade: true,
+                    ),
+                    Expanded(
+                      child: _TrackLabels(
+                        track: track,
+                        playback: model,
+                        titleSize: 13.5,
+                        subtitleSize: 11.5,
+                        marquee: true,
+                        fadeColor: SonePalette.surface,
+                      ),
+                    ),
+                    _FavoriteButton(model: model, size: 34),
+                  ],
+                ),
+              ),
+            const Divider(height: 1),
+            Expanded(
+              child: LyricsView(
+                state: model.lyrics,
+                position: model.position,
+                canSeek: model.canSeek,
+                onSeek: model.seek,
+                onRefresh: model.refreshLyrics,
+              ),
+            ),
+          ] else
+            Expanded(
+              child: CustomScrollView(
+                primary: false,
+                slivers: [
+                  SliverPadding(
+                    padding: const EdgeInsets.fromLTRB(
+                      SoneSpace.lg,
+                      0,
+                      SoneSpace.lg,
+                      SoneSpace.sm,
+                    ),
+                    sliver: SliverToBoxAdapter(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          TrackArtwork(
+                            artwork: track?.artwork,
+                            localPath: track?.localPath,
+                            title: track?.title ?? '',
+                            artist: track?.artist ?? '',
+                            album: track?.album ?? '',
+                            radius: SoneRadius.control,
+                            priority: true,
+                            crossfade: true,
+                          ),
+                          const SizedBox(height: SoneSpace.md),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: _TrackLabels(
+                                  track: track,
+                                  playback: model,
+                                  titleSize: 20,
+                                  subtitleSize: 13,
+                                  marquee: true,
+                                  fadeColor: SonePalette.surface,
+                                ),
                               ),
-                            ),
-                            _FavoriteButton(model: model),
-                          ],
-                        ),
-                        _SeekBar(model: model, desktop: true),
-                        const SizedBox(height: SoneSpace.lg),
-                        const Divider(height: 1),
-                        Padding(
-                          padding: const EdgeInsets.only(top: SoneSpace.lg),
-                          child: Text(l10n.upNext, style: SoneType.title),
-                        ),
-                      ],
+                              _FavoriteButton(model: model),
+                            ],
+                          ),
+                          _SeekBar(model: model, desktop: true),
+                          const SizedBox(height: SoneSpace.lg),
+                          const Divider(height: 1),
+                          Padding(
+                            padding: const EdgeInsets.only(top: SoneSpace.lg),
+                            child: Text(l10n.upNext, style: SoneType.title),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
-                ),
-                _QueueSliver(model: model),
-              ],
+                  _QueueSliver(model: model),
+                ],
+              ),
             ),
-          ),
         ],
       ),
     );
@@ -427,13 +538,86 @@ final class NowPlayingPage extends StatefulWidget {
   State<NowPlayingPage> createState() => _NowPlayingPageState();
 }
 
-final class _NowPlayingPageState extends State<NowPlayingPage> {
+final class _NowPlayingPageState extends State<NowPlayingPage>
+    with SingleTickerProviderStateMixin {
   final _scrollController = ScrollController();
+  final _lyricsViewKey = GlobalKey();
+  late final AnimationController _cubeController;
+  double _dragStartValue = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _cubeController = AnimationController.unbounded(vsync: this, value: 0);
+  }
 
   @override
   void dispose() {
+    _cubeController.dispose();
     _scrollController.dispose();
     super.dispose();
+  }
+
+  void _normalizePhaseIfIdle() {
+    if (!mounted || _cubeController.isAnimating) return;
+    final rounded = _cubeController.value.round();
+    final canonical = rounded.isOdd ? 1.0 : 0.0;
+    if (_cubeController.value != canonical) {
+      _cubeController.value = canonical;
+    }
+  }
+
+  void _animateToPhase(double target) {
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _cubeController.value = target;
+      _normalizePhaseIfIdle();
+      return;
+    }
+    _cubeController
+        .animateTo(
+          target,
+          duration: const Duration(milliseconds: 380),
+          curve: Curves.easeOutCubic,
+        )
+        .whenCompleteOrCancel(_normalizePhaseIfIdle);
+  }
+
+  void _animateCubeTo(bool showLyrics) {
+    final currentRounded = _cubeController.value.round();
+    if (currentRounded.isOdd == showLyrics) {
+      _animateToPhase(currentRounded.toDouble());
+      return;
+    }
+    final target = showLyrics ? currentRounded + 1.0 : currentRounded - 1.0;
+    _animateToPhase(target);
+  }
+
+  void _onHorizontalDragStart(DragStartDetails details) {
+    _cubeController.stop();
+    _dragStartValue = _cubeController.value;
+  }
+
+  void _onHorizontalDragUpdate(DragUpdateDetails details, double stageWidth) {
+    if (stageWidth <= 0) return;
+    final next = (_cubeController.value - details.delta.dx / stageWidth).clamp(
+      _dragStartValue - 1.0,
+      _dragStartValue + 1.0,
+    );
+    _cubeController.value = next;
+  }
+
+  void _onHorizontalDragEnd(DragEndDetails details) {
+    final vx = details.velocity.pixelsPerSecond.dx;
+    final value = _cubeController.value;
+    final double target;
+    if (vx < -280) {
+      target = (value + 0.0001).ceilToDouble();
+    } else if (vx > 280) {
+      target = (value - 0.0001).floorToDouble();
+    } else {
+      target = value.roundToDouble();
+    }
+    _animateToPhase(target.clamp(_dragStartValue - 1.0, _dragStartValue + 1.0));
   }
 
   void _showQueue(BuildContext context) {
@@ -470,54 +654,132 @@ final class _NowPlayingPageState extends State<NowPlayingPage> {
     );
   }
 
-  Widget _buildContent(BuildContext context, Widget? child) {
+  Widget _buildCoverFace(BuildContext context, ShellTrack? track) {
     final l10n = AppLocalizations.of(context);
     final model = widget.model;
-    final track = model.current;
-    final upcoming = model.upcoming.firstOrNull;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        const labelsReserve = 82.0;
+        final maxEdge = math.min(
+          constraints.maxWidth,
+          math.max(96.0, constraints.maxHeight - labelsReserve),
+        );
+        final content = Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Center(
+              child: SizedBox.square(
+                dimension: maxEdge,
+                child: TrackArtwork(
+                  artwork: track?.artwork,
+                  localPath: track?.localPath,
+                  title: track?.title ?? '',
+                  artist: track?.artist ?? '',
+                  album: track?.album ?? '',
+                  radius: SoneRadius.panel,
+                  priority: true,
+                  crossfade: true,
+                ),
+              ),
+            ),
+            const SizedBox(height: SoneSpace.md),
+            Row(
+              children: [
+                Expanded(
+                  child: _TrackLabels(
+                    track: track,
+                    playback: model,
+                    titleSize: 24,
+                    subtitleSize: 14,
+                    marquee: true,
+                    fadeColor: SonePalette.background,
+                  ),
+                ),
+                if (track != null && model.canEditTrack(track))
+                  SoneIconButton(
+                    icon: Icons.edit_outlined,
+                    tooltip: l10n.editTrack,
+                    onPressed: () =>
+                        unawaited(showTrackEditor(context, model, track)),
+                    size: 44,
+                    iconSize: 20,
+                  ),
+                _FavoriteButton(model: model, size: 48),
+              ],
+            ),
+          ],
+        );
+        if (constraints.maxHeight < maxEdge + labelsReserve - 1) {
+          return SingleChildScrollView(
+            physics: const ClampingScrollPhysics(),
+            child: content,
+          );
+        }
+        return Center(child: content);
+      },
+    );
+  }
+
+  Widget _buildLyricsFace(BuildContext context, ShellTrack? track) {
+    final model = widget.model;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        TrackArtwork(
-          artwork: track?.artwork,
-          localPath: track?.localPath,
-          title: track?.title ?? '',
-          artist: track?.artist ?? '',
-          album: track?.album ?? '',
-          radius: SoneRadius.panel,
-          priority: true,
-          crossfade: true,
-        ),
-        const SizedBox(height: SoneSpace.xl),
-        Row(
-          children: [
-            Expanded(
-              child: _TrackLabels(
-                track: track,
-                playback: model,
-                titleSize: 28,
-                subtitleSize: 15,
-                marquee: true,
-                fadeColor: SonePalette.background,
-              ),
+        if (track != null)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: SoneSpace.xs),
+            child: Row(
+              spacing: SoneSpace.sm,
+              children: [
+                TrackArtwork(
+                  artwork: track.artwork,
+                  localPath: track.localPath,
+                  title: track.title,
+                  artist: track.artist,
+                  album: track.album,
+                  size: 44,
+                  radius: SoneRadius.artwork,
+                  priority: true,
+                  crossfade: true,
+                ),
+                Expanded(
+                  child: _TrackLabels(
+                    track: track,
+                    playback: model,
+                    titleSize: 16,
+                    subtitleSize: 13,
+                    marquee: true,
+                    fadeColor: SonePalette.background,
+                  ),
+                ),
+                _FavoriteButton(model: model, size: 42),
+              ],
             ),
-            if (track != null && model.canEditTrack(track))
-              SoneIconButton(
-                icon: Icons.edit_outlined,
-                tooltip: l10n.editTrack,
-                onPressed: () =>
-                    unawaited(showTrackEditor(context, model, track)),
-                size: 44,
-                iconSize: 20,
-              ),
-            _FavoriteButton(model: model, size: 48),
-          ],
+          ),
+        Expanded(
+          child: LyricsView(
+            key: _lyricsViewKey,
+            state: model.lyrics,
+            position: model.position,
+            canSeek: model.canSeek,
+            onSeek: model.seek,
+            onRefresh: model.refreshLyrics,
+            compact: true,
+          ),
         ),
-        const SizedBox(height: SoneSpace.md),
-        _SeekBar(model: model),
-        const SizedBox(height: SoneSpace.lg),
-        _Transport(model: model),
-        const SizedBox(height: SoneSpace.xl),
+      ],
+    );
+  }
+
+  Widget _buildBottomCards(BuildContext context, ShellTrack? upcoming) {
+    final l10n = AppLocalizations.of(context);
+    final model = widget.model;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
         SoneTapCard(
           onTap: () => _showQueue(context),
           color: SonePalette.surface,
@@ -633,17 +895,13 @@ final class _NowPlayingPageState extends State<NowPlayingPage> {
                 );
                 final glowSize = artworkEdge * 2.1;
                 return AnimatedBuilder(
-                  animation: _scrollController,
+                  animation: _cubeController,
                   builder: (context, child) {
-                    final scrollOffset = _scrollController.hasClients
-                        ? _scrollController.offset
-                        : 0.0;
                     final centerY =
                         safeTop +
                         headerHeight +
-                        SoneSpace.md +
-                        artworkEdge / 2 -
-                        scrollOffset;
+                        SoneSpace.xl +
+                        artworkEdge * 0.48;
                     return Stack(
                       fit: StackFit.expand,
                       children: [
@@ -676,20 +934,229 @@ final class _NowPlayingPageState extends State<NowPlayingPage> {
                 );
               },
             ),
-      child: SingleChildScrollView(
-        controller: _scrollController,
-        physics: const ClampingScrollPhysics(),
-        padding: const EdgeInsets.fromLTRB(
-          SoneSpace.xl,
-          SoneSpace.md,
-          SoneSpace.xl,
-          SoneSpace.xl,
-        ),
-        child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 420),
-            child: ListenableBuilder(listenable: model, builder: _buildContent),
-          ),
+      child: AnimatedBuilder(
+        animation: _cubeController,
+        builder: (context, _) {
+          final phase = _cubeController.value;
+          final base = phase.floor();
+          final frac = phase - base;
+          final lyricsBlend = base.isEven ? frac : (1.0 - frac);
+          final showLyrics = lyricsBlend >= 0.5;
+          final cardsFactor =
+              (1.0 - Curves.easeInOutCubic.transform(lyricsBlend)).clamp(
+                0.0,
+                1.0,
+              );
+          final cardsOpacity = (1.0 - lyricsBlend * 1.75).clamp(0.0, 1.0);
+          return Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(
+                  SoneSpace.xl,
+                  SoneSpace.xs,
+                  SoneSpace.xl,
+                  SoneSpace.xs,
+                ),
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 420),
+                    child: SoneSegmentedTabs<bool>(
+                      options: [
+                        (
+                          value: false,
+                          label: l10n.lyricsTabCover,
+                          key: const ValueKey('phone-cover-tab'),
+                        ),
+                        (
+                          value: true,
+                          label: l10n.lyricsTabLyrics,
+                          key: const ValueKey('phone-lyrics-tab'),
+                        ),
+                      ],
+                      selected: showLyrics,
+                      onSelect: _animateCubeTo,
+                    ),
+                  ),
+                ),
+              ),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(
+                    SoneSpace.xl,
+                    SoneSpace.xs,
+                    SoneSpace.xl,
+                    SoneSpace.lg,
+                  ),
+                  child: Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 420),
+                      child: LayoutBuilder(
+                        builder: (context, constraints) {
+                          final stageWidth = math.max(
+                            1.0,
+                            constraints.maxWidth,
+                          );
+                          return ListenableBuilder(
+                            listenable: model,
+                            builder: (context, _) {
+                              final track = model.current;
+                              final upcoming = model.upcoming.firstOrNull;
+                              return Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  Expanded(
+                                    child: GestureDetector(
+                                      key: const ValueKey('phone-cube-stage'),
+                                      behavior: HitTestBehavior.opaque,
+                                      onHorizontalDragStart:
+                                          _onHorizontalDragStart,
+                                      onHorizontalDragUpdate: (details) =>
+                                          _onHorizontalDragUpdate(
+                                            details,
+                                            stageWidth,
+                                          ),
+                                      onHorizontalDragEnd: _onHorizontalDragEnd,
+                                      onHorizontalDragCancel: () =>
+                                          _animateToPhase(
+                                            _cubeController.value
+                                                .roundToDouble(),
+                                          ),
+                                      child: _CubeTransitionStage(
+                                        phase: phase,
+                                        width: stageWidth,
+                                        cover: _buildCoverFace(context, track),
+                                        lyrics: _buildLyricsFace(
+                                          context,
+                                          track,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(height: SoneSpace.sm),
+                                  _SeekBar(model: model),
+                                  const SizedBox(height: SoneSpace.md),
+                                  _Transport(model: model),
+                                  if (cardsFactor > 0.001)
+                                    ClipRect(
+                                      child: Align(
+                                        alignment: Alignment.topCenter,
+                                        heightFactor: cardsFactor,
+                                        child: ExcludeSemantics(
+                                          excluding: showLyrics,
+                                          child: IgnorePointer(
+                                            ignoring: lyricsBlend > 0.1,
+                                            child: Opacity(
+                                              opacity: cardsOpacity,
+                                              child: Padding(
+                                                padding: const EdgeInsets.only(
+                                                  top: SoneSpace.lg,
+                                                ),
+                                                child: _buildBottomCards(
+                                                  context,
+                                                  upcoming,
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                ],
+                              );
+                            },
+                          );
+                        },
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+}
+
+final class _CubeTransitionStage extends StatelessWidget {
+  const _CubeTransitionStage({
+    required this.phase,
+    required this.width,
+    required this.cover,
+    required this.lyrics,
+  });
+
+  final double phase;
+  final double width;
+  final Widget cover;
+  final Widget lyrics;
+
+  @override
+  Widget build(BuildContext context) {
+    final reduceMotion = MediaQuery.disableAnimationsOf(context);
+    final base = phase.floor();
+    final frac = phase - base;
+    final leftWidget = base.isEven ? cover : lyrics;
+    final rightWidget = base.isEven ? lyrics : cover;
+
+    if (frac <= 0.001) return leftWidget;
+    if (frac >= 0.999) return rightWidget;
+    if (reduceMotion) {
+      return frac < 0.5 ? leftWidget : rightWidget;
+    }
+
+    final leftFace = _buildFace(
+      child: leftWidget,
+      translateX: -frac * width,
+      angle: -frac * (math.pi / 2),
+      alignment: Alignment.centerRight,
+      shadeAlpha: (frac * 0.42).clamp(0.0, 0.42),
+    );
+    final rightFace = _buildFace(
+      child: rightWidget,
+      translateX: (1 - frac) * width,
+      angle: (1 - frac) * (math.pi / 2),
+      alignment: Alignment.centerLeft,
+      shadeAlpha: ((1 - frac) * 0.42).clamp(0.0, 0.42),
+    );
+
+    return Stack(
+      clipBehavior: Clip.none,
+      fit: StackFit.expand,
+      children: frac < 0.5 ? [rightFace, leftFace] : [leftFace, rightFace],
+    );
+  }
+
+  Widget _buildFace({
+    required Widget child,
+    required double translateX,
+    required double angle,
+    required Alignment alignment,
+    required double shadeAlpha,
+  }) {
+    final matrix = Matrix4.identity()
+      ..setEntry(3, 2, -0.0011)
+      ..rotateY(angle);
+    return Transform.translate(
+      offset: Offset(translateX, 0),
+      child: Transform(
+        alignment: alignment,
+        transform: matrix,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            child,
+            if (shadeAlpha > 0.005)
+              IgnorePointer(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: Colors.black.withValues(alpha: shadeAlpha),
+                    borderRadius: BorderRadius.circular(SoneRadius.panel),
+                  ),
+                ),
+              ),
+          ],
         ),
       ),
     );
