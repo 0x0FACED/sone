@@ -140,7 +140,8 @@ void main() {
         expect(engine.crossfadeCalls, isEmpty);
         expect(playback.state.track, _track(1));
 
-        // Inside crossfade window (remaining 3s <= 3s).
+        // Inside crossfade window (remaining 3s <= 3s): overlap starts,
+        // while Track 1 remains visible in UI until Track 1 finishes.
         engine.emitProgress(sessionA, const Duration(seconds: 17));
         await _drain();
         expect(engine.crossfadeCalls.length, 1);
@@ -149,17 +150,35 @@ void main() {
           engine.crossfadeCalls.single.duration,
           const Duration(seconds: 3),
         );
+        expect(playback.state.track, _track(1));
+        expect(playback.state.status, PlaybackStatus.playing);
+        expect(playback.state.position, const Duration(seconds: 17));
+        expect(playback.state.upcoming, [_track(2), _track(3)]);
+
+        // Track 1 advances through the overlap and hands off at the end.
+        engine.emitProgress(sessionA, const Duration(seconds: 19));
+        await _drain();
+        expect(playback.state.track, _track(1));
+        expect(playback.state.position, const Duration(seconds: 19));
+
+        final sessionB = engine.crossfadeCalls.single.session;
+        engine.completeCrossfade(
+          sessionA,
+          sessionB,
+          incomingPosition: const Duration(seconds: 3),
+        );
+        await _drain();
         expect(playback.state.track, _track(2));
         expect(playback.state.status, PlaybackStatus.playing);
-        expect(playback.state.position, Duration.zero);
+        expect(playback.state.position, const Duration(seconds: 3));
         expect(playback.state.upcoming, [_track(3)]);
 
         // Stale events from track A session are ignored after crossfade handoff.
-        engine.emitProgress(sessionA, const Duration(seconds: 19));
+        engine.emitProgress(sessionA, const Duration(seconds: 20));
         engine.emitEnded(sessionA);
         await _drain();
         expect(playback.state.track, _track(2));
-        expect(playback.state.position, Duration.zero);
+        expect(playback.state.position, const Duration(seconds: 3));
       },
     );
 
@@ -214,6 +233,10 @@ void main() {
       await _drain();
       expect(engine.crossfadeCalls.length, 1);
       expect(engine.crossfadeCalls.single.path, '/a');
+      expect(playback.state.track, _track(2));
+
+      engine.completeCrossfade(sessionB, engine.crossfadeCalls.single.session);
+      await _drain();
       expect(playback.state.track, _track(1));
       expect(playback.state.upcoming, [_track(2)]);
     });
@@ -268,12 +291,19 @@ void main() {
         engine.emitProgress(sessionA, const Duration(seconds: 17));
         await _drain();
         expect(engine.crossfadeCalls.single.path, '/c');
+        expect(playback.state.track, _track(1));
+
+        engine.completeCrossfade(
+          sessionA,
+          engine.crossfadeCalls.single.session,
+        );
+        await _drain();
         expect(playback.state.track, _track(3));
       },
     );
 
     test(
-      'seeking backward cancels prepared slot; seeking into window fades remaining time',
+      'seeking backward cancels prepared/incoming track; seeking into window keeps current track until fade ends',
       () async {
         playback.setCrossfade(const Duration(seconds: 3));
         await playback.setQueue([_trackFile(1, '/a'), _trackFile(2, '/b')]);
@@ -288,7 +318,8 @@ void main() {
         await _drain();
         expect(engine.cancelPreparedCount, 1);
 
-        // Seek straight into last 2 seconds while playing -> crossfades over 2s.
+        // Seek straight into last 2 seconds while playing -> starts 2s fade
+        // but keeps Track 1 in the player until Track 1 finishes!
         await playback.seek(const Duration(seconds: 18));
         await _drain();
         expect(engine.crossfadeCalls.length, 1);
@@ -296,7 +327,36 @@ void main() {
           engine.crossfadeCalls.single.duration,
           const Duration(seconds: 2),
         );
+        expect(playback.state.track, _track(1));
+        expect(playback.state.position, const Duration(seconds: 18));
+
+        // Seeking back out mid-crossfade cancels incoming Track 2 and keeps Track 1.
+        await playback.seek(const Duration(seconds: 6));
+        await _drain();
+        expect(playback.state.track, _track(1));
+        expect(playback.state.position, const Duration(seconds: 6));
+
+        // Old crossfade completion cannot switch after seek canceled it.
+        engine.completeCrossfade(
+          sessionA,
+          engine.crossfadeCalls.single.session,
+        );
+        await _drain();
+        expect(playback.state.track, _track(1));
+
+        // Seeking into window again completes normally at end of fade.
+        await playback.seek(const Duration(seconds: 18));
+        await _drain();
+        expect(engine.crossfadeCalls.length, 2);
+        expect(playback.state.track, _track(1));
+        engine.completeCrossfade(
+          sessionA,
+          engine.crossfadeCalls.last.session,
+          incomingPosition: const Duration(seconds: 2),
+        );
+        await _drain();
         expect(playback.state.track, _track(2));
+        expect(playback.state.position, const Duration(seconds: 2));
       },
     );
 
@@ -376,7 +436,7 @@ void main() {
     );
 
     test(
-      'pause racing with crossfadeTo pauses both and keeps track B paused',
+      'pause racing with startCrossfade cancels crossfade and keeps track A paused',
       () async {
         playback.setCrossfade(const Duration(seconds: 3));
         await playback.setQueue([_trackFile(1, '/a'), _trackFile(2, '/b')]);
@@ -398,15 +458,16 @@ void main() {
         await pauseFuture;
         await _drain();
 
-        expect(playback.state.track, _track(2));
+        expect(playback.state.track, _track(1));
         expect(playback.state.status, PlaybackStatus.paused);
         expect(engine.playing, isFalse);
+        expect(engine.cancelCrossfadeCount, greaterThanOrEqualTo(1));
         expect(engine.pauseCount, greaterThanOrEqualTo(1));
       },
     );
 
     test(
-      'next() racing with crossfadeTo discards crossfade and plays requested track',
+      'next() racing with startCrossfade discards crossfade and plays requested track',
       () async {
         playback.setCrossfade(const Duration(seconds: 3));
         await playback.setQueue([
@@ -439,7 +500,7 @@ void main() {
     );
 
     test(
-      'disabling crossfade mid-playback calls cancelCrossfade and preserves user volume',
+      'disabling crossfade mid-overlap calls cancelCrossfade and preserves current track and volume',
       () async {
         await playback.setVolume(0.65);
         playback.setCrossfade(const Duration(seconds: 3));
@@ -451,12 +512,13 @@ void main() {
         engine.emitProgress(sessionA, const Duration(seconds: 17));
         await _drain();
 
-        expect(playback.state.track, _track(2));
+        expect(playback.state.track, _track(1));
         expect(playback.state.volume, 0.65);
 
         playback.setCrossfade(Duration.zero);
         await _drain();
         expect(engine.cancelCrossfadeCount, 1);
+        expect(playback.state.track, _track(1));
       },
     );
   });
@@ -542,7 +604,7 @@ final class _FakeCrossfadeAudio implements CrossfadeAudioEngine {
   }
 
   @override
-  Future<AudioProgress?> crossfadeTo(
+  Future<bool> startCrossfade(
     String localPath,
     int nextSession,
     Duration duration,
@@ -559,12 +621,26 @@ final class _FakeCrossfadeAudio implements CrossfadeAudioEngine {
       await crossfadeGate!.future;
       crossfadeGate = null;
     }
-    if (_pendingCanceled) return null;
+    if (_pendingCanceled) return false;
     if (failCrossfade) throw StateError('crossfade open failed');
-    loadedPath = localPath;
-    activeSession = nextSession;
     playing = true;
-    return AudioProgress(nextSession, Duration.zero, this.duration, true);
+    return true;
+  }
+
+  void completeCrossfade(
+    int fromSession,
+    int nextSession, {
+    Duration incomingPosition = Duration.zero,
+  }) {
+    loadedPath = crossfadeCalls.last.path;
+    activeSession = nextSession;
+    _events.add(
+      AudioCrossfadeCompleted(
+        fromSession,
+        nextSession,
+        AudioProgress(nextSession, incomingPosition, duration, true),
+      ),
+    );
   }
 
   @override

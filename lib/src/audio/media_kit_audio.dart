@@ -4,9 +4,11 @@ import 'dart:math' as math;
 
 import 'package:media_kit/media_kit.dart';
 
+import '../equalizer.dart';
 import '../playback.dart';
 
-final class MediaKitAudioEngine implements CrossfadeAudioEngine {
+final class MediaKitAudioEngine
+    implements CrossfadeAudioEngine, EqualizerAudioEngine {
   MediaKitAudioEngine({bool deferInitialization = false}) {
     _primary = _createSlot();
     _active = _primary;
@@ -16,18 +18,24 @@ final class MediaKitAudioEngine implements CrossfadeAudioEngine {
   }
 
   static const _confirmationTimeout = Duration(seconds: 8);
-  static const _fadeTick = Duration(milliseconds: 35);
+  static const _fadeTick = Duration(milliseconds: 25);
+  static const _eqThrottle = Duration(milliseconds: 75);
   static const _preparedSessionTag = -1;
 
-  final _events = StreamController<AudioEvent>.broadcast();
+  final _events = StreamController<AudioEvent>.broadcast(sync: true);
   late final _PlayerSlot _primary;
   _PlayerSlot? _secondary;
   late _PlayerSlot _active;
-  _PlayerSlot? _fading;
+  _PlayerSlot? _incoming;
+  int? _incomingSession;
   _PlayerSlot? _prepared;
   String? _preparedPath;
   _FadeSession? _fade;
   double _volume = 1;
+  EqualizerPrefs _equalizer = EqualizerPrefs();
+  String _appliedFilter = '';
+  Timer? _eqCooldown;
+  bool _eqDirty = false;
   bool _disposed = false;
 
   _PlayerSlot _createSlot() => _PlayerSlot(
@@ -57,19 +65,27 @@ final class MediaKitAudioEngine implements CrossfadeAudioEngine {
 
   void _onSlotEnded(_PlayerSlot slot, int session) {
     if (_disposed) return;
-    if (identical(slot, _active) && session > 0) {
-      _events.add(AudioEnded(session));
-    } else if (identical(slot, _fading)) {
-      unawaited(_stopFadingSlot());
+    if (identical(slot, _active)) {
+      if (_incoming != null && _incomingSession != null) {
+        _completeCrossfadeHandoff();
+      } else if (session > 0) {
+        _events.add(AudioEnded(session));
+      }
+    } else if (identical(slot, _incoming)) {
+      unawaited(cancelCrossfade());
     }
   }
 
   void _onSlotFailed(_PlayerSlot slot, int session) {
     if (_disposed) return;
-    if (identical(slot, _active) && session > 0) {
-      _events.add(AudioFailed(session));
-    } else if (identical(slot, _fading)) {
-      unawaited(_stopFadingSlot());
+    if (identical(slot, _active)) {
+      if (_incoming != null && _incomingSession != null) {
+        _completeCrossfadeHandoff();
+      } else if (session > 0) {
+        _events.add(AudioFailed(session));
+      }
+    } else if (identical(slot, _incoming)) {
+      unawaited(cancelCrossfade());
     } else if (identical(slot, _prepared)) {
       _prepared = null;
       _preparedPath = null;
@@ -80,7 +96,7 @@ final class MediaKitAudioEngine implements CrossfadeAudioEngine {
   Future<AudioProgress?> open(String localPath, int session) async {
     _stopFadeTimer();
     await cancelPrepared();
-    await _stopFadingSlot();
+    await _stopIncomingSlot();
     return _active.open(localPath, session, masterVolume: _volume, gain: 1.0);
   }
 
@@ -98,10 +114,10 @@ final class MediaKitAudioEngine implements CrossfadeAudioEngine {
     await cancelPrepared();
     if (_disposed) return false;
     final slot = _idleSlotForNext();
-    if (identical(slot, _fading)) {
+    if (identical(slot, _incoming)) {
       _stopFadeTimer();
-      await _active.setGain(_volume, 1.0);
-      await _stopFadingSlot();
+      await _active.setGain(1.0);
+      await _stopIncomingSlot();
     }
     _prepared = slot;
     _preparedPath = path;
@@ -145,63 +161,60 @@ final class MediaKitAudioEngine implements CrossfadeAudioEngine {
   }
 
   @override
-  Future<AudioProgress?> crossfadeTo(
+  Future<bool> startCrossfade(
     String localPath,
     int nextSession,
     Duration duration,
   ) async {
-    if (_disposed) return null;
+    if (_disposed) return false;
     final path = File(localPath).absolute.path;
     final _PlayerSlot incoming;
-    final AudioProgress? progress;
 
     if (_prepared != null && _preparedPath == path && _prepared!.isReady) {
       incoming = _prepared!;
       _prepared = null;
       _preparedPath = null;
-      progress = incoming.promotePrepared(nextSession);
+      incoming.assignSession(nextSession);
     } else {
       await cancelPrepared();
-      if (_disposed) return null;
+      if (_disposed) return false;
       final candidate = _idleSlotForNext();
-      if (identical(candidate, _fading)) {
+      if (identical(candidate, _incoming)) {
         _stopFadeTimer();
-        await _active.setGain(_volume, 1.0);
-        await _stopFadingSlot();
+        await _active.setGain(1.0);
+        await _stopIncomingSlot();
       }
       incoming = candidate;
-      progress = await incoming.open(
+      final progress = await incoming.open(
         path,
         nextSession,
         masterVolume: _volume,
         gain: 0.0,
       );
-      if (progress == null || _disposed) return null;
+      if (progress == null || _disposed) return false;
     }
 
     _stopFadeTimer();
-    await _stopFadingSlot();
-    final outgoing = _active;
-    _active = incoming;
-    _fading = outgoing;
+    await _stopIncomingSlot();
+    _incoming = incoming;
+    _incomingSession = nextSession;
 
-    await incoming.setGain(_volume, 0.0);
+    await incoming.setGain(0.0);
     await incoming.play();
     if (duration <= Duration.zero) {
-      await incoming.setGain(_volume, 1.0);
-      await _stopFadingSlot();
+      _completeCrossfadeHandoff();
     } else {
       _startFade(duration);
     }
-    return progress;
+    return true;
   }
 
   @override
   Future<void> cancelCrossfade() async {
     await cancelPrepared();
     _stopFadeTimer();
-    await _active.setGain(_volume, 1.0);
-    await _stopFadingSlot();
+    await _stopIncomingSlot();
+    await _active.setGain(1.0);
   }
 
   void _startFade(Duration duration) {
@@ -246,37 +259,62 @@ final class MediaKitAudioEngine implements CrossfadeAudioEngine {
       0.0,
       1.0,
     );
-    final angle = t * (math.pi / 2);
+    // Raised-cosine equal-power curve in linear amplitude (mapped to dB via
+    // libmpv's volume-gain) for a soft entry/exit and constant midpoint power.
+    final eased = 0.5 * (1.0 - math.cos(t * math.pi));
+    final angle = eased * (math.pi / 2);
     final inGain = math.sin(angle);
     final outGain = math.cos(angle);
     fade.inGain = inGain;
     fade.outGain = outGain;
 
-    unawaited(_active.setGain(_volume, inGain));
-    final fading = _fading;
-    if (fading != null) {
-      unawaited(fading.setGain(_volume, outGain));
+    unawaited(_active.setGain(outGain));
+    final incoming = _incoming;
+    if (incoming != null) {
+      unawaited(incoming.setGain(inGain));
     }
     if (t >= 1.0) {
-      _stopFadeTimer();
-      unawaited(_active.setGain(_volume, 1.0));
-      unawaited(_stopFadingSlot());
+      _completeCrossfadeHandoff();
     }
   }
 
-  Future<void> _stopFadingSlot() async {
-    final fading = _fading;
-    _fading = null;
-    if (fading == null) return;
-    fading.cancelPending();
-    await fading.stop();
+  void _completeCrossfadeHandoff() {
+    if (_disposed) return;
+    final oldActive = _active;
+    final incoming = _incoming;
+    final nextSession = _incomingSession;
+    if (incoming == null || nextSession == null) return;
+
+    final oldSession = oldActive.sessionId;
+    _stopFadeTimer();
+    _incoming = null;
+    _incomingSession = null;
+    _active = incoming;
+
+    final progress = incoming.promoteActive(nextSession);
+    unawaited(incoming.setGain(1.0));
+    oldActive.cancelPending();
+    unawaited(oldActive.stop());
+
+    if (oldSession != null && oldSession > 0) {
+      _events.add(AudioCrossfadeCompleted(oldSession, nextSession, progress));
+    }
+  }
+
+  Future<void> _stopIncomingSlot() async {
+    final incoming = _incoming;
+    _incoming = null;
+    _incomingSession = null;
+    if (incoming == null) return;
+    incoming.cancelPending();
+    await incoming.stop();
   }
 
   @override
   Future<void> play() async {
     await _active.play();
-    final fading = _fading;
-    if (fading != null) await fading.play();
+    final incoming = _incoming;
+    if (incoming != null) await incoming.play();
     _resumeFade();
   }
 
@@ -284,37 +322,63 @@ final class MediaKitAudioEngine implements CrossfadeAudioEngine {
   Future<void> pause() async {
     _pauseFade();
     await _active.pause();
-    final fading = _fading;
-    if (fading != null) await fading.pause();
+    final incoming = _incoming;
+    if (incoming != null) await incoming.pause();
   }
 
   @override
   Future<void> stop() async {
     _stopFadeTimer();
     await cancelPrepared();
-    await _stopFadingSlot();
+    await _stopIncomingSlot();
     await _active.stop();
   }
 
   @override
   Future<Duration?> seek(Duration position) async {
     _stopFadeTimer();
-    await _active.setGain(_volume, 1.0);
-    await _stopFadingSlot();
+    await _stopIncomingSlot();
+    await _active.setGain(1.0);
     return _active.seek(position);
   }
 
   @override
   Future<void> setVolume(double volume) async {
     _volume = volume;
-    final fade = _fade;
-    if (fade != null) {
-      await _active.setGain(_volume, fade.inGain);
-      final fading = _fading;
-      if (fading != null) await fading.setGain(_volume, fade.outGain);
-    } else {
-      await _active.setGain(_volume, 1.0);
+    await _active.setMasterVolume(_volume);
+    final incoming = _incoming;
+    if (incoming != null) {
+      await incoming.setMasterVolume(_volume);
     }
+  }
+
+  @override
+  Future<void> setEqualizer(EqualizerPrefs prefs) async {
+    if (_disposed) return;
+    _equalizer = prefs;
+    if (_eqCooldown != null) {
+      _eqDirty = true;
+      return;
+    }
+    await _flushEqualizer();
+    if (_disposed) return;
+    _eqCooldown = Timer(_eqThrottle, () {
+      _eqCooldown = null;
+      if (_disposed || !_eqDirty) return;
+      _eqDirty = false;
+      unawaited(_flushEqualizer());
+    });
+  }
+
+  Future<void> _flushEqualizer() async {
+    if (_disposed) return;
+    final spec = _equalizer.buildMpvFilter();
+    if (spec == _appliedFilter) return;
+    _appliedFilter = spec;
+    await Future.wait([
+      _primary.setFilter(spec),
+      if (_secondary != null) _secondary!.setFilter(spec),
+    ]);
   }
 
   @override
@@ -324,12 +388,15 @@ final class MediaKitAudioEngine implements CrossfadeAudioEngine {
     _prepared = null;
     _preparedPath = null;
     _active.cancelPending();
-    _fading?.cancelPending();
+    _incoming?.cancelPending();
+    _incomingSession = null;
   }
 
   @override
   Future<void> dispose() async {
     _disposed = true;
+    _eqCooldown?.cancel();
+    _eqCooldown = null;
     cancelPending();
     await Future.wait([
       _primary.dispose(),
@@ -375,12 +442,15 @@ final class _PlayerSlot {
   Future<void>? _setup;
   int? _session;
   Duration _duration = Duration.zero;
+  Duration _lastPosition = Duration.zero;
   bool _seekable = false;
   double _gain = 1.0;
   double _masterVolume = 1.0;
+  String _filterSpec = '';
   _OpenRequest? _opening;
   Completer<Duration?>? _seeking;
 
+  int? get sessionId => _session;
   bool get isReady => _session != null && _native != null;
 
   void ensurePlayer() {
@@ -431,17 +501,46 @@ final class _PlayerSlot {
     if (Platform.isLinux) {
       await _player.setProperty('audio-client-name', 'Sone');
     }
-    await _applyVolume();
+    await _applyMasterVolume();
+    await _applyGain();
+    await _applyFilter();
     await _player.observeProperty('seeking', _onSeekingChanged);
     await _player.observeProperty('idle-active', (value) async {
       if (value == 'yes' && _session != null) _onError();
     });
   }
 
-  Future<void> _applyVolume() async {
+  Future<void> _applyMasterVolume() async {
     final native = _native;
     if (native == null) return;
-    await native.setVolume((_masterVolume * _gain * 100).clamp(0.0, 100.0));
+    await native.setVolume((_masterVolume * 100).clamp(0.0, 100.0));
+  }
+
+  Future<void> _applyGain() async {
+    final native = _native;
+    if (native == null) return;
+    await native.command([
+      'set',
+      'volume-gain',
+      _gainToDb(_gain).toStringAsFixed(2),
+    ]);
+  }
+
+  static double _gainToDb(double gain) {
+    if (gain <= 0.0001) return -96.0;
+    final db = 20.0 * math.log(gain) / math.ln10;
+    return db.clamp(-96.0, 0.0);
+  }
+
+  Future<void> setFilter(String filterSpec) async {
+    _filterSpec = filterSpec;
+    await _applyFilter();
+  }
+
+  Future<void> _applyFilter() async {
+    final native = _native;
+    if (native == null) return;
+    await native.command(['set', 'af', _filterSpec]);
   }
 
   Future<AudioProgress?> open(
@@ -465,7 +564,9 @@ final class _PlayerSlot {
       if (!identical(_opening, request)) return null;
       await _player.pause();
       if (!identical(_opening, request)) return null;
-      await _applyVolume();
+      await _applyMasterVolume();
+      if (!identical(_opening, request)) return null;
+      await _applyGain();
       if (!identical(_opening, request)) return null;
       request.path = path;
       // Pass an absolute filename as a single libmpv command argument instead
@@ -489,21 +590,22 @@ final class _PlayerSlot {
       }
       _session = session;
       _duration = duration ?? Duration.zero;
+      _lastPosition = position ?? Duration.zero;
       _seekable = seekable;
-      return AudioProgress(
-        session,
-        position ?? Duration.zero,
-        _duration,
-        seekable,
-      );
+      return AudioProgress(session, _lastPosition, _duration, seekable);
     } finally {
       if (identical(_opening, request)) _opening = null;
     }
   }
 
-  AudioProgress promotePrepared(int nextSession) {
+  void assignSession(int nextSession) {
     _session = nextSession;
-    return AudioProgress(nextSession, Duration.zero, _duration, _seekable);
+    _lastPosition = Duration.zero;
+  }
+
+  AudioProgress promoteActive(int nextSession) {
+    _session = nextSession;
+    return AudioProgress(nextSession, _lastPosition, _duration, _seekable);
   }
 
   Future<void> _onSeekingChanged(String value) async {
@@ -545,6 +647,7 @@ final class _PlayerSlot {
     final session = _session;
     if (session == null || _seeking != null) return;
     final state = _player.state;
+    _lastPosition = state.position;
     onProgress(this, session, state.position, state.duration, _seekable);
   }
 
@@ -571,6 +674,8 @@ final class _PlayerSlot {
   Future<void> stop() async {
     _session = null;
     _duration = Duration.zero;
+    _lastPosition = Duration.zero;
+    _gain = 1.0;
     await _native?.stop();
   }
 
@@ -591,10 +696,14 @@ final class _PlayerSlot {
     }
   }
 
-  Future<void> setGain(double masterVolume, double gain) async {
+  Future<void> setMasterVolume(double masterVolume) async {
     _masterVolume = masterVolume;
+    await _applyMasterVolume();
+  }
+
+  Future<void> setGain(double gain) async {
     _gain = gain;
-    await _applyVolume();
+    await _applyGain();
   }
 
   void cancelPending() {

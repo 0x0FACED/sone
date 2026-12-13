@@ -5,10 +5,12 @@ import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 
 import '../../l10n/generated/app_localizations.dart';
+import '../equalizer.dart';
 import '../playback.dart' as playback show RepeatMode;
 import 'artwork.dart';
 import 'components.dart';
 import 'design.dart';
+import 'equalizer_sheet.dart';
 import 'model.dart';
 import 'track_editor_sheet.dart';
 
@@ -84,6 +86,18 @@ final class DesktopPlayerBar extends StatelessWidget {
                       mainAxisAlignment: MainAxisAlignment.end,
                       spacing: SoneSpace.xs,
                       children: [
+                        ValueListenableBuilder<EqualizerPrefs>(
+                          valueListenable: model.equalizer,
+                          builder: (context, eq, _) => SoneIconButton(
+                            key: const ValueKey('desktop-eq-button'),
+                            icon: Icons.equalizer_rounded,
+                            tooltip: l10n.equalizerTitle,
+                            selected: eq.enabled,
+                            onPressed: () =>
+                                unawaited(showEqualizerSheet(context, model)),
+                            size: 36,
+                          ),
+                        ),
                         SoneIconButton(
                           icon: Icons.queue_music_rounded,
                           tooltip: queueVisible
@@ -537,6 +551,50 @@ final class _NowPlayingPageState extends State<NowPlayingPage> {
                   color: SonePalette.muted,
                 ),
               ],
+            ),
+          ),
+        ),
+        const SizedBox(height: SoneSpace.sm),
+        ValueListenableBuilder<EqualizerPrefs>(
+          valueListenable: model.equalizer,
+          builder: (context, eq, _) => SoneTapCard(
+            key: const ValueKey('phone-eq-button'),
+            onTap: () => unawaited(showEqualizerSheet(context, model)),
+            color: SonePalette.surface,
+            radius: SoneRadius.panel,
+            pressedScale: 0.98,
+            border: Border.all(color: SonePalette.border),
+            child: Padding(
+              padding: const EdgeInsets.all(SoneSpace.md),
+              child: Row(
+                spacing: SoneSpace.md,
+                children: [
+                  Icon(
+                    Icons.equalizer_rounded,
+                    color: eq.enabled
+                        ? SonePalette.of(context).accent
+                        : SonePalette.foreground,
+                  ),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(l10n.equalizerTitle),
+                        Text(
+                          equalizerStatusLabel(l10n, eq),
+                          style: SoneType.caption,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ],
+                    ),
+                  ),
+                  const Icon(
+                    Icons.chevron_right_rounded,
+                    color: SonePalette.muted,
+                  ),
+                ],
+              ),
             ),
           ),
         ),

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math';
 
+import 'equalizer.dart';
 import 'library.dart';
 
 enum PlaybackStatus { stopped, paused, playing }
@@ -85,6 +86,15 @@ final class AudioFailed extends AudioEvent {
   const AudioFailed(super.session);
 }
 
+/// Emitted by [CrossfadeAudioEngine] when the outgoing track finishes fading
+/// and the incoming track [nextSession] becomes the active playback track.
+final class AudioCrossfadeCompleted extends AudioEvent {
+  const AudioCrossfadeCompleted(super.session, this.nextSession, this.progress);
+
+  final int nextSession;
+  final AudioProgress progress;
+}
+
 abstract interface class AudioEngine {
   Stream<AudioEvent> get events;
 
@@ -113,16 +123,23 @@ abstract interface class CrossfadeAudioEngine implements AudioEngine {
   /// Stops any unused pre-opened secondary track.
   Future<void> cancelPrepared();
 
-  /// Transitions the currently playing track into a fade-out and starts
-  /// [localPath] for [nextSession] over [duration]. Returns null if canceled.
-  Future<AudioProgress?> crossfadeTo(
+  /// Starts fading out the currently playing track while fading in
+  /// [localPath] for [nextSession] over [duration]. Keeps the current track
+  /// active until it finishes, then emits [AudioCrossfadeCompleted].
+  /// Returns false if canceled before the overlap starts.
+  Future<bool> startCrossfade(
     String localPath,
     int nextSession,
     Duration duration,
   );
 
-  /// Stops any outgoing fade-out and prepared track, snapping active gain to 1.
+  /// Stops any incoming crossfade or prepared track, snapping active gain to 1.
   Future<void> cancelCrossfade();
+}
+
+/// Optional audio engine capability for live equalizer filtering.
+abstract interface class EqualizerAudioEngine implements AudioEngine {
+  Future<void> setEqualizer(EqualizerPrefs prefs);
 }
 
 /// System audio focus, when required by the platform. Interruption events only
@@ -170,7 +187,9 @@ final class PlaybackController {
   int _pauseGeneration = 0;
   PlaybackStatus _intent = PlaybackStatus.stopped;
   Duration _crossfadeDuration = Duration.zero;
+  EqualizerPrefs _equalizer = EqualizerPrefs();
   _CrossfadePrep? _crossfadePrep;
+  _CrossfadeTarget? _crossfadeTarget;
   int? _crossfadeBlockedSession;
   bool _crossfadeInFlight = false;
   Future<void> _tail = Future<void>.value();
@@ -193,6 +212,17 @@ final class PlaybackController {
     if (clamped == _crossfadeDuration) return;
     _crossfadeDuration = clamped;
     _cancelCrossfadePrep(cancelActiveFade: clamped == Duration.zero);
+  }
+
+  EqualizerPrefs get equalizer => _equalizer;
+
+  void setEqualizer(EqualizerPrefs prefs) {
+    if (_disposed || prefs == _equalizer) return;
+    _equalizer = prefs;
+    final engine = _engine;
+    if (engine is EqualizerAudioEngine) {
+      unawaited(engine.setEqualizer(prefs));
+    }
   }
 
   Future<void> setQueue(
@@ -510,6 +540,7 @@ final class PlaybackController {
     _loading = null;
     _queueVersion++;
     _crossfadePrep = null;
+    _crossfadeTarget = null;
     _crossfadeBlockedSession = null;
     _crossfadeInFlight = false;
     _engine.cancelPending();
@@ -693,6 +724,7 @@ final class PlaybackController {
         );
       }
       if (!_isCurrent(session) || actual == null) return;
+      _crossfadeTarget = null;
       _publish(position: actual);
       _seeked.add(state.position);
       if (_crossfadePrep case final prep? when prep.session == session) {
@@ -723,18 +755,22 @@ final class PlaybackController {
 
   void _cancelCrossfadePrep({bool cancelActiveFade = false}) {
     final prep = _crossfadePrep;
+    final hadTarget = _crossfadeTarget != null;
     final wasPrepared = prep?.enginePrepared ?? false;
     _crossfadePrep = null;
+    _crossfadeTarget = null;
     _crossfadeBlockedSession = null;
-    if (!cancelActiveFade && !wasPrepared) return;
+    if (!cancelActiveFade && !hadTarget && !wasPrepared) return;
     final engine = _engine;
     if (engine is! CrossfadeAudioEngine) return;
-    if (cancelActiveFade) {
+    if (cancelActiveFade || hadTarget) {
       unawaited(_serialize(engine.cancelCrossfade));
     } else {
       unawaited(
         _serialize(() async {
-          if (_crossfadePrep == null) await engine.cancelPrepared();
+          if (_crossfadePrep == null && _crossfadeTarget == null) {
+            await engine.cancelPrepared();
+          }
         }),
       );
     }
@@ -748,7 +784,11 @@ final class PlaybackController {
     final engine = _engine;
     if (engine is! CrossfadeAudioEngine) return;
     if (_crossfadeDuration <= Duration.zero) return;
-    if (_crossfadeInFlight || _crossfadeBlockedSession == session) return;
+    if (_crossfadeInFlight ||
+        _crossfadeTarget != null ||
+        _crossfadeBlockedSession == session) {
+      return;
+    }
     if (_intent != PlaybackStatus.playing ||
         state.status != PlaybackStatus.playing) {
       return;
@@ -887,9 +927,9 @@ final class PlaybackController {
             ? remaining
             : _crossfadeDuration;
         final nextSession = ++_sessionCounter;
-        final AudioProgress? progress;
+        final bool started;
         try {
-          progress = await engine.crossfadeTo(
+          started = await engine.startCrossfade(
             prep.path!,
             nextSession,
             fadeDuration,
@@ -901,34 +941,20 @@ final class PlaybackController {
           }
           return;
         }
-        if (progress == null || !_isCurrent(session)) return;
+        if (!started || !_isCurrent(session)) return;
+        if (!_canStart(session, generation)) {
+          await engine.cancelCrossfade();
+          return;
+        }
 
-        _session = nextSession;
-        _index = prep.targetIndex;
-        _opened = true;
-        _queueVersion++;
         _crossfadePrep = null;
         _crossfadeBlockedSession = null;
-
-        final nextTrack = prep.target.track;
-        final nextDuration = progress.duration > Duration.zero
-            ? progress.duration
-            : nextTrack.duration;
-        final canContinue = _canStart(nextSession, generation);
-        _publish(
-          replaceTrack: true,
-          track: nextTrack,
-          status: canContinue ? PlaybackStatus.playing : PlaybackStatus.paused,
-          position: progress.position,
-          duration: nextDuration,
-          upcoming: _upcoming(),
-          isLoading: false,
-          canSeek: progress.canSeek,
-          clearError: true,
+        _crossfadeTarget = _CrossfadeTarget(
+          session: session,
+          nextSession: nextSession,
+          index: prep.targetIndex,
+          target: prep.target,
         );
-        if (!canContinue) {
-          await engine.pause();
-        }
       });
     } finally {
       _crossfadeInFlight = false;
@@ -945,6 +971,38 @@ final class PlaybackController {
           canSeek: canSeek,
         );
         _maybeCrossfade(event.session, position, duration);
+      case AudioCrossfadeCompleted(:final nextSession, :final progress):
+        final target = _crossfadeTarget;
+        if (target == null ||
+            target.session != event.session ||
+            target.nextSession != nextSession) {
+          return;
+        }
+        _session = nextSession;
+        _index = target.index;
+        _opened = true;
+        _queueVersion++;
+        _crossfadePrep = null;
+        _crossfadeTarget = null;
+        _crossfadeBlockedSession = null;
+
+        final nextTrack = target.target.track;
+        final nextDuration = progress.duration > Duration.zero
+            ? progress.duration
+            : nextTrack.duration;
+        _publish(
+          replaceTrack: true,
+          track: nextTrack,
+          status: _intent == PlaybackStatus.playing
+              ? PlaybackStatus.playing
+              : PlaybackStatus.paused,
+          position: progress.position,
+          duration: nextDuration,
+          upcoming: _upcoming(),
+          isLoading: false,
+          canSeek: progress.canSeek,
+          clearError: true,
+        );
       case AudioEnded():
         if (_intent == PlaybackStatus.playing) {
           final repeat = state.repeat;
@@ -1102,4 +1160,18 @@ final class _CrossfadePrep {
   String? path;
   bool enginePrepared = false;
   bool failed = false;
+}
+
+final class _CrossfadeTarget {
+  const _CrossfadeTarget({
+    required this.session,
+    required this.nextSession,
+    required this.index,
+    required this.target,
+  });
+
+  final int session;
+  final int nextSession;
+  final int index;
+  final PlayableTrack target;
 }

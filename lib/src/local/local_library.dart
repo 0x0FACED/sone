@@ -11,6 +11,7 @@ import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:sqlite3/sqlite3.dart';
 
+import '../equalizer.dart';
 import '../library.dart';
 import 'audio_metadata.dart';
 import 'duplicate_detector.dart';
@@ -601,6 +602,7 @@ final class LocalLibraryController extends ChangeNotifier
   AmbientArtworkPrefs _ambientArtworkPrefs = const AmbientArtworkPrefs();
   AccentPrefs _accentPrefs = const AccentPrefs();
   CrossfadePrefs _crossfadePrefs = const CrossfadePrefs();
+  EqualizerPrefs _equalizerPrefs = EqualizerPrefs();
   String? _error;
   int _generation = 0;
   int _artworkRevision = 0;
@@ -624,6 +626,7 @@ final class LocalLibraryController extends ChangeNotifier
   AmbientArtworkPrefs get ambientArtworkPrefs => _ambientArtworkPrefs;
   AccentPrefs get accentPrefs => _accentPrefs;
   CrossfadePrefs get crossfadePrefs => _crossfadePrefs;
+  EqualizerPrefs get equalizerPrefs => _equalizerPrefs;
   @override
   int get artworkRevision => _artworkRevision;
 
@@ -953,6 +956,12 @@ final class LocalLibraryController extends ChangeNotifier
         crossfadeRows.first['value'] as String,
       );
     }
+    final eqRows = _db.select(
+      "SELECT value FROM local_meta WHERE key = 'equalizer'",
+    );
+    if (eqRows.isNotEmpty) {
+      _equalizerPrefs = EqualizerPrefs.decode(eqRows.first['value'] as String);
+    }
     _knownEmbeddedArt.clear();
     final embeddedRows = _db.select(
       'SELECT path, has_embedded FROM local_embedded_art',
@@ -1025,6 +1034,16 @@ final class LocalLibraryController extends ChangeNotifier
     _db.execute(
       "INSERT OR REPLACE INTO local_meta (key, value) VALUES ('crossfade', ?)",
       [normalized.encode()],
+    );
+    notifyListeners();
+  }
+
+  Future<void> setEqualizerPrefs(EqualizerPrefs prefs) async {
+    if (_disposed || _equalizerPrefs == prefs) return;
+    _equalizerPrefs = prefs;
+    _db.execute(
+      "INSERT OR REPLACE INTO local_meta (key, value) VALUES ('equalizer', ?)",
+      [prefs.encode()],
     );
     notifyListeners();
   }

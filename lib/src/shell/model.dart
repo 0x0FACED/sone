@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart' show Locale;
 
 import '../artist_parser.dart';
+import '../equalizer.dart';
 import '../library.dart';
 import '../local/local_library.dart';
 import '../playback.dart';
@@ -98,12 +99,14 @@ final class ShellController extends ChangeNotifier {
     AmbientArtworkPrefs? ambientArtworkOverride,
     AccentPrefs? accentOverride,
     CrossfadePrefs? crossfadeOverride,
+    EqualizerPrefs? equalizerOverride,
   }) : _playback = playback,
        _localLibrary = localLibrary,
        _session = session,
        _ambientArtworkOverride = ambientArtworkOverride,
        _accentOverride = accentOverride,
        _crossfadeOverride = crossfadeOverride,
+       _equalizerOverride = equalizerOverride,
        _tracks = demo ? _demoTracks() : const [],
        _state = playback.state {
     ambientArtwork.value =
@@ -117,6 +120,9 @@ final class ShellController extends ChangeNotifier {
         localLibrary?.crossfadePrefs ??
         const CrossfadePrefs();
     _playback.setCrossfade(crossfade.value.duration);
+    equalizer.value =
+        equalizerOverride ?? localLibrary?.equalizerPrefs ?? EqualizerPrefs();
+    _playback.setEqualizer(equalizer.value);
     if (demo) {
       _sources = _demoSources;
       for (final index in [2, 4, 7]) {
@@ -145,6 +151,7 @@ final class ShellController extends ChangeNotifier {
   final AmbientArtworkPrefs? _ambientArtworkOverride;
   final AccentPrefs? _accentOverride;
   final CrossfadePrefs? _crossfadeOverride;
+  final EqualizerPrefs? _equalizerOverride;
   final bool demo;
   late final StreamSubscription<PlaybackSnapshot> _playbackChanges;
   PlaybackSnapshot _state;
@@ -185,6 +192,8 @@ final class ShellController extends ChangeNotifier {
   );
   final accent = ValueNotifier<AccentPrefs>(const AccentPrefs());
   final crossfade = ValueNotifier<CrossfadePrefs>(const CrossfadePrefs());
+  final equalizer = ValueNotifier<EqualizerPrefs>(EqualizerPrefs());
+  Timer? _eqSaveTimer;
 
   bool get isPlaying => _state.status == PlaybackStatus.playing;
   bool get isLoading => _state.isLoading;
@@ -570,6 +579,55 @@ final class ShellController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void _updateEqualizer(EqualizerPrefs next, {bool persistImmediately = true}) {
+    if (equalizer.value == next) return;
+    equalizer.value = next;
+    _playback.setEqualizer(next);
+    if (_equalizerOverride == null) {
+      if (persistImmediately) {
+        _eqSaveTimer?.cancel();
+        _eqSaveTimer = null;
+        unawaited(_localLibrary?.setEqualizerPrefs(next));
+      } else {
+        _eqSaveTimer?.cancel();
+        _eqSaveTimer = Timer(const Duration(milliseconds: 280), () {
+          _eqSaveTimer = null;
+          if (_disposed) return;
+          unawaited(_localLibrary?.setEqualizerPrefs(equalizer.value));
+        });
+      }
+    }
+  }
+
+  void setEqualizerEnabled(bool enabled) =>
+      _updateEqualizer(equalizer.value.setEnabled(enabled));
+
+  void setEqualizerBand(int index, double db) => _updateEqualizer(
+    equalizer.value.withBand(index, db),
+    persistImmediately: false,
+  );
+
+  void setEqualizerFiveBand(int group, double db) => _updateEqualizer(
+    equalizer.value.withFiveBand(group, db),
+    persistImmediately: false,
+  );
+
+  void setEqualizerPreamp(double db) => _updateEqualizer(
+    equalizer.value.withPreamp(db),
+    persistImmediately: false,
+  );
+
+  void selectEqualizerPreset(String id) =>
+      _updateEqualizer(equalizer.value.selectPreset(id));
+
+  void saveCustomEqualizerPreset(String name) =>
+      _updateEqualizer(equalizer.value.saveCustomPreset(name));
+
+  void deleteCustomEqualizerPreset(String id) =>
+      _updateEqualizer(equalizer.value.deleteCustomPreset(id));
+
+  void resetEqualizer() => _updateEqualizer(equalizer.value.reset());
+
   bool isLocalSource(String source) => source.startsWith('local:');
 
   LocalFolder? localFolderForSource(String source) {
@@ -904,6 +962,13 @@ final class ShellController extends ChangeNotifier {
       crossfade.value = local.crossfadePrefs;
       _playback.setCrossfade(crossfade.value.duration);
     }
+    if (local != null &&
+        _equalizerOverride == null &&
+        _eqSaveTimer == null &&
+        equalizer.value != local.equalizerPrefs) {
+      equalizer.value = local.equalizerPrefs;
+      _playback.setEqualizer(equalizer.value);
+    }
     final session = _session;
     final ready = session != null && session.stage == SessionStage.ready;
     final sessionReset = !ready && _sessionReady;
@@ -1134,6 +1199,13 @@ final class ShellController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    if (_eqSaveTimer != null) {
+      _eqSaveTimer!.cancel();
+      _eqSaveTimer = null;
+      if (_equalizerOverride == null) {
+        unawaited(_localLibrary?.setEqualizerPrefs(equalizer.value));
+      }
+    }
     _localLibrary?.removeListener(_onLibraryChanged);
     _session?.removeListener(_onLibraryChanged);
     _playbackChanges.cancel().ignore();
@@ -1142,6 +1214,7 @@ final class ShellController extends ChangeNotifier {
     ambientArtwork.dispose();
     accent.dispose();
     crossfade.dispose();
+    equalizer.dispose();
     super.dispose();
   }
 }

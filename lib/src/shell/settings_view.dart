@@ -12,6 +12,7 @@ import '../update/update_controller.dart';
 import 'components.dart';
 import 'connection_view.dart';
 import 'design.dart';
+import 'equalizer_sheet.dart';
 import 'local_sources_view.dart';
 import 'model.dart';
 import 'transfer_dialog.dart';
@@ -67,6 +68,7 @@ final class _SettingsViewState extends State<SettingsView> {
       model.ambientArtwork,
       model.accent,
       model.crossfade,
+      model.equalizer,
       ?widget.localLibrary,
       ?widget.session,
     ];
@@ -98,6 +100,7 @@ final class _SettingsViewState extends State<SettingsView> {
     final ambient = model.ambientArtwork.value;
     final accentPrefs = model.accent.value;
     final crossfadePrefs = model.crossfade.value;
+    final eqPrefs = model.equalizer.value;
 
     final bottomPad = pad + (compact && model.miniPlayerVisible ? 92.0 : 0.0);
 
@@ -223,6 +226,14 @@ final class _SettingsViewState extends State<SettingsView> {
                   seconds: crossfadePrefs.clampedDurationSeconds,
                   onChanged: (seconds) =>
                       model.setCrossfade(durationSeconds: seconds),
+                ),
+                _NavigationRow(
+                  key: const ValueKey('settings-eq-row'),
+                  icon: Icons.equalizer_rounded,
+                  accentIcon: eqPrefs.enabled,
+                  title: l10n.equalizerTitle,
+                  subtitle: equalizerStatusLabel(l10n, eqPrefs),
+                  onTap: () => unawaited(showEqualizerSheet(context, model)),
                 ),
               ],
             ),
@@ -566,6 +577,7 @@ final class _NavigationRow extends StatefulWidget {
     required this.onTap,
     this.subtitle,
     this.accentIcon = false,
+    super.key,
   });
 
   final IconData icon;
