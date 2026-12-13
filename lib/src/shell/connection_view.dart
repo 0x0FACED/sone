@@ -330,26 +330,27 @@ final class _AuthEntryState extends State<_AuthEntry> {
                 SelectableText(destination, style: SoneType.metadata),
             ],
           ),
-        TextField(
-          controller: _controller,
-          autofocus: true,
-          keyboardType: keyboard,
-          textInputAction: TextInputAction.done,
-          onSubmitted: (_) => _submit(),
-          obscureText: obscured,
-          autofillHints: null,
-          autocorrect: false,
-          enableSuggestions: false,
-          enableIMEPersonalizedLearning: false,
-          decoration: InputDecoration(
-            labelText: label,
-            contentPadding: const EdgeInsets.all(SoneSpace.md),
-            errorText: !prompt.rejected
-                ? null
-                : enteringCredentials
-                ? l10n.invalidCredentials
-                : l10n.invalidTelegramInput,
-            errorMaxLines: 3,
+        SoneFieldGroup(
+          label: label,
+          child: TextField(
+            controller: _controller,
+            autofocus: true,
+            keyboardType: keyboard,
+            textInputAction: TextInputAction.done,
+            onSubmitted: (_) => _submit(),
+            obscureText: obscured,
+            autofillHints: null,
+            autocorrect: false,
+            enableSuggestions: false,
+            enableIMEPersonalizedLearning: false,
+            decoration: InputDecoration(
+              errorText: !prompt.rejected
+                  ? null
+                  : enteringCredentials
+                  ? l10n.invalidCredentials
+                  : l10n.invalidTelegramInput,
+              errorMaxLines: 3,
+            ),
           ),
         ),
         if (prompt.errorCode case final code? when prompt.rejected)

@@ -802,22 +802,13 @@ final class _PlaylistNameDialogState extends State<_PlaylistNameDialog> {
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
     return AlertDialog(
-      backgroundColor: SonePalette.surface,
       title: Text(widget.title, style: SoneType.sectionTitle),
       content: TextField(
         controller: _controller,
         autofocus: true,
         textInputAction: TextInputAction.done,
         onSubmitted: (_) => _submit(),
-        decoration: InputDecoration(
-          hintText: l10n.playlistNameHint,
-          filled: true,
-          fillColor: SonePalette.elevated,
-          border: const OutlineInputBorder(
-            borderRadius: BorderRadius.all(Radius.circular(SoneRadius.control)),
-            borderSide: BorderSide(color: SonePalette.border),
-          ),
-        ),
+        decoration: InputDecoration(hintText: l10n.playlistNameHint),
       ),
       actions: [
         TextButton(

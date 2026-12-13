@@ -304,13 +304,19 @@ final class SoneSearchField extends StatelessWidget {
   final ValueChanged<String> onChanged;
   final bool floating;
 
+  static final _searchBorder = OutlineInputBorder(
+    borderRadius: const BorderRadius.all(Radius.circular(SoneRadius.control)),
+    borderSide: BorderSide(color: SonePalette.border.withValues(alpha: 0.55)),
+  );
+
   static final _floatingBorder = OutlineInputBorder(
     borderRadius: const BorderRadius.all(Radius.circular(26)),
-    borderSide: const BorderSide(color: SonePalette.border),
+    borderSide: BorderSide(color: SonePalette.border.withValues(alpha: 0.72)),
   );
 
   @override
   Widget build(BuildContext context) {
+    final accent = SonePalette.of(context).accent;
     final field = Semantics(
       label: label,
       child: TextField(
@@ -320,16 +326,25 @@ final class SoneSearchField extends StatelessWidget {
         onChanged: onChanged,
         onSubmitted: (_) => focusNode?.unfocus(),
         onTapOutside: (_) => focusNode?.unfocus(),
+        style: SoneType.body,
         decoration: InputDecoration(
           hintText: hint,
-          prefixIcon: const Icon(Icons.search_rounded, size: 21),
-          enabledBorder: floating ? _floatingBorder : null,
-          focusedBorder: floating
-              ? _floatingBorder.copyWith(
-                  borderSide: BorderSide(color: SonePalette.of(context).accent),
-                )
-              : null,
-          fillColor: floating ? SonePalette.elevated : null,
+          isDense: true,
+          contentPadding: const EdgeInsets.symmetric(
+            horizontal: 14,
+            vertical: 11,
+          ),
+          prefixIcon: const Icon(Icons.search_rounded, size: 19),
+          prefixIconConstraints: const BoxConstraints(
+            minWidth: 40,
+            minHeight: 38,
+          ),
+          border: floating ? _floatingBorder : _searchBorder,
+          enabledBorder: floating ? _floatingBorder : _searchBorder,
+          focusedBorder: (floating ? _floatingBorder : _searchBorder).copyWith(
+            borderSide: BorderSide(color: accent.withValues(alpha: 0.85)),
+          ),
+          fillColor: floating ? SonePalette.elevated : SonePalette.surface,
           suffixIcon: ValueListenableBuilder<TextEditingValue>(
             valueListenable: controller,
             builder: (context, value, _) => value.text.isEmpty
@@ -362,6 +377,35 @@ final class SoneSearchField extends StatelessWidget {
         ],
       ),
       child: field,
+    );
+  }
+}
+
+final class SoneFieldGroup extends StatelessWidget {
+  const SoneFieldGroup({required this.label, required this.child, super.key});
+
+  final String label;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 2),
+          child: Text(
+            label,
+            style: SoneType.caption.copyWith(
+              color: SonePalette.muted,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+        ),
+        const SizedBox(height: 6),
+        child,
+      ],
     );
   }
 }
@@ -426,14 +470,14 @@ final class _SoneFilterButtonState extends State<SoneFilterButton> {
             foregroundColor: widget.selected
                 ? colors.onPrimary
                 : colors.onSurfaceVariant,
-            minimumSize: Size(0, widget.compact ? 44 : 34),
+            minimumSize: Size(0, widget.compact ? 38 : 34),
             padding: EdgeInsets.symmetric(
-              horizontal: widget.compact ? SoneSpace.md : SoneSpace.lg,
+              horizontal: widget.compact ? 9 : SoneSpace.lg,
             ),
             tapTargetSize: MaterialTapTargetSize.shrinkWrap,
             visualDensity: VisualDensity.standard,
             textStyle: theme.textTheme.labelLarge?.merge(
-              SoneType.title.copyWith(fontSize: 13),
+              SoneType.title.copyWith(fontSize: widget.compact ? 12.5 : 13),
             ),
             shape: const RoundedRectangleBorder(
               borderRadius: BorderRadius.all(

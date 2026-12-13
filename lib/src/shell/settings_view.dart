@@ -390,7 +390,9 @@ final class _SettingsViewState extends State<SettingsView> {
             ),
             _SettingsGroup(
               title: l10n.aboutApp,
-              children: [_AboutSectionBody(updates: widget.updates)],
+              children: [
+                _AboutSectionBody(updates: widget.updates, compact: compact),
+              ],
             ),
           ],
         ),
@@ -434,16 +436,15 @@ final class _SettingsGroup extends StatelessWidget {
         DecoratedBox(
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(SoneRadius.panel),
-            border: Border.all(color: SonePalette.border),
+            border: Border.all(
+              color: SonePalette.border.withValues(alpha: 0.72),
+            ),
           ),
-          child: Padding(
-            padding: const EdgeInsets.all(1),
-            child: SoneSurface(
-              radius: SoneRadius.panel - 1,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: visible,
-              ),
+          child: SoneSurface(
+            radius: SoneRadius.panel,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: visible,
             ),
           ),
         ),
@@ -481,33 +482,28 @@ final class _LeadingIconBadge extends StatelessWidget {
       clipBehavior: Clip.none,
       children: [
         Container(
-          width: 34,
-          height: 34,
-          decoration: BoxDecoration(
-            color: accent
-                ? palette.accent.withValues(alpha: 0.14)
-                : SonePalette.elevated,
-            borderRadius: BorderRadius.circular(SoneRadius.control),
-            border: Border.all(
-              color: accent
-                  ? palette.accent.withValues(alpha: 0.28)
-                  : SonePalette.border.withValues(alpha: 0.7),
-            ),
-          ),
+          width: 30,
+          height: 30,
+          decoration: accent
+              ? BoxDecoration(
+                  color: palette.accent.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(SoneRadius.control),
+                )
+              : null,
           alignment: Alignment.center,
           child: Icon(
             icon,
-            size: 18,
+            size: 20,
             color: accent ? palette.accent : SonePalette.muted,
           ),
         ),
         if (dotColor != null)
           Positioned(
-            right: -2,
-            top: -2,
+            right: -1,
+            top: -1,
             child: Container(
-              width: 9,
-              height: 9,
+              width: 8,
+              height: 8,
               decoration: BoxDecoration(
                 color: dotColor,
                 shape: BoxShape.circle,
@@ -972,7 +968,7 @@ final class _ActionChipButtonState extends State<_ActionChipButton> {
         onPressed: widget.onPressed,
         statesController: _states,
         icon: displayIcon,
-        label: Text(widget.label),
+        label: Text(widget.label, maxLines: 1, overflow: TextOverflow.ellipsis),
         style: TextButton.styleFrom(
           backgroundColor: bg,
           foregroundColor: fg,
@@ -1220,9 +1216,10 @@ final class _SegmentOptionState extends State<_SegmentOption> {
 }
 
 final class _AboutSectionBody extends StatelessWidget {
-  const _AboutSectionBody({required this.updates});
+  const _AboutSectionBody({required this.updates, required this.compact});
 
   final UpdateController? updates;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
@@ -1326,41 +1323,80 @@ final class _AboutSectionBody extends StatelessWidget {
           ),
         ],
         const _HairlineDivider(),
-        _ActionStrip(
-          children: [
-            if (status == UpdateStatus.available &&
-                updates.supportsAndroidInstall &&
-                release?.androidApk != null)
-              _ActionChipButton(
-                icon: Icons.download_outlined,
-                label: l10n.updateDownload,
-                accent: true,
-                onPressed: updates.download,
-              ),
-            if (status == UpdateStatus.ready)
-              _ActionChipButton(
-                icon: Icons.install_mobile_outlined,
-                label: l10n.updateInstall,
-                accent: true,
-                onPressed: updates.install,
-              ),
-            if (release != null && !updates.busy)
-              _ActionChipButton(
-                icon: Icons.open_in_new,
-                label: l10n.updateOpenRelease,
-                onPressed: updates.openRelease,
-              ),
-            _ActionChipButton(
-              icon: Icons.refresh_rounded,
-              label: status == UpdateStatus.checkFailed
-                  ? l10n.updateRetry
-                  : l10n.updateCheck,
-              spinning: status == UpdateStatus.checking,
-              onPressed: updates.busy ? null : updates.check,
-            ),
-          ],
-        ),
+        _buildActions(context, updates, status, release),
       ],
+    );
+  }
+
+  Widget _buildActions(
+    BuildContext context,
+    UpdateController updates,
+    UpdateStatus status,
+    GitHubRelease? release,
+  ) {
+    final l10n = AppLocalizations.of(context);
+    final Widget? primary;
+    if (status == UpdateStatus.available &&
+        updates.supportsAndroidInstall &&
+        release?.androidApk != null) {
+      primary = _ActionChipButton(
+        icon: Icons.download_outlined,
+        label: l10n.updateDownload,
+        accent: true,
+        onPressed: updates.download,
+      );
+    } else if (status == UpdateStatus.ready) {
+      primary = _ActionChipButton(
+        icon: Icons.install_mobile_outlined,
+        label: l10n.updateInstall,
+        accent: true,
+        onPressed: updates.install,
+      );
+    } else {
+      primary = null;
+    }
+
+    final secondary = <Widget>[
+      if (release != null && !updates.busy)
+        _ActionChipButton(
+          icon: Icons.open_in_new,
+          label: l10n.updateOpenRelease,
+          onPressed: updates.openRelease,
+        ),
+      if (status != UpdateStatus.ready)
+        _ActionChipButton(
+          icon: Icons.refresh_rounded,
+          label: status == UpdateStatus.checkFailed
+              ? l10n.updateRetry
+              : l10n.updateCheck,
+          spinning: status == UpdateStatus.checking,
+          onPressed: updates.busy ? null : updates.check,
+        ),
+    ];
+
+    if (!compact) {
+      return _ActionStrip(children: [?primary, ...secondary]);
+    }
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(
+        horizontal: SoneSpace.lg,
+        vertical: SoneSpace.md,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: SoneSpace.sm,
+        children: [
+          if (primary != null) SizedBox(width: double.infinity, child: primary),
+          if (secondary.isNotEmpty)
+            Row(
+              spacing: SoneSpace.sm,
+              children: [
+                for (final button in secondary) Expanded(child: button),
+              ],
+            ),
+        ],
+      ),
     );
   }
 }

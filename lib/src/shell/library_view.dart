@@ -1561,24 +1561,26 @@ class _CollectionTabs extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
-    return Wrap(
-      spacing: SoneSpace.sm,
-      runSpacing: SoneSpace.xs,
-      children: [
-        for (final option in CollectionMode.values)
-          if (option != CollectionMode.playlists || showPlaylists)
-            SoneFilterButton(
-              label: switch (option) {
-                CollectionMode.tracks => l10n.tracks,
-                CollectionMode.albums => l10n.albums,
-                CollectionMode.artists => l10n.artists,
-                CollectionMode.playlists => l10n.playlistsTab,
-              },
-              selected: mode == option,
-              compact: compact,
-              onPressed: () => onChanged(option),
-            ),
-      ],
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      child: Row(
+        spacing: compact ? 5 : SoneSpace.sm,
+        children: [
+          for (final option in CollectionMode.values)
+            if (option != CollectionMode.playlists || showPlaylists)
+              SoneFilterButton(
+                label: switch (option) {
+                  CollectionMode.tracks => l10n.tracks,
+                  CollectionMode.albums => l10n.albums,
+                  CollectionMode.artists => l10n.artists,
+                  CollectionMode.playlists => l10n.playlistsTab,
+                },
+                selected: mode == option,
+                compact: compact,
+                onPressed: () => onChanged(option),
+              ),
+        ],
+      ),
     );
   }
 }

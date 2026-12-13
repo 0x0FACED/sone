@@ -17,6 +17,8 @@ import 'package:sone/src/shell/model.dart';
 import 'package:sone/src/shell/settings_view.dart';
 import 'package:sone/src/shell/transfer_dialog.dart';
 import 'package:sone/src/transfer/lan_transfer.dart';
+import 'package:sone/src/update/github_release.dart';
+import 'package:sone/src/update/update_controller.dart';
 
 Future<String?> _loadVisualFonts() async {
   const candidates = [
@@ -44,12 +46,23 @@ Future<String?> _loadVisualFonts() async {
     await loader.load();
   }
 
-  final dartBin = File(Platform.resolvedExecutable);
-  final cacheDir = dartBin.parent.parent.parent;
-  final iconFont = File(
-    '${cacheDir.path}/artifacts/material_fonts/MaterialIcons-Regular.otf',
-  );
-  if (iconFont.existsSync()) {
+  var dir = File(Platform.resolvedExecutable).parent;
+  File? iconFont;
+  for (var i = 0; i < 6; i++) {
+    for (final rel in const [
+      'material_fonts/MaterialIcons-Regular.otf',
+      'artifacts/material_fonts/MaterialIcons-Regular.otf',
+    ]) {
+      final candidate = File('${dir.path}/$rel');
+      if (candidate.existsSync()) {
+        iconFont = candidate;
+        break;
+      }
+    }
+    if (iconFont != null) break;
+    dir = dir.parent;
+  }
+  if (iconFont != null) {
     final iconLoader = FontLoader('MaterialIcons');
     iconLoader.addFont(
       Future.value(ByteData.sublistView(iconFont.readAsBytesSync())),
@@ -456,24 +469,9 @@ void main() {
       });
       addTearDown(() => tester.runAsync(receiver.close));
 
-      // Wrap whitespace around the clipboard text to verify normalization.
-      final wrappedClipboard =
+      // Wrap whitespace around the code to verify input normalization.
+      final wrappedCode =
           '  ${receiver.code.substring(0, 20)}\n${receiver.code.substring(20)}  ';
-      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-        SystemChannels.platform,
-        (call) async {
-          if (call.method == 'Clipboard.getData') {
-            return <String, dynamic>{'text': wrappedClipboard};
-          }
-          return null;
-        },
-      );
-      addTearDown(
-        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-          SystemChannels.platform,
-          null,
-        ),
-      );
 
       const captureKey = ValueKey('transfer-send-code-desktop-capture');
       await tester.pumpWidget(
@@ -526,9 +524,12 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Это не код переноса медиатеки Sone.'), findsOneWidget);
 
-      // Pasting the valid code clears the error and advances to confirmation.
-      await tester.tap(find.byKey(const ValueKey('transfer-paste-code')));
-      await tester.pumpAndSettle();
+      // Entering the valid wrapped code clears the error and advances to confirmation.
+      await tester.enterText(
+        find.byKey(const ValueKey('transfer-code-input')),
+        wrappedCode,
+      );
+      await tester.pump();
       await tester.tap(find.byKey(const ValueKey('transfer-continue')));
       await tester.pumpAndSettle();
       expect(find.text('Отправить с заменой'), findsOneWidget);
@@ -610,15 +611,24 @@ void main() {
         playback.dispose();
       });
 
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      tester.view.devicePixelRatio = 1;
+
       for (final platform in [TargetPlatform.linux, TargetPlatform.android]) {
+        final phone = platform == TargetPlatform.android;
+        tester.view.physicalSize = phone
+            ? const Size(390, 844)
+            : const Size(1280, 720);
         debugDefaultTargetPlatformOverride = platform;
         try {
+          final captureKey = ValueKey('settings-transfer-$platform');
           await tester.pumpWidget(
             wrapApp(
-              captureKey: ValueKey('settings-transfer-$platform'),
+              captureKey: captureKey,
               child: SettingsView(
                 model: model,
-                compact: platform == TargetPlatform.android,
+                compact: phone,
                 localLibrary: local,
               ),
             ),
@@ -632,10 +642,105 @@ void main() {
             find.byKey(const ValueKey('settings-transfer-send')),
             findsOneWidget,
           );
+          await saveCapture(
+            tester,
+            captureKey,
+            phone
+                ? 'settings-transfer-phone.png'
+                : 'settings-transfer-desktop.png',
+          );
         } finally {
           debugDefaultTargetPlatformOverride = null;
         }
       }
+    },
+  );
+
+  testWidgets(
+    'About section lays out primary and secondary actions cleanly on phone and desktop',
+    (tester) async {
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      tester.view.devicePixelRatio = 1;
+
+      final release = parseGitHubRelease({
+        'tag_name': 'v1.4.0',
+        'draft': false,
+        'prerelease': false,
+        'published_at': '2026-12-13T20:00:00Z',
+        'html_url': 'https://github.com/0x0FACED/sone/releases/tag/v1.4.0',
+        'assets': [
+          {
+            'name': 'sone-v1.4.0-android.apk',
+            'state': 'uploaded',
+            'size': 28 * 1024 * 1024,
+            'digest':
+                'sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+            'browser_download_url':
+                'https://github.com/0x0FACED/sone/releases/download/v1.4.0/sone-v1.4.0-android.apk',
+          },
+        ],
+      });
+
+      final downloadGate = Completer<String>();
+      final updates = UpdateController(
+        installedVersion: () async => '1.3.0',
+        latestRelease: () async => release,
+        openReleasePage: (_) async => true,
+        android: (
+          download: (asset, onProgress) => downloadGate.future,
+          install: (_, _) async => AndroidInstallResult.opened,
+        ),
+      );
+      final playback = PlaybackController(_FakeAudioEngine());
+      final model = ShellController(playback: playback);
+      addTearDown(() {
+        model.dispose();
+        playback.dispose();
+        updates.dispose();
+      });
+
+      // Phone available state: wide primary button + single horizontal secondary row.
+      tester.view.physicalSize = const Size(390, 844);
+      const phoneKey = ValueKey('about-phone-capture');
+      await tester.pumpWidget(
+        wrapApp(
+          captureKey: phoneKey,
+          child: SettingsView(model: model, compact: true, updates: updates),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Скачать APK'));
+      await tester.pumpAndSettle();
+
+      final ghRect = tester.getRect(find.text('Релиз GitHub'));
+      final checkRect = tester.getRect(find.text('Проверить'));
+      expect((ghRect.center.dy - checkRect.center.dy).abs(), lessThan(2.0));
+      await saveCapture(tester, phoneKey, 'about-available-phone.png');
+
+      // Phone ready state: primary install button + single secondary release button.
+      await tester.tap(find.text('Скачать APK'));
+      await tester.pump();
+      downloadGate.complete('/tmp/sone-v1.4.0.apk');
+      await tester.pumpAndSettle();
+      expect(find.text('Установить обновление'), findsOneWidget);
+      expect(find.text('Релиз GitHub'), findsOneWidget);
+      expect(find.text('Проверить'), findsNothing);
+      await saveCapture(tester, phoneKey, 'about-ready-phone.png');
+
+      // Desktop available state: single horizontal strip.
+      tester.view.physicalSize = const Size(1280, 720);
+      const desktopKey = ValueKey('about-desktop-capture');
+      await tester.pumpWidget(
+        wrapApp(
+          captureKey: desktopKey,
+          child: SettingsView(model: model, compact: false, updates: updates),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('О приложении'));
+      await tester.pumpAndSettle();
+      await saveCapture(tester, desktopKey, 'about-ready-desktop.png');
     },
   );
 }

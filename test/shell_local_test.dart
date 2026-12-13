@@ -803,7 +803,9 @@ void main() {
       expect(find.text('Alpha Remastered'), findsOneWidget);
 
       // Switch to Playlists chip, create a playlist, and open Spotify-style detail header.
-      await tester.tap(find.text('Playlists'));
+      final playlistsChip = find.text('Playlists');
+      await tester.ensureVisible(playlistsChip);
+      await tester.tap(playlistsChip);
       await tester.pumpAndSettle();
       await tester.tap(find.text('Create playlist'));
       await tester.pumpAndSettle();

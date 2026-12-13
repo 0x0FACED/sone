@@ -335,38 +335,25 @@ final class _TrackEditorSheetState extends State<_TrackEditorSheet> {
                 ),
               ),
             if (!_isBatch)
-              TextField(
-                controller: _titleController,
-                textInputAction: TextInputAction.next,
-                decoration: InputDecoration(
-                  labelText: l10n.trackTitleLabel,
-                  filled: true,
-                  fillColor: SonePalette.elevated,
-                  border: const OutlineInputBorder(
-                    borderRadius: BorderRadius.all(
-                      Radius.circular(SoneRadius.control),
-                    ),
-                    borderSide: BorderSide(color: SonePalette.border),
-                  ),
+              SoneFieldGroup(
+                label: l10n.trackTitleLabel,
+                child: TextField(
+                  controller: _titleController,
+                  textInputAction: TextInputAction.next,
+                  decoration: InputDecoration(hintText: l10n.trackTitleLabel),
                 ),
               ),
-            TextField(
-              controller: _artistController,
-              onChanged: (_) => _artistDirty = true,
-              textInputAction: TextInputAction.done,
-              onSubmitted: (_) => unawaited(_save()),
-              decoration: InputDecoration(
-                labelText: l10n.trackArtistLabel,
-                hintText: _isBatch && _initialArtist().isEmpty
-                    ? l10n.batchArtistHint
-                    : null,
-                filled: true,
-                fillColor: SonePalette.elevated,
-                border: const OutlineInputBorder(
-                  borderRadius: BorderRadius.all(
-                    Radius.circular(SoneRadius.control),
-                  ),
-                  borderSide: BorderSide(color: SonePalette.border),
+            SoneFieldGroup(
+              label: l10n.trackArtistLabel,
+              child: TextField(
+                controller: _artistController,
+                onChanged: (_) => _artistDirty = true,
+                textInputAction: TextInputAction.done,
+                onSubmitted: (_) => unawaited(_save()),
+                decoration: InputDecoration(
+                  hintText: _isBatch && _initialArtist().isEmpty
+                      ? l10n.batchArtistHint
+                      : l10n.trackArtistLabel,
                 ),
               ),
             ),

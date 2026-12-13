@@ -4,9 +4,11 @@ import 'package:flutter/material.dart';
 
 abstract final class SonePalette {
   static const background = Color(0xFF131417);
+  static const field = Color(0xFF15171A);
   static const surface = Color(0xFF1B1D21);
   static const elevated = Color(0xFF24272C);
   static const border = Color(0xFF33373E);
+  static const fieldBorder = Color(0xFF2B2E35);
   static const foreground = Color(0xFFF1F2F3);
   static const muted = Color(0xFFADB1B8);
   static const dim = Color(0xFF9499A2);
@@ -158,8 +160,10 @@ String formatDuration(Duration duration) {
 
 const _inputBorder = OutlineInputBorder(
   borderRadius: BorderRadius.all(Radius.circular(SoneRadius.control)),
-  borderSide: BorderSide(color: SonePalette.border),
+  borderSide: BorderSide(color: SonePalette.fieldBorder),
 );
+
+const _errorColor = Color(0xFFE06C75);
 
 final _themeCache = <int, ThemeData>{};
 
@@ -212,7 +216,25 @@ ThemeData buildSoneTheme([Color accent = SonePalette.accent]) {
     ),
     outlinedButtonTheme: OutlinedButtonThemeData(
       style: OutlinedButton.styleFrom(
+        foregroundColor: SonePalette.foreground,
+        side: BorderSide(color: SonePalette.border.withValues(alpha: 0.85)),
+        padding: const EdgeInsets.symmetric(
+          horizontal: SoneSpace.md,
+          vertical: SoneSpace.sm + 2,
+        ),
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.all(Radius.circular(SoneRadius.control)),
+        ),
         overlayColor: palette.accent.withValues(alpha: 0.12),
+      ),
+    ),
+    dialogTheme: DialogThemeData(
+      backgroundColor: SonePalette.surface,
+      surfaceTintColor: Colors.transparent,
+      elevation: 0,
+      shape: RoundedRectangleBorder(
+        borderRadius: const BorderRadius.all(Radius.circular(SoneRadius.panel)),
+        side: BorderSide(color: SonePalette.border.withValues(alpha: 0.8)),
       ),
     ),
     switchTheme: SwitchThemeData(
@@ -259,14 +281,28 @@ ThemeData buildSoneTheme([Color accent = SonePalette.accent]) {
     ),
     inputDecorationTheme: InputDecorationThemeData(
       hintStyle: SoneType.metadata.copyWith(color: SonePalette.dim),
+      labelStyle: SoneType.metadata.copyWith(color: SonePalette.muted),
+      floatingLabelStyle: SoneType.caption.copyWith(color: palette.accent),
       filled: true,
-      fillColor: SonePalette.elevated,
+      fillColor: SonePalette.field,
+      border: _inputBorder,
       enabledBorder: _inputBorder,
+      disabledBorder: _inputBorder.copyWith(
+        borderSide: BorderSide(
+          color: SonePalette.fieldBorder.withValues(alpha: 0.55),
+        ),
+      ),
       focusedBorder: _inputBorder.copyWith(
-        borderSide: BorderSide(color: palette.accent),
+        borderSide: BorderSide(color: palette.accent.withValues(alpha: 0.85)),
+      ),
+      errorBorder: _inputBorder.copyWith(
+        borderSide: const BorderSide(color: _errorColor),
+      ),
+      focusedErrorBorder: _inputBorder.copyWith(
+        borderSide: const BorderSide(color: _errorColor),
       ),
       prefixIconColor: SonePalette.muted,
-      contentPadding: const EdgeInsets.symmetric(vertical: SoneSpace.md),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
     ),
     sliderTheme: SliderThemeData(
       trackHeight: 4,

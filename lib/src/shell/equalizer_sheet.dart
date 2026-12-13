@@ -664,18 +664,17 @@ final class _SavePresetDialogState extends State<_SavePresetDialog> {
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
     return AlertDialog(
-      backgroundColor: SonePalette.surface,
       title: Text(l10n.equalizerSavePreset),
-      content: TextField(
-        key: const ValueKey('eq-preset-name-field'),
-        controller: _controller,
-        autofocus: true,
-        maxLength: 32,
-        decoration: InputDecoration(
-          labelText: l10n.equalizerPresetName,
-          hintText: l10n.equalizerPresetNameHint,
+      content: SoneFieldGroup(
+        label: l10n.equalizerPresetName,
+        child: TextField(
+          key: const ValueKey('eq-preset-name-field'),
+          controller: _controller,
+          autofocus: true,
+          maxLength: 32,
+          decoration: InputDecoration(hintText: l10n.equalizerPresetNameHint),
+          onSubmitted: (_) => _submit(),
         ),
-        onSubmitted: (_) => _submit(),
       ),
       actions: [
         TextButton(

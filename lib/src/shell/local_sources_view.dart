@@ -143,24 +143,26 @@ final class _AddLocalFolderDialogState extends State<_AddLocalFolderDialog> {
                 spacing: SoneSpace.sm,
                 children: [
                   Expanded(
-                    child: TextField(
-                      controller: _controller,
-                      focusNode: _focus,
-                      autofocus: true,
-                      enabled: !_submitting,
-                      textInputAction: TextInputAction.done,
-                      onChanged: (_) {
-                        if (_invalid) setState(() => _invalid = false);
-                      },
-                      onSubmitted: (value) {
-                        if (value.trim().isNotEmpty) {
-                          unawaited(_addPath(value));
-                        }
-                      },
-                      decoration: InputDecoration(
-                        labelText: l10n.folderPath,
-                        contentPadding: const EdgeInsets.all(SoneSpace.md),
-                        errorText: _invalid ? l10n.folderNotFound : null,
+                    child: SoneFieldGroup(
+                      label: l10n.folderPath,
+                      child: TextField(
+                        controller: _controller,
+                        focusNode: _focus,
+                        autofocus: true,
+                        enabled: !_submitting,
+                        textInputAction: TextInputAction.done,
+                        onChanged: (_) {
+                          if (_invalid) setState(() => _invalid = false);
+                        },
+                        onSubmitted: (value) {
+                          if (value.trim().isNotEmpty) {
+                            unawaited(_addPath(value));
+                          }
+                        },
+                        decoration: InputDecoration(
+                          hintText: l10n.folderPath,
+                          errorText: _invalid ? l10n.folderNotFound : null,
+                        ),
                       ),
                     ),
                   ),

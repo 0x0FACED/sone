@@ -237,19 +237,6 @@ class _LibraryTransferDialogState extends State<LibraryTransferDialog> {
     });
   }
 
-  Future<void> _pasteCode() async {
-    final data = await Clipboard.getData(Clipboard.kTextPlain);
-    final raw = data?.text;
-    if (!_active || raw == null) return;
-    final trimmed = raw.trim();
-    if (trimmed.isEmpty) return;
-    _codeController.value = TextEditingValue(
-      text: trimmed,
-      selection: TextSelection.collapsed(offset: trimmed.length),
-    );
-    setState(() => _invalidCode = false);
-  }
-
   void _submitCode() {
     if (!_active || _stage != _Stage.enteringCode) return;
     final normalized = _normalizeCode(_codeController.text);
@@ -528,7 +515,6 @@ class _LibraryTransferDialogState extends State<LibraryTransferDialog> {
                                   if (!_active) return;
                                   setState(() => _invalidCode = false);
                                 },
-                                onPaste: _pasteCode,
                                 onSubmitted: _submitCode,
                               ),
                             if (_stage == _Stage.complete && _summary != null)
@@ -597,14 +583,18 @@ final class _TransferPairingCodeBox extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.fromLTRB(
         SoneSpace.md,
-        SoneSpace.xs,
         SoneSpace.sm,
         SoneSpace.sm,
+        SoneSpace.md,
       ),
       decoration: BoxDecoration(
-        color: SonePalette.background,
+        color: SonePalette.field,
         borderRadius: BorderRadius.circular(SoneRadius.control),
-        border: Border.all(color: copied ? palette.accent : SonePalette.border),
+        border: Border.all(
+          color: copied
+              ? palette.accent.withValues(alpha: 0.85)
+              : SonePalette.fieldBorder,
+        ),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -633,7 +623,7 @@ final class _TransferPairingCodeBox extends StatelessWidget {
                 ),
                 icon: Icon(
                   copied ? Icons.check_rounded : Icons.copy_rounded,
-                  size: 16,
+                  size: 15,
                 ),
                 label: Text(
                   copied ? l10n.transferCodeCopied : l10n.transferCopyCode,
@@ -763,7 +753,6 @@ final class _TransferCodeEntry extends StatelessWidget {
     required this.focusNode,
     required this.invalid,
     required this.onChanged,
-    required this.onPaste,
     required this.onSubmitted,
   });
 
@@ -771,81 +760,38 @@ final class _TransferCodeEntry extends StatelessWidget {
   final FocusNode focusNode;
   final bool invalid;
   final VoidCallback onChanged;
-  final VoidCallback onPaste;
   final VoidCallback onSubmitted;
 
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
-    final palette = SonePalette.of(context);
-    final errorColor = Theme.of(context).colorScheme.error;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        TextField(
-          key: const ValueKey('transfer-code-input'),
-          controller: controller,
-          focusNode: focusNode,
-          minLines: 2,
-          maxLines: 3,
-          autocorrect: false,
-          enableSuggestions: false,
-          textInputAction: TextInputAction.done,
-          onChanged: (_) => onChanged(),
-          onSubmitted: (_) => onSubmitted(),
-          style: SoneType.metadata.copyWith(
+    return SoneFieldGroup(
+      label: l10n.transferCodeLabel,
+      child: TextField(
+        key: const ValueKey('transfer-code-input'),
+        controller: controller,
+        focusNode: focusNode,
+        minLines: 1,
+        maxLines: 3,
+        autocorrect: false,
+        enableSuggestions: false,
+        textInputAction: TextInputAction.done,
+        onChanged: (_) => onChanged(),
+        onSubmitted: (_) => onSubmitted(),
+        style: SoneType.metadata.copyWith(
+          fontFeatures: tabularFigures,
+          color: SonePalette.foreground,
+        ),
+        decoration: InputDecoration(
+          hintText: l10n.transferCodeHint,
+          hintStyle: SoneType.metadata.copyWith(
             fontFeatures: tabularFigures,
-            color: SonePalette.foreground,
+            color: SonePalette.dim,
           ),
-          decoration: InputDecoration(
-            labelText: l10n.transferCodeLabel,
-            hintText: l10n.transferCodeHint,
-            alignLabelWithHint: true,
-            hintStyle: SoneType.metadata.copyWith(
-              fontFeatures: tabularFigures,
-              color: SonePalette.dim,
-            ),
-            filled: true,
-            fillColor: SonePalette.background,
-            border: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(SoneRadius.control),
-              borderSide: const BorderSide(color: SonePalette.border),
-            ),
-            enabledBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(SoneRadius.control),
-              borderSide: BorderSide(
-                color: invalid ? errorColor : SonePalette.border,
-              ),
-            ),
-            focusedBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(SoneRadius.control),
-              borderSide: BorderSide(
-                color: invalid ? errorColor : palette.accent,
-              ),
-            ),
-          ),
+          errorText: invalid ? l10n.transferInvalidCode : null,
+          errorMaxLines: 2,
         ),
-        const SizedBox(height: SoneSpace.sm),
-        Align(
-          alignment: Alignment.centerLeft,
-          child: OutlinedButton.icon(
-            key: const ValueKey('transfer-paste-code'),
-            onPressed: onPaste,
-            icon: const Icon(Icons.content_paste_rounded, size: 16),
-            label: Text(l10n.transferPasteCode),
-          ),
-        ),
-        if (invalid) ...[
-          const SizedBox(height: SoneSpace.sm),
-          Semantics(
-            liveRegion: true,
-            child: Text(
-              l10n.transferInvalidCode,
-              style: SoneType.metadata.copyWith(color: errorColor),
-            ),
-          ),
-        ],
-      ],
+      ),
     );
   }
 }
