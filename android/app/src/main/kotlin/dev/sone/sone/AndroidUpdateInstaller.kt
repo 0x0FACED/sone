@@ -34,11 +34,9 @@ internal object AndroidUpdateInstaller {
         val context = activity.applicationContext
         if (started.compareAndSet(false, true)) {
             worker.execute {
-                // A terminated process cannot run Dart's download cleanup.
+                // Clean up interrupted downloads and already-installed / obsolete APKs.
                 runCatching {
-                    updateDirectory(context).listFiles()?.forEach { file ->
-                        if (partialName.matches(file.name)) file.delete()
-                    }
+                    pruneUpdateCache(context)
                 }
             }
         }
@@ -95,6 +93,39 @@ internal object AndroidUpdateInstaller {
                 result.error("incompatible_signature", null, null)
             } catch (_: Exception) {
                 result.error("installer_failed", null, null)
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION") // minSdk 24: use legacy signatures and versionCode before API 28.
+    private fun pruneUpdateCache(context: Context) {
+        val dir = updateDirectory(context)
+        val manager = context.packageManager
+        val signingFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            PackageManager.GET_SIGNATURES
+        }
+        val installed = manager.getPackageInfo(context.packageName, signingFlags)
+        val installedVersion = versionCode(installed)
+        val installedSigners = currentSigners(installed)
+
+        dir.listFiles()?.forEach { file ->
+            runCatching {
+                when {
+                    partialName.matches(file.name) -> file.delete()
+                    apkName.matches(file.name) && file.isFile -> {
+                        val archive = manager.getPackageArchiveInfo(file.path, signingFlags)
+                        val keepPendingUpdate = archive != null &&
+                            archive.packageName == context.packageName &&
+                            versionCode(archive) > installedVersion &&
+                            installedSigners.isNotEmpty() &&
+                            currentSigners(archive) == installedSigners
+                        if (!keepPendingUpdate) {
+                            file.delete()
+                        }
+                    }
+                }
             }
         }
     }
