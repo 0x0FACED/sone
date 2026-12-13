@@ -1,17 +1,20 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
-import 'package:flutter/services.dart' show FontLoader;
+import 'package:flutter/services.dart' show FontLoader, SystemChannels;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:sone/l10n/generated/app_localizations.dart';
 import 'package:sone/src/local/local_library.dart';
+import 'package:sone/src/playback.dart';
 import 'package:sone/src/shell/components.dart';
 import 'package:sone/src/shell/design.dart';
+import 'package:sone/src/shell/model.dart';
+import 'package:sone/src/shell/settings_view.dart';
 import 'package:sone/src/shell/transfer_dialog.dart';
 import 'package:sone/src/transfer/lan_transfer.dart';
 
@@ -358,6 +361,315 @@ void main() {
     expect(find.text('Закрыть'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('receive dialog exposes copyable pairing code', (tester) async {
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    String? clipboardText;
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async {
+        if (call.method == 'Clipboard.setData') {
+          clipboardText = (call.arguments as Map)['text'] as String?;
+        } else if (call.method == 'Clipboard.getData') {
+          return <String, dynamic>{'text': clipboardText};
+        }
+        return null;
+      },
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        null,
+      ),
+    );
+
+    const code =
+        'sone-transfer:2:42100:192.168.1.42:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+    final done = Completer<void>();
+    done.future.ignore();
+    await tester.pumpWidget(
+      wrapApp(
+        captureKey: const ValueKey('transfer-copy-capture'),
+        child: LibraryTransferDialog(
+          receive: true,
+          openReceiver: ({required receive}) async => (
+            code: code,
+            done: done.future,
+            close: () async {
+              if (!done.isCompleted) done.complete();
+            },
+          ),
+          exportLibrary: ({onProgress}) => (
+            head: const Stream.empty(),
+            tail: (_) => const Stream.empty(),
+            summary: Future.value(_emptySummary(received: false)),
+          ),
+          importLibrary:
+              (head, requestBlobs, isCancelled, {onProgress}) async =>
+                  _emptySummary(received: true),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final codeWidget = tester.widget<SelectableText>(
+      find.byKey(const ValueKey('transfer-pairing-code')),
+    );
+    expect(codeWidget.data, code);
+
+    await tester.tap(find.byKey(const ValueKey('transfer-copy-code')));
+    await tester.pump();
+    expect(clipboardText, code);
+    expect(find.text('Скопировано'), findsOneWidget);
+
+    // Dismissing cancels the copied feedback timer cleanly with no leaks.
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+  });
+
+  testWidgets(
+    'desktop send validates, pastes and transfers over loopback pairing code',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 720);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      late final LanReceiver receiver;
+      var importedBytes = 0;
+      await tester.runAsync(() async {
+        receiver = await LanReceiver.openExchange(
+          loopbackOnly: true,
+          receive: (head, requestBlobs, isCancelled) async {
+            final headBytes = await head.fold<int>(0, (n, c) => n + c.length);
+            final blobs = await requestBlobs(
+              () async => Uint8List.fromList([7, 8]),
+            );
+            final tailBytes = await blobs.fold<int>(0, (n, c) => n + c.length);
+            importedBytes = headBytes + tailBytes;
+          },
+        );
+      });
+      addTearDown(() => tester.runAsync(receiver.close));
+
+      // Wrap whitespace around the clipboard text to verify normalization.
+      final wrappedClipboard =
+          '  ${receiver.code.substring(0, 20)}\n${receiver.code.substring(20)}  ';
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          if (call.method == 'Clipboard.getData') {
+            return <String, dynamic>{'text': wrappedClipboard};
+          }
+          return null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          null,
+        ),
+      );
+
+      const captureKey = ValueKey('transfer-send-code-desktop-capture');
+      await tester.pumpWidget(
+        wrapApp(
+          captureKey: captureKey,
+          child: LibraryTransferDialog(
+            receive: false,
+            allowCamera: false,
+            allowLoopback: true,
+            exportLibrary: ({onProgress}) => (
+              head: Stream.value([1, 2, 3]),
+              tail: (_) => Stream.value([4, 5, 6, 7]),
+              summary: Future.value(
+                LibraryTransferSummary(
+                  received: false,
+                  totalTracks: 1,
+                  transferredFiles: 1,
+                  skippedFiles: 0,
+                  transferredBytes: 7,
+                  addedTracks: 0,
+                  updatedTracks: 0,
+                  updatedPlaylists: 0,
+                  playlistsCount: 0,
+                  favoritesCount: 0,
+                  queueRestored: false,
+                  changes: const [],
+                ),
+              ),
+            ),
+            importLibrary:
+                (head, requestBlobs, isCancelled, {onProgress}) async =>
+                    _emptySummary(received: true),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Opens directly in manual code-entry mode on desktop without a scanner.
+      expect(find.byType(SoneTransferScannerFrame), findsNothing);
+      expect(find.byKey(const ValueKey('transfer-code-input')), findsOneWidget);
+      await saveCapture(tester, captureKey, 'transfer-send-code-desktop.png');
+
+      // Invalid pairing code stays in entry mode and displays error message.
+      await tester.enterText(
+        find.byKey(const ValueKey('transfer-code-input')),
+        'not-a-sone-code',
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('transfer-continue')));
+      await tester.pumpAndSettle();
+      expect(find.text('Это не код переноса медиатеки Sone.'), findsOneWidget);
+
+      // Pasting the valid code clears the error and advances to confirmation.
+      await tester.tap(find.byKey(const ValueKey('transfer-paste-code')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('transfer-continue')));
+      await tester.pumpAndSettle();
+      expect(find.text('Отправить с заменой'), findsOneWidget);
+
+      // Confirm and run full encrypted loopback exchange in the real async zone.
+      await tester.runAsync(() async {
+        await tester.tap(find.byKey(const ValueKey('transfer-confirm-send')));
+        await receiver.done;
+        // Allow _send() to receive the final ack frame and finish cleanup.
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+      });
+      await tester.pump();
+      await tester.pumpAndSettle();
+
+      expect(importedBytes, 7);
+      expect(find.text('Медиатека отправлена.'), findsOneWidget);
+    },
+  );
+
+  testWidgets('phone send toggles cleanly between QR scanner and code entry', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    const captureKey = ValueKey('transfer-send-mode-phone-capture');
+    await tester.pumpWidget(
+      wrapApp(
+        captureKey: captureKey,
+        child: LibraryTransferDialog(
+          receive: false,
+          allowCamera: true,
+          scannerPlaceholderBuilder: (_) => const SizedBox.expand(),
+          exportLibrary: ({onProgress}) => (
+            head: const Stream.empty(),
+            tail: (_) => const Stream.empty(),
+            summary: Future.value(_emptySummary(received: false)),
+          ),
+          importLibrary:
+              (head, requestBlobs, isCancelled, {onProgress}) async =>
+                  _emptySummary(received: true),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byType(SoneTransferScannerFrame), findsOneWidget);
+    expect(find.byKey(const ValueKey('transfer-code-input')), findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey('transfer-mode-code')));
+    await tester.pumpAndSettle();
+    expect(find.byType(SoneTransferScannerFrame), findsNothing);
+    expect(find.byKey(const ValueKey('transfer-code-input')), findsOneWidget);
+    await saveCapture(tester, captureKey, 'transfer-send-code-phone.png');
+
+    await tester.tap(find.byKey(const ValueKey('transfer-mode-camera')));
+    await tester.pumpAndSettle();
+    expect(find.byType(SoneTransferScannerFrame), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'SettingsView shows both send and receive transfer rows on desktop and Android',
+    (tester) async {
+      final dir = Directory.systemTemp.createTempSync(
+        'sone_settings_transfer_',
+      );
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final local = LocalLibraryController.openSync(
+        databasePath: '${dir.path}/local.sqlite',
+      );
+      addTearDown(() => tester.runAsync(local.close));
+      final playback = PlaybackController(_FakeAudioEngine());
+      final model = ShellController(playback: playback, localLibrary: local);
+      addTearDown(() {
+        model.dispose();
+        playback.dispose();
+      });
+
+      for (final platform in [TargetPlatform.linux, TargetPlatform.android]) {
+        debugDefaultTargetPlatformOverride = platform;
+        try {
+          await tester.pumpWidget(
+            wrapApp(
+              captureKey: ValueKey('settings-transfer-$platform'),
+              child: SettingsView(
+                model: model,
+                compact: platform == TargetPlatform.android,
+                localLibrary: local,
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(
+            find.byKey(const ValueKey('settings-transfer-receive')),
+            findsOneWidget,
+          );
+          expect(
+            find.byKey(const ValueKey('settings-transfer-send')),
+            findsOneWidget,
+          );
+        } finally {
+          debugDefaultTargetPlatformOverride = null;
+        }
+      }
+    },
+  );
+}
+
+final class _FakeAudioEngine implements AudioEngine {
+  final _events = StreamController<AudioEvent>.broadcast(sync: true);
+
+  @override
+  Stream<AudioEvent> get events => _events.stream;
+
+  @override
+  Future<AudioProgress?> open(String localPath, int session) async =>
+      AudioProgress(session, Duration.zero, const Duration(minutes: 3), true);
+
+  @override
+  Future<void> play() async {}
+
+  @override
+  Future<void> pause() async {}
+
+  @override
+  Future<void> stop() async {}
+
+  @override
+  Future<Duration?> seek(Duration position) async => position;
+
+  @override
+  Future<void> setVolume(double volume) async {}
+
+  @override
+  void cancelPending() {}
+
+  @override
+  Future<void> dispose() => _events.close();
 }
 
 LibraryTransferSummary _emptySummary({required bool received}) =>

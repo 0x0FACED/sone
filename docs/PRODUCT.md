@@ -21,10 +21,10 @@ Linux desktop first (including Wayland). Desktop keyboard and mouse interactions
 - Persistent queue, favorites and local playlists; previous/next, volume, seek, shuffle, repeat, optional crossfade (1–6 s) and adaptive equalizer (5 bands on narrow screens, 10 bands on wide screens with built-in and custom presets).
 - On-demand download, bounded disk cache, prefetch upcoming tracks, cancellation and error/retry UX.
 - Linux media integration; settings, sign out and clear local data.
-- Explicit one-way LAN transfer of an Android local library to a Linux, Windows or macOS desktop via a temporary QR code. Preserve receiver-only media; replace metadata, custom art and favorites on exact matches, and update previously imported playlists in place.
+- Explicit manual LAN transfer between Android, Linux, Windows and macOS (both send and receive on every supported device) via a temporary QR code or copyable pairing code. Preserve receiver-only media; replace metadata, custom art and favorites on exact matches, and update previously imported playlists in place.
 
 ## Not MVP
-True streaming by byte range, gapless, lyrics, Last.fm, continuous or bidirectional cross-device sync and other music sources. No music download scraping, recommendation service or social feed. (Opt-in/configurable cover art lookup from open music catalogs for tracks without embedded artwork is cached locally on disk.)
+True streaming by byte range, gapless, lyrics, Last.fm, continuous or automatic background cross-device sync and other music sources. No music download scraping, recommendation service or social feed. (Opt-in/configurable cover art lookup from open music catalogs for tracks without embedded artwork is cached locally on disk.)
 
 ## Future: discovery and import
 Keep external discovery separate from the local library filter. A dedicated

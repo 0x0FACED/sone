@@ -84,11 +84,11 @@ final class _SettingsViewState extends State<SettingsView> {
     final compact = widget.compact;
     final pad = compact ? SoneSpace.lg : SoneSpace.xl;
     final local = widget.localLibrary;
-    final receiveTransfer =
+    final transferSupported =
         defaultTargetPlatform == TargetPlatform.linux ||
         defaultTargetPlatform == TargetPlatform.windows ||
-        defaultTargetPlatform == TargetPlatform.macOS;
-    final sendTransfer = defaultTargetPlatform == TargetPlatform.android;
+        defaultTargetPlatform == TargetPlatform.macOS ||
+        defaultTargetPlatform == TargetPlatform.android;
     final tg = widget.session;
     final telegramReady = tg != null && tg.stage == SessionStage.ready;
     final telegramSigningOut = tg?.stage == SessionStage.signingOut;
@@ -184,26 +184,34 @@ final class _SettingsViewState extends State<SettingsView> {
                     ),
                 ],
               ),
-            if (local != null &&
-                !model.demo &&
-                (receiveTransfer || sendTransfer))
+            if (local != null && !model.demo && transferSupported)
               _SettingsGroup(
                 title: l10n.transferSection,
                 children: [
                   _NavigationRow(
-                    icon: receiveTransfer
-                        ? Icons.qr_code_rounded
-                        : Icons.qr_code_scanner_rounded,
+                    key: const ValueKey('settings-transfer-receive'),
+                    icon: Icons.qr_code_rounded,
                     accentIcon: true,
-                    title: receiveTransfer
-                        ? l10n.transferReceiveTitle
-                        : l10n.transferSendTitle,
-                    subtitle: receiveTransfer
-                        ? l10n.transferReceivePrompt
-                        : l10n.transferScanPrompt,
+                    title: l10n.transferReceiveTitle,
+                    subtitle: l10n.transferReceiveRowSubtitle,
                     onTap: () => showLibraryTransferDialog(
                       context,
-                      receive: receiveTransfer,
+                      receive: true,
+                      exportLibrary: model.exportLocalLibraryDelta,
+                      importLibrary: model.importLocalLibraryDelta,
+                    ),
+                  ),
+                  _NavigationRow(
+                    key: const ValueKey('settings-transfer-send'),
+                    icon: defaultTargetPlatform == TargetPlatform.android
+                        ? Icons.qr_code_scanner_rounded
+                        : Icons.send_rounded,
+                    accentIcon: true,
+                    title: l10n.transferSendTitle,
+                    subtitle: l10n.transferSendRowSubtitle,
+                    onTap: () => showLibraryTransferDialog(
+                      context,
+                      receive: false,
                       exportLibrary: model.exportLocalLibraryDelta,
                       importLibrary: model.importLocalLibraryDelta,
                     ),

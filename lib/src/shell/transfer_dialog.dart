@@ -1,8 +1,9 @@
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
@@ -34,6 +35,7 @@ Future<void> showLibraryTransferDialog(
   })
   exportLibrary,
   required LibraryTransferImport importLibrary,
+  bool? allowCamera,
   @visibleForTesting WidgetBuilder? scannerPlaceholderBuilder,
 }) async {
   await showDialog<void>(
@@ -43,6 +45,7 @@ Future<void> showLibraryTransferDialog(
       receive: receive,
       exportLibrary: exportLibrary,
       importLibrary: importLibrary,
+      allowCamera: allowCamera,
       scannerPlaceholderBuilder: scannerPlaceholderBuilder,
     ),
   );
@@ -52,6 +55,7 @@ enum _Stage {
   preparing,
   waiting,
   scanning,
+  enteringCode,
   confirming,
   connecting,
   transferring,
@@ -72,6 +76,8 @@ final class LibraryTransferDialog extends StatefulWidget {
     required this.receive,
     required this.exportLibrary,
     required this.importLibrary,
+    this.allowCamera,
+    this.allowLoopback = false,
     this.scannerPlaceholderBuilder,
     this.openReceiver,
     super.key,
@@ -83,6 +89,9 @@ final class LibraryTransferDialog extends StatefulWidget {
   })
   exportLibrary;
   final LibraryTransferImport importLibrary;
+  final bool? allowCamera;
+  @visibleForTesting
+  final bool allowLoopback;
   final WidgetBuilder? scannerPlaceholderBuilder;
   @visibleForTesting
   final Future<TransferReceiverSession> Function({
@@ -96,16 +105,30 @@ final class LibraryTransferDialog extends StatefulWidget {
 
 class _LibraryTransferDialogState extends State<LibraryTransferDialog> {
   final _cancelConnect = Completer<void>();
-  late _Stage _stage = widget.receive ? _Stage.preparing : _Stage.scanning;
+  late final TextEditingController _codeController = TextEditingController();
+  late final FocusNode _codeFocus = FocusNode();
+  late _Stage _stage = widget.receive
+      ? _Stage.preparing
+      : (_allowCamera ? _Stage.scanning : _Stage.enteringCode);
   Future<void> Function()? _closeReceiver;
   LanSender? _sender;
+  Timer? _copiedTimer;
   String? _code;
   LibraryTransferProgress? _progress;
   LibraryTransferSummary? _summary;
   bool _invalidCode = false;
+  bool _copied = false;
   bool _dismissed = false;
 
+  bool get _allowCamera =>
+      widget.allowCamera ??
+      (defaultTargetPlatform == TargetPlatform.android ||
+          widget.scannerPlaceholderBuilder != null);
+
   bool get _active => mounted && !_dismissed;
+
+  static String _normalizeCode(String raw) =>
+      raw.replaceAll(RegExp(r'\s+'), '');
 
   @override
   void initState() {
@@ -123,7 +146,10 @@ class _LibraryTransferDialogState extends State<LibraryTransferDialog> {
       final open =
           widget.openReceiver ??
           ({required LanExchangeReceive receive}) async {
-            final receiver = await LanReceiver.openExchange(receive: receive);
+            final receiver = await LanReceiver.openExchange(
+              receive: receive,
+              loopbackOnly: widget.allowLoopback,
+            );
             return (
               code: receiver.code,
               done: receiver.done,
@@ -186,9 +212,10 @@ class _LibraryTransferDialogState extends State<LibraryTransferDialog> {
     for (final barcode in capture.barcodes) {
       final code = barcode.rawValue;
       if (barcode.format != BarcodeFormat.qrCode || code == null) continue;
-      if (LanSender.acceptsCode(code)) {
+      if (LanSender.acceptsCode(code, allowLoopback: widget.allowLoopback)) {
         setState(() {
           _code = code;
+          _invalidCode = false;
           _stage = _Stage.confirming;
         });
         return;
@@ -196,6 +223,57 @@ class _LibraryTransferDialogState extends State<LibraryTransferDialog> {
       invalid = true;
     }
     if (invalid && !_invalidCode) setState(() => _invalidCode = true);
+  }
+
+  Future<void> _copyCode() async {
+    final code = _code;
+    if (code == null || !_active) return;
+    await Clipboard.setData(ClipboardData(text: code));
+    if (!_active) return;
+    _copiedTimer?.cancel();
+    setState(() => _copied = true);
+    _copiedTimer = Timer(const Duration(seconds: 2), () {
+      if (_active) setState(() => _copied = false);
+    });
+  }
+
+  Future<void> _pasteCode() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final raw = data?.text;
+    if (!_active || raw == null) return;
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return;
+    _codeController.value = TextEditingValue(
+      text: trimmed,
+      selection: TextSelection.collapsed(offset: trimmed.length),
+    );
+    setState(() => _invalidCode = false);
+  }
+
+  void _submitCode() {
+    if (!_active || _stage != _Stage.enteringCode) return;
+    final normalized = _normalizeCode(_codeController.text);
+    if (normalized.isEmpty) return;
+    if (LanSender.acceptsCode(
+      normalized,
+      allowLoopback: widget.allowLoopback,
+    )) {
+      setState(() {
+        _code = normalized;
+        _invalidCode = false;
+        _stage = _Stage.confirming;
+      });
+      return;
+    }
+    setState(() => _invalidCode = true);
+  }
+
+  void _switchSendMode({required bool useCode}) {
+    if (!_active) return;
+    setState(() {
+      _invalidCode = false;
+      _stage = useCode ? _Stage.enteringCode : _Stage.scanning;
+    });
   }
 
   Future<void> _send() async {
@@ -209,6 +287,7 @@ class _LibraryTransferDialogState extends State<LibraryTransferDialog> {
     try {
       final sender = await LanSender.connect(
         code,
+        allowLoopback: widget.allowLoopback,
         cancel: _cancelConnect.future,
       );
       if (!_active) {
@@ -262,6 +341,7 @@ class _LibraryTransferDialogState extends State<LibraryTransferDialog> {
 
   void _dismiss() {
     _dismissed = true;
+    _copiedTimer?.cancel();
     if (!_cancelConnect.isCompleted) _cancelConnect.complete();
     _closeTransport();
   }
@@ -269,6 +349,8 @@ class _LibraryTransferDialogState extends State<LibraryTransferDialog> {
   @override
   void dispose() {
     _dismiss();
+    _codeController.dispose();
+    _codeFocus.dispose();
     super.dispose();
   }
 
@@ -281,6 +363,7 @@ class _LibraryTransferDialogState extends State<LibraryTransferDialog> {
       _Stage.preparing => l10n.transferPreparing,
       _Stage.waiting => l10n.transferReceivePrompt,
       _Stage.scanning => l10n.transferScanPrompt,
+      _Stage.enteringCode => l10n.transferEnterCodePrompt,
       _Stage.confirming => l10n.transferConfirm,
       _Stage.connecting => l10n.transferConnecting,
       _Stage.transferring =>
@@ -299,6 +382,13 @@ class _LibraryTransferDialogState extends State<LibraryTransferDialog> {
         _stage == _Stage.preparing ||
         _stage == _Stage.connecting ||
         _stage == _Stage.transferring;
+    final showModeSwitch =
+        !receive &&
+        _allowCamera &&
+        (_stage == _Stage.scanning || _stage == _Stage.enteringCode);
+    final canContinue =
+        _stage == _Stage.enteringCode &&
+        _normalizeCode(_codeController.text).isNotEmpty;
     final errorColor = Theme.of(context).colorScheme.error;
     final viewport = MediaQuery.sizeOf(context);
     final maxDialogHeight = math.max(
@@ -342,6 +432,13 @@ class _LibraryTransferDialogState extends State<LibraryTransferDialog> {
                         : SoneType.metadata,
                   ),
                 ),
+                if (showModeSwitch) ...[
+                  const SizedBox(height: SoneSpace.md),
+                  _TransferModeSwitch(
+                    usingCode: _stage == _Stage.enteringCode,
+                    onChanged: (useCode) => _switchSendMode(useCode: useCode),
+                  ),
+                ],
                 Flexible(
                   child: LayoutBuilder(
                     builder: (context, constraints) {
@@ -350,8 +447,8 @@ class _LibraryTransferDialogState extends State<LibraryTransferDialog> {
                           ? constraints.maxHeight
                           : maxDialogHeight;
                       final qrSide = math
-                          .min(availWidth, math.min(248.0, availHeight * 0.72))
-                          .clamp(140.0, 248.0)
+                          .min(availWidth, math.min(232.0, availHeight * 0.62))
+                          .clamp(132.0, 232.0)
                           .toDouble();
                       final scannerSide = math
                           .min(
@@ -368,7 +465,7 @@ class _LibraryTransferDialogState extends State<LibraryTransferDialog> {
                           children: [
                             if (busy)
                               _TransferProgressBlock(progress: _progress),
-                            if (_stage == _Stage.waiting && _code != null)
+                            if (_stage == _Stage.waiting && _code != null) ...[
                               Center(
                                 child: SoneTransferQrCode(
                                   data: _code!,
@@ -376,6 +473,13 @@ class _LibraryTransferDialogState extends State<LibraryTransferDialog> {
                                   semanticsLabel: l10n.transferQrLabel,
                                 ),
                               ),
+                              const SizedBox(height: SoneSpace.md),
+                              _TransferPairingCodeBox(
+                                code: _code!,
+                                copied: _copied,
+                                onCopy: _copyCode,
+                              ),
+                            ],
                             if (_stage == _Stage.scanning) ...[
                               Center(
                                 child: SizedBox.square(
@@ -415,6 +519,18 @@ class _LibraryTransferDialogState extends State<LibraryTransferDialog> {
                                 ),
                               ],
                             ],
+                            if (_stage == _Stage.enteringCode)
+                              _TransferCodeEntry(
+                                controller: _codeController,
+                                focusNode: _codeFocus,
+                                invalid: _invalidCode,
+                                onChanged: () {
+                                  if (!_active) return;
+                                  setState(() => _invalidCode = false);
+                                },
+                                onPaste: _pasteCode,
+                                onSubmitted: _submitCode,
+                              ),
                             if (_stage == _Stage.complete && _summary != null)
                               _TransferSummaryBlock(summary: _summary!),
                           ],
@@ -433,8 +549,22 @@ class _LibraryTransferDialogState extends State<LibraryTransferDialog> {
                       onPressed: () => Navigator.of(context).pop(),
                       child: Text(closeLabel),
                     ),
+                    if (_stage == _Stage.cameraFailed)
+                      FilledButton.icon(
+                        key: const ValueKey('transfer-use-code'),
+                        onPressed: () => _switchSendMode(useCode: true),
+                        icon: const Icon(Icons.key_rounded, size: 18),
+                        label: Text(l10n.transferUseCodeAction),
+                      ),
+                    if (_stage == _Stage.enteringCode)
+                      FilledButton(
+                        key: const ValueKey('transfer-continue'),
+                        onPressed: canContinue ? _submitCode : null,
+                        child: Text(l10n.transferContinueAction),
+                      ),
                     if (_stage == _Stage.confirming)
                       FilledButton(
+                        key: const ValueKey('transfer-confirm-send'),
                         onPressed: _send,
                         child: Text(l10n.transferSendAction),
                       ),
@@ -445,6 +575,277 @@ class _LibraryTransferDialogState extends State<LibraryTransferDialog> {
           ),
         ),
       ),
+    );
+  }
+}
+
+final class _TransferPairingCodeBox extends StatelessWidget {
+  const _TransferPairingCodeBox({
+    required this.code,
+    required this.copied,
+    required this.onCopy,
+  });
+
+  final String code;
+  final bool copied;
+  final VoidCallback onCopy;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final palette = SonePalette.of(context);
+    return Container(
+      padding: const EdgeInsets.fromLTRB(
+        SoneSpace.md,
+        SoneSpace.xs,
+        SoneSpace.sm,
+        SoneSpace.sm,
+      ),
+      decoration: BoxDecoration(
+        color: SonePalette.background,
+        borderRadius: BorderRadius.circular(SoneRadius.control),
+        border: Border.all(color: copied ? palette.accent : SonePalette.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  l10n.transferCodeLabel,
+                  style: SoneType.caption.copyWith(color: SonePalette.muted),
+                ),
+              ),
+              TextButton.icon(
+                key: const ValueKey('transfer-copy-code'),
+                onPressed: onCopy,
+                style: TextButton.styleFrom(
+                  foregroundColor: copied
+                      ? palette.accent
+                      : SonePalette.foreground,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: SoneSpace.sm,
+                    vertical: SoneSpace.xs,
+                  ),
+                  minimumSize: Size.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                icon: Icon(
+                  copied ? Icons.check_rounded : Icons.copy_rounded,
+                  size: 16,
+                ),
+                label: Text(
+                  copied ? l10n.transferCodeCopied : l10n.transferCopyCode,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: SoneSpace.xs),
+          SelectableText(
+            code,
+            key: const ValueKey('transfer-pairing-code'),
+            maxLines: 3,
+            style: SoneType.caption.copyWith(
+              fontFeatures: tabularFigures,
+              color: SonePalette.muted,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+final class _TransferModeSwitch extends StatelessWidget {
+  const _TransferModeSwitch({required this.usingCode, required this.onChanged});
+
+  final bool usingCode;
+  final ValueChanged<bool> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    return Container(
+      padding: const EdgeInsets.all(3),
+      decoration: BoxDecoration(
+        color: SonePalette.background,
+        borderRadius: BorderRadius.circular(SoneRadius.control),
+        border: Border.all(color: SonePalette.border),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: _TransferModeSegment(
+              key: const ValueKey('transfer-mode-camera'),
+              icon: Icons.qr_code_scanner_rounded,
+              label: l10n.transferModeCamera,
+              selected: !usingCode,
+              onTap: () => onChanged(false),
+            ),
+          ),
+          Expanded(
+            child: _TransferModeSegment(
+              key: const ValueKey('transfer-mode-code'),
+              icon: Icons.key_rounded,
+              label: l10n.transferModeCode,
+              selected: usingCode,
+              onTap: () => onChanged(true),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+final class _TransferModeSegment extends StatelessWidget {
+  const _TransferModeSegment({
+    required this.icon,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+    super.key,
+  });
+
+  final IconData icon;
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = SonePalette.of(context);
+    return Material(
+      color: selected ? palette.selected : Colors.transparent,
+      borderRadius: BorderRadius.circular(SoneRadius.control - 3),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(SoneRadius.control - 3),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(
+            horizontal: SoneSpace.sm,
+            vertical: SoneSpace.sm,
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                icon,
+                size: 16,
+                color: selected ? palette.accent : SonePalette.muted,
+              ),
+              const SizedBox(width: SoneSpace.xs),
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: SoneType.metadata.copyWith(
+                    color: selected
+                        ? SonePalette.foreground
+                        : SonePalette.muted,
+                    fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+final class _TransferCodeEntry extends StatelessWidget {
+  const _TransferCodeEntry({
+    required this.controller,
+    required this.focusNode,
+    required this.invalid,
+    required this.onChanged,
+    required this.onPaste,
+    required this.onSubmitted,
+  });
+
+  final TextEditingController controller;
+  final FocusNode focusNode;
+  final bool invalid;
+  final VoidCallback onChanged;
+  final VoidCallback onPaste;
+  final VoidCallback onSubmitted;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final palette = SonePalette.of(context);
+    final errorColor = Theme.of(context).colorScheme.error;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        TextField(
+          key: const ValueKey('transfer-code-input'),
+          controller: controller,
+          focusNode: focusNode,
+          minLines: 2,
+          maxLines: 3,
+          autocorrect: false,
+          enableSuggestions: false,
+          textInputAction: TextInputAction.done,
+          onChanged: (_) => onChanged(),
+          onSubmitted: (_) => onSubmitted(),
+          style: SoneType.metadata.copyWith(
+            fontFeatures: tabularFigures,
+            color: SonePalette.foreground,
+          ),
+          decoration: InputDecoration(
+            labelText: l10n.transferCodeLabel,
+            hintText: l10n.transferCodeHint,
+            alignLabelWithHint: true,
+            hintStyle: SoneType.metadata.copyWith(
+              fontFeatures: tabularFigures,
+              color: SonePalette.dim,
+            ),
+            filled: true,
+            fillColor: SonePalette.background,
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(SoneRadius.control),
+              borderSide: const BorderSide(color: SonePalette.border),
+            ),
+            enabledBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(SoneRadius.control),
+              borderSide: BorderSide(
+                color: invalid ? errorColor : SonePalette.border,
+              ),
+            ),
+            focusedBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(SoneRadius.control),
+              borderSide: BorderSide(
+                color: invalid ? errorColor : palette.accent,
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: SoneSpace.sm),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: OutlinedButton.icon(
+            key: const ValueKey('transfer-paste-code'),
+            onPressed: onPaste,
+            icon: const Icon(Icons.content_paste_rounded, size: 16),
+            label: Text(l10n.transferPasteCode),
+          ),
+        ),
+        if (invalid) ...[
+          const SizedBox(height: SoneSpace.sm),
+          Semantics(
+            liveRegion: true,
+            child: Text(
+              l10n.transferInvalidCode,
+              style: SoneType.metadata.copyWith(color: errorColor),
+            ),
+          ),
+        ],
+      ],
     );
   }
 }

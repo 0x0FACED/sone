@@ -364,4 +364,89 @@ void main() {
       );
     },
   );
+
+  test(
+    'reverse transfer exports desktop edits and playlists back into second device transferred_music',
+    () async {
+      final desktopFolder = music('desktop_src');
+      final phoneFolder = music('phone_dst');
+      final sharedFile = File('${desktopFolder.path}/Shared.mp3')
+        ..writeAsStringSync('shared bytes');
+      final desktopNewFile = File('${desktopFolder.path}/Desktop New.mp3')
+        ..writeAsStringSync('desktop new bytes');
+      final phoneExistingFile = File('${phoneFolder.path}/Original.mp3')
+        ..writeAsStringSync('shared bytes');
+      final phoneOnlyFile = File('${phoneFolder.path}/Phone Only.mp3')
+        ..writeAsStringSync('phone only bytes');
+
+      final desktop = open('desktop_src', folders: [desktopFolder]);
+      final phone = open('phone_dst', folders: [phoneFolder]);
+      addTearDown(desktop.close);
+      addTearDown(phone.close);
+      await desktop.rescan();
+      await phone.rescan();
+
+      await desktop.updateTrackMetadata(
+        path: sharedFile.path,
+        title: 'Desktop Retitled',
+        artist: 'Desktop Artist',
+      );
+      desktop.setFavorite(desktopNewFile.path, true);
+      final playlist = desktop.createPlaylist(
+        'To Phone',
+        initialTrackKey: sharedFile.path,
+      )!;
+      desktop.addTracksToPlaylist(playlist.id, [desktopNewFile.path]);
+
+      final receiver = await LanReceiver.openExchange(
+        loopbackOnly: true,
+        receive: (head, requestBlobs, isCancelled) async {
+          await phone.importLibraryDelta(
+            head,
+            requestBlobs,
+            isCancelled: isCancelled,
+          );
+        },
+      );
+      final sender = await LanSender.connect(
+        receiver.code,
+        allowLoopback: true,
+      );
+      final export = desktop.exportLibraryDelta();
+      await sender.sendExchange(head: export.head, tail: export.tail);
+      final senderSummary = await export.summary;
+      await receiver.done;
+      await sender.close();
+      await receiver.close();
+
+      expect(senderSummary.received, isFalse);
+      expect(senderSummary.transferredFiles, 1); // Only desktopNewFile
+      expect(
+        senderSummary.skippedFiles,
+        1,
+      ); // sharedFile matched phoneExistingFile
+
+      final importedTrack = phone.tracks.singleWhere(
+        (t) => t.title == 'Desktop New',
+      );
+      expect(
+        importedTrack.localPath,
+        startsWith('${root.path}/phone_dst/transferred_music/'),
+      );
+      expect(phone.favoritePaths, contains(importedTrack.localPath));
+
+      final matchedOnPhone = phone.tracks.singleWhere(
+        (t) => t.localPath == phoneExistingFile.path,
+      );
+      expect(matchedOnPhone.title, 'Desktop Retitled');
+      expect(matchedOnPhone.artist, 'Desktop Artist');
+
+      expect(
+        phone.tracks.any((t) => t.localPath == phoneOnlyFile.path),
+        isTrue,
+      );
+      expect(phone.userPlaylists.single.name, 'To Phone');
+      expect(phone.userPlaylists.single.trackKeys.length, 2);
+    },
+  );
 }

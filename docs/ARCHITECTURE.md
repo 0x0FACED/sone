@@ -213,11 +213,12 @@ the next source scan.
 
 ### Local library transfer
 
-Android sends; Linux, Windows and macOS receive from
-**Settings → Local network transfer**.
+Every supported platform (Android, Linux, Windows and macOS) offers both
+**Receive library** and **Send library** under **Settings → Local network transfer**.
 `LanReceiver` binds an ephemeral IPv4 port, accepts one authenticated peer and
-stops listening once paired. The QR carries private endpoints and a random
-256-bit secret; unclaimed codes expire after two minutes. Both peers prove
+stops listening once paired. The pairing payload (`sone-transfer:2:...`, shown
+both as a QR code and as a copyable pairing code) carries private endpoints and
+a random 256-bit secret; unclaimed codes expire after two minutes. Both peers prove
 knowledge of the secret using HKDF-SHA-256 and HMAC-SHA-256 with fresh
 challenges. Ordered ChaCha20-Poly1305 frames authenticate the data, completion
 and acknowledgement; the receiver acknowledges only after catalog publication.
@@ -235,10 +236,11 @@ verified before publication in `transferred_music/` next to the local database. 
 stay local. Queue order, selected track and seek position are session state;
 they never start audio automatically on import.
 
-All desktop targets run the same Dart listener. macOS needs
-`com.apple.security.network.server` in both entitlement files because the app is
-sandboxed; Windows lets the OS firewall prompt on the first bind. Sending needs
-the Android camera scanner, so no desktop target offers it.
+All targets run the same Dart listener and sender. macOS needs
+`com.apple.security.network.server` and `com.apple.security.network.client` in
+both entitlement files because the app is sandboxed; Windows lets the OS firewall
+prompt on the first bind. Android sending offers both the camera QR scanner and
+manual pairing code entry; desktop sending opens directly in pairing code entry.
 
 Dependencies: [`cryptography` 2.9.0](https://pub.dev/packages/cryptography/versions/2.9.0)
 (Apache-2.0) provides the cross-platform primitives. [`qr_flutter` 4.1.0](https://pub.dev/packages/qr_flutter/versions/4.1.0)
