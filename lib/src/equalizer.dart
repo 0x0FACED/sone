@@ -308,22 +308,22 @@ final class EqualizerPrefs {
     );
   }
 
-  /// Builds the `libmpv` `af` property value for this configuration.
-  /// Returns an empty string when disabled or completely flat.
+  /// Builds the `libmpv` `af` property value for this equalizer curve.
+  ///
+  /// Preamp is applied separately through `libmpv`'s native `volume-gain`
+  /// property instead of FFmpeg's `volume` filter, because prebuilt Android and
+  /// macOS `libavfilter` binaries only compile `equalizer` without `volume`.
+  ///
+  /// Returns an empty string when disabled; otherwise mounts a fixed 10-band
+  /// labeled `lavfi` graph so live band changes update gains in-place via
+  /// `af-command` without rebuilding the filter graph.
   String buildMpvFilter() {
     if (!enabled) return '';
-    final nodes = <String>[];
-    if (preampDb.abs() >= 0.05) {
-      nodes.add('volume=volume=${preampDb.toStringAsFixed(1)}dB');
-    }
-    for (var i = 0; i < bandCount; i++) {
-      final gain = bands[i];
-      if (gain.abs() < 0.05) continue;
-      final freq = bandFrequencies[i];
-      nodes.add('equalizer=f=$freq:t=q:w=1.41:g=${gain.toStringAsFixed(1)}');
-    }
-    if (nodes.isEmpty) return '';
-    return 'lavfi=[${nodes.join(',')}]';
+    final nodes = <String>[
+      for (var i = 0; i < bandCount; i++)
+        'equalizer@b$i=f=${bandFrequencies[i]}:t=q:w=1.41:g=${bands[i].toStringAsFixed(1)}',
+    ];
+    return '@eq:lavfi=[${nodes.join(',')}]';
   }
 
   String encode() => jsonEncode({

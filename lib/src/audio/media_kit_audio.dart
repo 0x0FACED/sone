@@ -33,12 +33,21 @@ final class MediaKitAudioEngine
   _FadeSession? _fade;
   double _volume = 1;
   EqualizerPrefs _equalizer = EqualizerPrefs();
-  String _appliedFilter = '';
+  EqualizerPrefs _appliedEqualizer = EqualizerPrefs();
   Timer? _eqCooldown;
   bool _eqDirty = false;
   bool _disposed = false;
 
+  /// Combines crossfade linear [gain] and active equalizer preamp into a single
+  /// `libmpv` `volume-gain` value in dB (clamped to mpv's default [-96, 12]).
+  static double combineVolumeGainDb(double gain, EqualizerPrefs equalizer) {
+    final fadeDb = _PlayerSlot._gainToDb(gain);
+    final preampDb = equalizer.enabled ? equalizer.preampDb : 0.0;
+    return (fadeDb + preampDb).clamp(-96.0, 12.0).toDouble();
+  }
+
   _PlayerSlot _createSlot() => _PlayerSlot(
+    initialEqualizer: _equalizer,
     onProgress: _onSlotProgress,
     onEnded: _onSlotEnded,
     onFailed: _onSlotFailed,
@@ -97,7 +106,13 @@ final class MediaKitAudioEngine
     _stopFadeTimer();
     await cancelPrepared();
     await _stopIncomingSlot();
-    return _active.open(localPath, session, masterVolume: _volume, gain: 1.0);
+    return _active.open(
+      localPath,
+      session,
+      masterVolume: _volume,
+      gain: 1.0,
+      equalizer: _equalizer,
+    );
   }
 
   @override
@@ -127,6 +142,7 @@ final class MediaKitAudioEngine
         _preparedSessionTag,
         masterVolume: _volume,
         gain: 0.0,
+        equalizer: _equalizer,
       );
       if (_disposed ||
           !identical(_prepared, slot) ||
@@ -190,6 +206,7 @@ final class MediaKitAudioEngine
         nextSession,
         masterVolume: _volume,
         gain: 0.0,
+        equalizer: _equalizer,
       );
       if (progress == null || _disposed) return false;
     }
@@ -372,12 +389,12 @@ final class MediaKitAudioEngine
 
   Future<void> _flushEqualizer() async {
     if (_disposed) return;
-    final spec = _equalizer.buildMpvFilter();
-    if (spec == _appliedFilter) return;
-    _appliedFilter = spec;
+    final next = _equalizer;
+    if (next == _appliedEqualizer) return;
+    _appliedEqualizer = next;
     await Future.wait([
-      _primary.setFilter(spec),
-      if (_secondary != null) _secondary!.setFilter(spec),
+      _primary.setEqualizer(next),
+      if (_secondary != null) _secondary!.setEqualizer(next),
     ]);
   }
 
@@ -420,10 +437,11 @@ final class _FadeSession {
 
 final class _PlayerSlot {
   _PlayerSlot({
+    required EqualizerPrefs initialEqualizer,
     required this.onProgress,
     required this.onEnded,
     required this.onFailed,
-  });
+  }) : _equalizer = initialEqualizer;
 
   final void Function(
     _PlayerSlot slot,
@@ -446,7 +464,13 @@ final class _PlayerSlot {
   bool _seekable = false;
   double _gain = 1.0;
   double _masterVolume = 1.0;
-  String _filterSpec = '';
+  EqualizerPrefs _equalizer;
+  String _lastSetAfSpec = '';
+  bool _filterMounted = false;
+  final List<double> _mountedBands = List<double>.filled(
+    EqualizerPrefs.bandCount,
+    0.0,
+  );
   _OpenRequest? _opening;
   Completer<Duration?>? _seeking;
 
@@ -503,7 +527,7 @@ final class _PlayerSlot {
     }
     await _applyMasterVolume();
     await _applyGain();
-    await _applyFilter();
+    await _mountFilter();
     await _player.observeProperty('seeking', _onSeekingChanged);
     await _player.observeProperty('idle-active', (value) async {
       if (value == 'yes' && _session != null) _onError();
@@ -519,11 +543,8 @@ final class _PlayerSlot {
   Future<void> _applyGain() async {
     final native = _native;
     if (native == null) return;
-    await native.command([
-      'set',
-      'volume-gain',
-      _gainToDb(_gain).toStringAsFixed(2),
-    ]);
+    final totalDb = MediaKitAudioEngine.combineVolumeGainDb(_gain, _equalizer);
+    await native.command(['set', 'volume-gain', totalDb.toStringAsFixed(2)]);
   }
 
   static double _gainToDb(double gain) {
@@ -532,15 +553,52 @@ final class _PlayerSlot {
     return db.clamp(-96.0, 0.0);
   }
 
-  Future<void> setFilter(String filterSpec) async {
-    _filterSpec = filterSpec;
-    await _applyFilter();
-  }
-
-  Future<void> _applyFilter() async {
+  Future<void> setEqualizer(EqualizerPrefs next) async {
+    final prev = _equalizer;
+    _equalizer = next;
     final native = _native;
     if (native == null) return;
-    await native.command(['set', 'af', _filterSpec]);
+
+    final prevPreamp = prev.enabled ? prev.preampDb : 0.0;
+    final nextPreamp = next.enabled ? next.preampDb : 0.0;
+    if ((prevPreamp - nextPreamp).abs() >= 0.05) {
+      await _applyGain();
+    }
+
+    // Without a live stream or when toggling enable state, replace `af` cleanly.
+    if (!next.enabled || !prev.enabled || !_filterMounted || _session == null) {
+      if (_lastSetAfSpec != next.buildMpvFilter()) {
+        await _mountFilter();
+      }
+      return;
+    }
+
+    // Live in-place coefficient update: update only changed bands via
+    // `af-command` so libmpv keeps its filter state and avoids audible clicks.
+    for (var i = 0; i < EqualizerPrefs.bandCount; i++) {
+      final gain = next.bands[i];
+      if ((gain - _mountedBands[i]).abs() < 0.05) continue;
+      await native.command([
+        'af-command',
+        'eq',
+        'gain',
+        gain.toStringAsFixed(1),
+        'equalizer@b$i',
+      ]);
+      _mountedBands[i] = gain;
+    }
+  }
+
+  Future<void> _mountFilter() async {
+    final native = _native;
+    if (native == null) return;
+    final spec = _equalizer.buildMpvFilter();
+    await native.command(['set', 'af', spec]);
+    _lastSetAfSpec = spec;
+    _filterMounted = _equalizer.enabled;
+    for (var i = 0; i < EqualizerPrefs.bandCount; i++) {
+      _mountedBands[i] = _equalizer.enabled ? _equalizer.bands[i] : 0.0;
+    }
   }
 
   Future<AudioProgress?> open(
@@ -548,11 +606,13 @@ final class _PlayerSlot {
     int session, {
     required double masterVolume,
     required double gain,
+    required EqualizerPrefs equalizer,
   }) async {
     final request = _OpenRequest();
     _opening = request;
     _masterVolume = masterVolume;
     _gain = gain;
+    _equalizer = equalizer;
     try {
       final path = File(localPath).absolute.path;
       if (await FileSystemEntity.type(path) != FileSystemEntityType.file) {
@@ -568,6 +628,10 @@ final class _PlayerSlot {
       if (!identical(_opening, request)) return null;
       await _applyGain();
       if (!identical(_opening, request)) return null;
+      if (_lastSetAfSpec != _equalizer.buildMpvFilter()) {
+        await _mountFilter();
+        if (!identical(_opening, request)) return null;
+      }
       request.path = path;
       // Pass an absolute filename as a single libmpv command argument instead
       // of passing it through media_kit's temporary text playlist.

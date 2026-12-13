@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:sone/src/audio/media_kit_audio.dart';
 import 'package:sone/src/equalizer.dart';
 import 'package:sone/src/local/local_library.dart';
 import 'package:sone/src/playback.dart';
@@ -77,25 +78,71 @@ void main() {
       },
     );
 
-    test('buildMpvFilter omits zero bands and handles disabled/flat state', () {
-      final flatEnabled = EqualizerPrefs().setEnabled(true);
-      expect(flatEnabled.buildMpvFilter(), '');
+    test(
+      'buildMpvFilter emits labeled 10-band equalizer without lavfi volume',
+      () {
+        final flatEnabled = EqualizerPrefs().setEnabled(true);
+        expect(
+          flatEnabled.buildMpvFilter(),
+          '@eq:lavfi=['
+          'equalizer@b0=f=31:t=q:w=1.41:g=0.0,'
+          'equalizer@b1=f=62:t=q:w=1.41:g=0.0,'
+          'equalizer@b2=f=125:t=q:w=1.41:g=0.0,'
+          'equalizer@b3=f=250:t=q:w=1.41:g=0.0,'
+          'equalizer@b4=f=500:t=q:w=1.41:g=0.0,'
+          'equalizer@b5=f=1000:t=q:w=1.41:g=0.0,'
+          'equalizer@b6=f=2000:t=q:w=1.41:g=0.0,'
+          'equalizer@b7=f=4000:t=q:w=1.41:g=0.0,'
+          'equalizer@b8=f=8000:t=q:w=1.41:g=0.0,'
+          'equalizer@b9=f=16000:t=q:w=1.41:g=0.0]',
+        );
 
-      final bass = flatEnabled.selectPreset('bass');
-      expect(
-        bass.buildMpvFilter(),
-        'lavfi=[volume=volume=-2.5dB,'
-        'equalizer=f=31:t=q:w=1.41:g=5.5,'
-        'equalizer=f=62:t=q:w=1.41:g=4.5,'
-        'equalizer=f=125:t=q:w=1.41:g=3.0,'
-        'equalizer=f=250:t=q:w=1.41:g=1.0,'
-        'equalizer=f=4000:t=q:w=1.41:g=0.5,'
-        'equalizer=f=8000:t=q:w=1.41:g=1.0,'
-        'equalizer=f=16000:t=q:w=1.41:g=1.0]',
-      );
+        final bass = flatEnabled.selectPreset('bass');
+        final filter = bass.buildMpvFilter();
+        expect(filter, isNot(contains('volume=')));
+        expect(
+          filter,
+          '@eq:lavfi=['
+          'equalizer@b0=f=31:t=q:w=1.41:g=5.5,'
+          'equalizer@b1=f=62:t=q:w=1.41:g=4.5,'
+          'equalizer@b2=f=125:t=q:w=1.41:g=3.0,'
+          'equalizer@b3=f=250:t=q:w=1.41:g=1.0,'
+          'equalizer@b4=f=500:t=q:w=1.41:g=0.0,'
+          'equalizer@b5=f=1000:t=q:w=1.41:g=0.0,'
+          'equalizer@b6=f=2000:t=q:w=1.41:g=0.0,'
+          'equalizer@b7=f=4000:t=q:w=1.41:g=0.5,'
+          'equalizer@b8=f=8000:t=q:w=1.41:g=1.0,'
+          'equalizer@b9=f=16000:t=q:w=1.41:g=1.0]',
+        );
 
-      expect(bass.setEnabled(false).buildMpvFilter(), '');
-    });
+        expect(bass.setEnabled(false).buildMpvFilter(), '');
+      },
+    );
+
+    test(
+      'combineVolumeGainDb applies active preamp alongside crossfade gain',
+      () {
+        final bassDisabled = EqualizerPrefs().selectPreset('bass');
+        expect(MediaKitAudioEngine.combineVolumeGainDb(1.0, bassDisabled), 0.0);
+
+        final bassEnabled = bassDisabled.setEnabled(true);
+        expect(MediaKitAudioEngine.combineVolumeGainDb(1.0, bassEnabled), -2.5);
+        expect(
+          MediaKitAudioEngine.combineVolumeGainDb(0.5, bassEnabled),
+          closeTo(-8.52, 0.05),
+        );
+
+        final boostedPreamp = bassEnabled.withPreamp(6.0);
+        expect(
+          MediaKitAudioEngine.combineVolumeGainDb(1.0, boostedPreamp),
+          6.0,
+        );
+        expect(
+          MediaKitAudioEngine.combineVolumeGainDb(0.0, boostedPreamp),
+          -90.0,
+        );
+      },
+    );
 
     test(
       'encode/decode roundtrips custom presets and handles malformed JSON',
