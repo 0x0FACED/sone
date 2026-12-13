@@ -66,6 +66,7 @@ final class _SettingsViewState extends State<SettingsView> {
       model.localeOverride,
       model.ambientArtwork,
       model.accent,
+      model.crossfade,
       ?widget.localLibrary,
       ?widget.session,
     ];
@@ -96,6 +97,7 @@ final class _SettingsViewState extends State<SettingsView> {
     final localeCode = model.localeOverride.value?.languageCode;
     final ambient = model.ambientArtwork.value;
     final accentPrefs = model.accent.value;
+    final crossfadePrefs = model.crossfade.value;
 
     final bottomPad = pad + (compact && model.miniPlayerVisible ? 92.0 : 0.0);
 
@@ -205,6 +207,25 @@ final class _SettingsViewState extends State<SettingsView> {
                   ),
                 ],
               ),
+            _SettingsGroup(
+              title: l10n.playbackSection,
+              children: [
+                _SwitchRow(
+                  icon: Icons.waves_rounded,
+                  title: l10n.crossfadeTitle,
+                  subtitle: l10n.crossfadeHint,
+                  switchKey: const ValueKey('crossfade-switch'),
+                  value: crossfadePrefs.enabled,
+                  onChanged: (value) => model.setCrossfade(enabled: value),
+                ),
+                _CrossfadeDurationPanel(
+                  enabled: crossfadePrefs.enabled,
+                  seconds: crossfadePrefs.clampedDurationSeconds,
+                  onChanged: (seconds) =>
+                      model.setCrossfade(durationSeconds: seconds),
+                ),
+              ],
+            ),
             _SettingsGroup(
               title: l10n.appearanceSection,
               children: [
@@ -686,6 +707,147 @@ final class _AmbientTargetsPanel extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: children,
+        ),
+      ),
+    );
+  }
+}
+
+final class _CrossfadeDurationPanel extends StatelessWidget {
+  const _CrossfadeDurationPanel({
+    required this.enabled,
+    required this.seconds,
+    required this.onChanged,
+  });
+
+  final bool enabled;
+  final int seconds;
+  final ValueChanged<int> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final palette = SonePalette.of(context);
+    final baseTheme = Theme.of(context).sliderTheme;
+    return AnimatedOpacity(
+      opacity: enabled ? 1 : 0.55,
+      duration: MediaQuery.disableAnimationsOf(context)
+          ? Duration.zero
+          : const Duration(milliseconds: 160),
+      child: Container(
+        color: SonePalette.background.withValues(alpha: 0.35),
+        padding: const EdgeInsets.fromLTRB(
+          SoneSpace.lg,
+          SoneSpace.md,
+          SoneSpace.lg,
+          SoneSpace.md,
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: SoneSpace.sm,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    l10n.crossfadeDuration,
+                    style: SoneType.body.copyWith(
+                      fontSize: 13.5,
+                      color: enabled
+                          ? SonePalette.foreground
+                          : SonePalette.muted,
+                    ),
+                  ),
+                ),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: SoneSpace.sm + 2,
+                    vertical: 3,
+                  ),
+                  decoration: BoxDecoration(
+                    color: enabled
+                        ? palette.accent.withValues(alpha: 0.14)
+                        : SonePalette.elevated,
+                    borderRadius: BorderRadius.circular(SoneRadius.control),
+                    border: Border.all(
+                      color: enabled
+                          ? palette.accent.withValues(alpha: 0.35)
+                          : SonePalette.border,
+                    ),
+                  ),
+                  child: Text(
+                    l10n.crossfadeSeconds(seconds),
+                    key: const ValueKey('crossfade-duration-value'),
+                    style: SoneType.title.copyWith(
+                      fontSize: 13,
+                      fontFeatures: tabularFigures,
+                      color: enabled ? palette.accent : SonePalette.muted,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            SliderTheme(
+              data: baseTheme.copyWith(
+                trackHeight: 7,
+                thumbShape: const RoundSliderThumbShape(
+                  enabledThumbRadius: 9,
+                  disabledThumbRadius: 8,
+                ),
+                overlayShape: const RoundSliderOverlayShape(overlayRadius: 18),
+                tickMarkShape: const RoundSliderTickMarkShape(
+                  tickMarkRadius: 2.5,
+                ),
+                activeTickMarkColor: palette.onAccent.withValues(alpha: 0.65),
+                inactiveTickMarkColor: SonePalette.muted.withValues(
+                  alpha: 0.45,
+                ),
+                disabledActiveTickMarkColor: SonePalette.muted.withValues(
+                  alpha: 0.35,
+                ),
+                disabledInactiveTickMarkColor: SonePalette.muted.withValues(
+                  alpha: 0.25,
+                ),
+                showValueIndicator: ShowValueIndicator.never,
+              ),
+              child: Slider(
+                key: const ValueKey('crossfade-duration-slider'),
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                value: seconds.toDouble(),
+                min: CrossfadePrefs.minDurationSeconds.toDouble(),
+                max: CrossfadePrefs.maxDurationSeconds.toDouble(),
+                divisions:
+                    CrossfadePrefs.maxDurationSeconds -
+                    CrossfadePrefs.minDurationSeconds,
+                label: l10n.crossfadeSeconds(seconds),
+                onChanged: enabled ? (value) => onChanged(value.round()) : null,
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 2),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  for (
+                    var s = CrossfadePrefs.minDurationSeconds;
+                    s <= CrossfadePrefs.maxDurationSeconds;
+                    s++
+                  )
+                    Text(
+                      l10n.crossfadeSeconds(s),
+                      style: SoneType.time.copyWith(
+                        fontWeight: s == seconds
+                            ? FontWeight.w700
+                            : FontWeight.w500,
+                        color: s == seconds && enabled
+                            ? palette.accent
+                            : SonePalette.dim,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ],
         ),
       ),
     );

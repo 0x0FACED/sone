@@ -97,11 +97,13 @@ final class ShellController extends ChangeNotifier {
     this.demo = false,
     AmbientArtworkPrefs? ambientArtworkOverride,
     AccentPrefs? accentOverride,
+    CrossfadePrefs? crossfadeOverride,
   }) : _playback = playback,
        _localLibrary = localLibrary,
        _session = session,
        _ambientArtworkOverride = ambientArtworkOverride,
        _accentOverride = accentOverride,
+       _crossfadeOverride = crossfadeOverride,
        _tracks = demo ? _demoTracks() : const [],
        _state = playback.state {
     ambientArtwork.value =
@@ -110,6 +112,11 @@ final class ShellController extends ChangeNotifier {
         const AmbientArtworkPrefs();
     accent.value =
         accentOverride ?? localLibrary?.accentPrefs ?? const AccentPrefs();
+    crossfade.value =
+        crossfadeOverride ??
+        localLibrary?.crossfadePrefs ??
+        const CrossfadePrefs();
+    _playback.setCrossfade(crossfade.value.duration);
     if (demo) {
       _sources = _demoSources;
       for (final index in [2, 4, 7]) {
@@ -137,6 +144,7 @@ final class ShellController extends ChangeNotifier {
   final MusicSession? _session;
   final AmbientArtworkPrefs? _ambientArtworkOverride;
   final AccentPrefs? _accentOverride;
+  final CrossfadePrefs? _crossfadeOverride;
   final bool demo;
   late final StreamSubscription<PlaybackSnapshot> _playbackChanges;
   PlaybackSnapshot _state;
@@ -176,6 +184,7 @@ final class ShellController extends ChangeNotifier {
     const AmbientArtworkPrefs(),
   );
   final accent = ValueNotifier<AccentPrefs>(const AccentPrefs());
+  final crossfade = ValueNotifier<CrossfadePrefs>(const CrossfadePrefs());
 
   bool get isPlaying => _state.status == PlaybackStatus.playing;
   bool get isLoading => _state.isLoading;
@@ -547,6 +556,20 @@ final class ShellController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setCrossfade({bool? enabled, int? durationSeconds}) {
+    final next = crossfade.value.copyWith(
+      enabled: enabled,
+      durationSeconds: durationSeconds,
+    );
+    if (crossfade.value == next) return;
+    crossfade.value = next;
+    _playback.setCrossfade(next.duration);
+    if (_crossfadeOverride == null) {
+      unawaited(_localLibrary?.setCrossfadePrefs(next));
+    }
+    notifyListeners();
+  }
+
   bool isLocalSource(String source) => source.startsWith('local:');
 
   LocalFolder? localFolderForSource(String source) {
@@ -875,6 +898,12 @@ final class ShellController extends ChangeNotifier {
         accent.value != local.accentPrefs) {
       accent.value = local.accentPrefs;
     }
+    if (local != null &&
+        _crossfadeOverride == null &&
+        crossfade.value != local.crossfadePrefs) {
+      crossfade.value = local.crossfadePrefs;
+      _playback.setCrossfade(crossfade.value.duration);
+    }
     final session = _session;
     final ready = session != null && session.stage == SessionStage.ready;
     final sessionReset = !ready && _sessionReady;
@@ -1112,6 +1141,7 @@ final class ShellController extends ChangeNotifier {
     localeOverride.dispose();
     ambientArtwork.dispose();
     accent.dispose();
+    crossfade.dispose();
     super.dispose();
   }
 }

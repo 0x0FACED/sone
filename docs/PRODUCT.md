@@ -18,13 +18,13 @@ Linux desktop first (including Wayland). Desktop keyboard and mouse interactions
 - Authentication including applicable Telegram 2FA and recoverable errors.
 - Source management and incremental, resumable synchronization.
 - Tracks list with artwork, title, artist, duration, source and date where available; inline local search by title, artist and album, and sorting.
-- Persistent queue, favorites and local playlists; previous/next, volume, seek, shuffle and repeat.
+- Persistent queue, favorites and local playlists; previous/next, volume, seek, shuffle, repeat and optional crossfade (1–6 s).
 - On-demand download, bounded disk cache, prefetch upcoming tracks, cancellation and error/retry UX.
 - Linux media integration; settings, sign out and clear local data.
 - Explicit one-way LAN transfer of an Android local library to a Linux, Windows or macOS desktop via a temporary QR code. Preserve receiver-only media; replace metadata, custom art and favorites on exact matches, and update previously imported playlists in place.
 
 ## Not MVP
-True streaming by byte range, crossfade, gapless, EQ, lyrics, Last.fm, continuous or bidirectional cross-device sync and other music sources. No music download scraping, recommendation service or social feed. (Opt-in/configurable cover art lookup from open music catalogs for tracks without embedded artwork is cached locally on disk.)
+True streaming by byte range, gapless, EQ, lyrics, Last.fm, continuous or bidirectional cross-device sync and other music sources. No music download scraping, recommendation service or social feed. (Opt-in/configurable cover art lookup from open music catalogs for tracks without embedded artwork is cached locally on disk.)
 
 ## Future: discovery and import
 Keep external discovery separate from the local library filter. A dedicated

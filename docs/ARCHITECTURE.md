@@ -19,10 +19,14 @@ Use account + chat ID + message ID as source identity; do not assume Telegram fi
 
 Playback owns queue, current track, repeat/shuffle, position and transport state. Guard against stale downloads on rapid track changes. A cache entry in use must not be evicted. Initial playback strategy: complete download, then play locally; prefetch next tracks under bounded concurrency. Offline playback only for available cached files. True range streaming is deferred.
 
-The controller opens one file at a time. Disable libmpv's `gapless-audio`
+The controller opens one file at a time by default. Disable libmpv's `gapless-audio`
 for this model: the native EOF event must wait for the output buffer to
 drain before the controller stops or opens another file. Neither catalog
-duration nor the last position update is a completion signal.
+duration nor the last position update is a completion signal. When optional
+crossfade is enabled (1–6 s), `MediaKitAudioEngine` lazily allocates a second
+`NativePlayer` slot to pre-open the next ready track and applies an equal-power
+(`sin`/`cos`) ramp while keeping `userVolume` separate and unloading the fading
+slot as soon as the transition completes.
 
 ## First spike acceptance
 On Linux: authorize a real account using locally supplied Telegram API credentials, select one chat, index audio, download and play a track, seek/pause/resume, switch tracks, verify MPRIS via `playerctl`. Restart and verify local catalog/session persistence. Document packaging constraints, credentials handling and any unresolved risks. Use local fixtures for automated tests; never require real credentials in CI.

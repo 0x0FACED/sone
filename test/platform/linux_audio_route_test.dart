@@ -117,6 +117,65 @@ exec tail -n +1 -s .01 -f "$root/events"
       await _until(() => playback.state.status == PlaybackStatus.paused);
       expect(engine.pauses, 1);
     });
+
+    test(
+      'two Sone streams on the same sink during crossfade still detect sink loss',
+      () async {
+        final events = _file(directory, 'events')..createSync();
+        final lists = _file(directory, 'lists')..createSync();
+        final snapshot = _file(directory, 'snapshot');
+        final pactl = await _executable(directory, 'pactl', r'''
+case "$1" in
+  subscribe) exec tail -n +1 -s .01 -f "${0%/*}/events" ;;
+  -f) cat "${0%/*}/snapshot"; printf x >> "${0%/*}/lists" ;;
+  *) exit 1 ;;
+esac
+''');
+        snapshot.writeAsStringSync(
+          jsonEncode({
+            'sinks': [
+              {'index': 10, 'name': 'output-10'},
+              {'index': 11, 'name': 'output-11'},
+            ],
+            'clients': [
+              {
+                'index': 31,
+                'properties': {'application.process.id': '$pid'},
+              },
+            ],
+            'cards': [],
+            'sink_inputs': [
+              {
+                'index': 21,
+                'client': '31',
+                'sink': 10,
+                'properties': {'application.name': 'Sone'},
+              },
+              {
+                'index': 22,
+                'client': '31',
+                'sink': 10,
+                'properties': {'application.name': 'Sone'},
+              },
+            ],
+          }),
+        );
+        await _play(playback);
+        final monitor = LinuxAudioRouteMonitor.start(playback, pactl: pactl);
+        addTearDown(monitor.close);
+        await _until(() => lists.lengthSync() >= 2);
+
+        final before = lists.lengthSync();
+        snapshot.writeAsStringSync(_pulse(11, [11]));
+        events.writeAsStringSync(
+          "Event 'remove' on sink #10\n",
+          mode: FileMode.append,
+        );
+        await _until(() => lists.lengthSync() > before);
+        await _until(() => playback.state.status == PlaybackStatus.paused);
+        expect(engine.pauses, 1);
+      },
+    );
   }, skip: !Platform.isLinux);
 }
 

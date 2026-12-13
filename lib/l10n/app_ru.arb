@@ -313,5 +313,11 @@
   "duplicatesTitle": "Возможные дубликаты",
   "duplicatesSubtitle": "Выберите, какую копию оставить в медиатеке. Сами файлы на диске не удаляются.",
   "keepSelectedCopy": "Скрыть лишние",
-  "keepAllCopies": "Оставить все"
+  "keepAllCopies": "Оставить все",
+  "playbackSection": "Воспроизведение",
+  "crossfadeTitle": "Плавный переход (Crossfade)",
+  "crossfadeHint": "Плавно смешивает концовку текущего трека и начало следующего.",
+  "crossfadeDuration": "Длительность перехода",
+  "crossfadeSeconds": "{seconds} с",
+  "@crossfadeSeconds": {"placeholders": {"seconds": {"type": "int"}}}
 }

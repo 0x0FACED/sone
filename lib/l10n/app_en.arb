@@ -339,5 +339,11 @@
   "duplicatesTitle": "Possible duplicates",
   "duplicatesSubtitle": "Choose which copy to keep in your library. Files on disk are not deleted.",
   "keepSelectedCopy": "Hide other copies",
-  "keepAllCopies": "Keep all"
+  "keepAllCopies": "Keep all",
+  "playbackSection": "Playback",
+  "crossfadeTitle": "Crossfade",
+  "crossfadeHint": "Smoothly overlaps the end of the current track into the next.",
+  "crossfadeDuration": "Transition duration",
+  "crossfadeSeconds": "{seconds} s",
+  "@crossfadeSeconds": {"placeholders": {"seconds": {"type": "int"}}}
 }

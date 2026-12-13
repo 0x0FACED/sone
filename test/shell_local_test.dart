@@ -640,11 +640,12 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byType(SearchView), findsOneWidget);
 
-      // Tapping Settings in bottom navigation shows artwork toggle and About section,
-      // and hides the removed Playback section.
+      // Tapping Settings in bottom navigation shows Playback (crossfade),
+      // artwork toggle, and About section.
       await tester.tap(find.text('Settings'));
       await tester.pumpAndSettle();
-      expect(find.text('Playback'), findsNothing);
+      expect(find.text('Playback'), findsOneWidget);
+      expect(find.text('Crossfade'), findsOneWidget);
       await tester.ensureVisible(find.text('Fetch missing cover art'));
       await tester.pumpAndSettle();
       expect(localLibrary!.remoteArtworkEnabled, isTrue);

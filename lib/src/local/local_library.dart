@@ -391,6 +391,61 @@ final class AccentPrefs {
   int get hashCode => Object.hash(preset, followArtwork);
 }
 
+/// Persisted configuration for crossfading between consecutive tracks.
+@immutable
+final class CrossfadePrefs {
+  const CrossfadePrefs({
+    this.enabled = false,
+    this.durationSeconds = defaultDurationSeconds,
+  });
+
+  static const int minDurationSeconds = 1;
+  static const int maxDurationSeconds = 6;
+  static const int defaultDurationSeconds = 3;
+
+  final bool enabled;
+  final int durationSeconds;
+
+  int get clampedDurationSeconds =>
+      durationSeconds.clamp(minDurationSeconds, maxDurationSeconds);
+
+  Duration get duration =>
+      enabled ? Duration(seconds: clampedDurationSeconds) : Duration.zero;
+
+  CrossfadePrefs copyWith({bool? enabled, int? durationSeconds}) =>
+      CrossfadePrefs(
+        enabled: enabled ?? this.enabled,
+        durationSeconds: (durationSeconds ?? this.durationSeconds).clamp(
+          minDurationSeconds,
+          maxDurationSeconds,
+        ),
+      );
+
+  String encode() => '${enabled ? 1 : 0}:$clampedDurationSeconds';
+
+  static CrossfadePrefs decode(String raw) {
+    final parts = raw.split(':');
+    if (parts.length != 2) return const CrossfadePrefs();
+    final seconds = int.tryParse(parts[1]);
+    return CrossfadePrefs(
+      enabled: parts[0] == '1',
+      durationSeconds: (seconds ?? defaultDurationSeconds).clamp(
+        minDurationSeconds,
+        maxDurationSeconds,
+      ),
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is CrossfadePrefs &&
+      other.enabled == enabled &&
+      other.clampedDurationSeconds == clampedDurationSeconds;
+
+  @override
+  int get hashCode => Object.hash(enabled, clampedDurationSeconds);
+}
+
 /// Abstract lookup contract consumed by UI artwork widgets without coupling
 /// widgets to SQLite or HTTP details.
 abstract interface class RemoteArtworkResolver implements Listenable {
@@ -545,6 +600,7 @@ final class LocalLibraryController extends ChangeNotifier
   bool _remoteArtworkEnabled = true;
   AmbientArtworkPrefs _ambientArtworkPrefs = const AmbientArtworkPrefs();
   AccentPrefs _accentPrefs = const AccentPrefs();
+  CrossfadePrefs _crossfadePrefs = const CrossfadePrefs();
   String? _error;
   int _generation = 0;
   int _artworkRevision = 0;
@@ -567,6 +623,7 @@ final class LocalLibraryController extends ChangeNotifier
   bool get remoteArtworkEnabled => _remoteArtworkEnabled;
   AmbientArtworkPrefs get ambientArtworkPrefs => _ambientArtworkPrefs;
   AccentPrefs get accentPrefs => _accentPrefs;
+  CrossfadePrefs get crossfadePrefs => _crossfadePrefs;
   @override
   int get artworkRevision => _artworkRevision;
 
@@ -888,6 +945,14 @@ final class LocalLibraryController extends ChangeNotifier
     if (accentRows.isNotEmpty) {
       _accentPrefs = AccentPrefs.decode(accentRows.first['value'] as String);
     }
+    final crossfadeRows = _db.select(
+      "SELECT value FROM local_meta WHERE key = 'crossfade'",
+    );
+    if (crossfadeRows.isNotEmpty) {
+      _crossfadePrefs = CrossfadePrefs.decode(
+        crossfadeRows.first['value'] as String,
+      );
+    }
     _knownEmbeddedArt.clear();
     final embeddedRows = _db.select(
       'SELECT path, has_embedded FROM local_embedded_art',
@@ -949,6 +1014,17 @@ final class LocalLibraryController extends ChangeNotifier
     _db.execute(
       "INSERT OR REPLACE INTO local_meta (key, value) VALUES ('accent_theme', ?)",
       [prefs.encode()],
+    );
+    notifyListeners();
+  }
+
+  Future<void> setCrossfadePrefs(CrossfadePrefs prefs) async {
+    final normalized = prefs.copyWith();
+    if (_disposed || _crossfadePrefs == normalized) return;
+    _crossfadePrefs = normalized;
+    _db.execute(
+      "INSERT OR REPLACE INTO local_meta (key, value) VALUES ('crossfade', ?)",
+      [normalized.encode()],
     );
     notifyListeners();
   }

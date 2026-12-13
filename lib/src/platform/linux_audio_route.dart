@@ -321,12 +321,14 @@ _Snapshot? _pulseSnapshot(Object? json) {
   for (final input in _objects(root['sink_inputs'])) {
     final props = _object(input['properties']);
     if (!_owns(props, clients[_id(input['client'])] ?? const {})) continue;
-    if (foundInput) {
+    final sink = _id(input['sink']);
+    if (!foundInput) {
+      foundInput = true;
+      routedSink = sink;
+    } else if (routedSink != sink) {
       routedSink = null;
       break;
     }
-    foundInput = true;
-    routedSink = _id(input['sink']);
   }
   final cards = <String, Map<String, bool>>{};
   for (final card in _objects(root['cards'])) {
@@ -411,13 +413,11 @@ final class _PipeWireGraph {
   _Snapshot snapshot() {
     final cards = <String, Map<String, bool>>{};
     final sinks = <int, _Sink>{};
-    int? stream;
-    var ambiguous = false;
+    final streams = <int>{};
     for (final MapEntry(key: id, value: props) in _nodes.entries) {
       if (props['media.class'] == 'Stream/Output/Audio') {
         if (_owns(props, _clients[_id(props['client.id'])] ?? const {})) {
-          if (stream != null) ambiguous = true;
-          stream = id;
+          streams.add(id);
         }
         continue;
       }
@@ -454,9 +454,9 @@ final class _PipeWireGraph {
       }
     }
     int? sink;
-    if (stream != null && !ambiguous) {
+    if (streams.isNotEmpty) {
       for (final (from, to) in _links.values) {
-        if (from != stream || !sinks.containsKey(to)) continue;
+        if (!streams.contains(from) || !sinks.containsKey(to)) continue;
         if (sink != null && to != sink) {
           sink = null;
           break;
