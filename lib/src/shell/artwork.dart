@@ -557,6 +557,7 @@ final class _CancelToken {
 mixin _ArtworkResolutionMixin<T extends StatefulWidget> on State<T> {
   Uint8List? _bytes;
   String? _loadedKey;
+  bool _resolving = false;
   _ArtworkRequest? _request;
   _CancelToken? _remoteToken;
   RemoteArtworkResolver? _resolver;
@@ -620,6 +621,7 @@ mixin _ArtworkResolutionMixin<T extends StatefulWidget> on State<T> {
     final epoch = ++_artworkEpoch;
     _bytes = null;
     _loadedKey = null;
+    _resolving = false;
     final path = _targetLocalPath;
     if (path != null) {
       final cached = _ArtworkCache.peek(path);
@@ -633,6 +635,7 @@ mixin _ArtworkResolutionMixin<T extends StatefulWidget> on State<T> {
         return;
       }
       if (_resolver?.hasCustomArtwork(path) ?? false) {
+        _resolving = true;
         unawaited(_awaitCustomArtwork(epoch, path, _resolver!));
         return;
       }
@@ -644,6 +647,7 @@ mixin _ArtworkResolutionMixin<T extends StatefulWidget> on State<T> {
       final request = _ArtworkCache.acquire(path, priority: _targetPriority);
       _request = request;
       if (request != null) {
+        _resolving = true;
         unawaited(_awaitLocalRequest(epoch, path, request));
       }
       return;
@@ -660,6 +664,7 @@ mixin _ArtworkResolutionMixin<T extends StatefulWidget> on State<T> {
     final custom = await resolver.readCustomArtwork(path);
     if (!mounted || epoch != _artworkEpoch) return;
     if (custom != null) {
+      _resolving = false;
       _ArtworkCache.store(path, custom);
       setState(() {
         _bytes = custom;
@@ -676,8 +681,12 @@ mixin _ArtworkResolutionMixin<T extends StatefulWidget> on State<T> {
     final request = _ArtworkCache.acquire(path, priority: _targetPriority);
     _request = request;
     if (request != null) {
+      _resolving = true;
       unawaited(_awaitLocalRequest(epoch, path, request));
+      return;
     }
+    _resolving = false;
+    _onArtworkResolved();
   }
 
   Future<void> _awaitLocalRequest(
@@ -691,6 +700,7 @@ mixin _ArtworkResolutionMixin<T extends StatefulWidget> on State<T> {
     _request = null;
     _ArtworkCache.release(request);
     if (bytes != null) {
+      _resolving = false;
       setState(() {
         _bytes = bytes;
         _loadedKey = path;
@@ -703,16 +713,22 @@ mixin _ArtworkResolutionMixin<T extends StatefulWidget> on State<T> {
 
   void _tryRemoteFallback(int epoch, {bool notify = false}) {
     final resolver = _resolver;
-    if (resolver == null) return;
-    final remoteKey = RemoteArtworkStore.buildCacheKey(
-      title: _targetTitle,
-      artist: _targetArtist,
-      album: _targetAlbum,
-    );
-    if (remoteKey == null) return;
+    final remoteKey = resolver == null
+        ? null
+        : RemoteArtworkStore.buildCacheKey(
+            title: _targetTitle,
+            artist: _targetArtist,
+            album: _targetAlbum,
+          );
+    if (resolver == null || remoteKey == null) {
+      _resolving = false;
+      if (notify) _onArtworkResolved();
+      return;
+    }
     final fullKey = 'remote:$remoteKey';
     final cached = _ArtworkCache.peek(fullKey);
     if (cached.hit && cached.bytes != null) {
+      _resolving = false;
       if (notify) {
         setState(() {
           _bytes = cached.bytes;
@@ -725,6 +741,7 @@ mixin _ArtworkResolutionMixin<T extends StatefulWidget> on State<T> {
       }
       return;
     }
+    _resolving = true;
     final token = _CancelToken();
     _remoteToken = token;
     unawaited(_awaitRemoteLookup(fullKey, resolver, epoch, token));
@@ -744,14 +761,15 @@ mixin _ArtworkResolutionMixin<T extends StatefulWidget> on State<T> {
       isCancelled: () => token.cancelled,
     );
     if (!mounted || token.cancelled || epoch != _artworkEpoch) return;
+    _resolving = false;
     if (bytes != null) {
       _ArtworkCache.store(fullKey, bytes);
       setState(() {
         _bytes = bytes;
         _loadedKey = fullKey;
       });
-      _onArtworkResolved();
     }
+    _onArtworkResolved();
   }
 }
 
@@ -1035,7 +1053,7 @@ final class _AmbientImageCache {
       case AmbientBackdropPlacement.mainScreen:
         canvas.drawRect(
           rect,
-          Paint()..color = SonePalette.background.withValues(alpha: 0.52),
+          Paint()..color = SonePalette.background.withValues(alpha: 0.44),
         );
         canvas.drawRect(
           rect,
@@ -1045,12 +1063,12 @@ final class _AmbientImageCache {
               Offset.zero,
               Offset(0, h.toDouble()),
               const [
-                Color(0x8CFFFFFF),
+                Color(0x99FFFFFF),
                 Color(0xFFFFFFFF),
-                Color(0x8CFFFFFF),
+                Color(0x99FFFFFF),
                 Color(0x00FFFFFF),
               ],
-              const [0.0, 0.20, 0.46, 0.72],
+              const [0.0, 0.16, 0.50, 0.84],
             ),
         );
       case AmbientBackdropPlacement.playerCentered:
@@ -1089,25 +1107,31 @@ final class _SoneAmbientBackdropState extends State<SoneAmbientBackdrop>
     with
         SingleTickerProviderStateMixin,
         _ArtworkResolutionMixin<SoneAmbientBackdrop> {
-  static const _fadeOutDuration = Duration(milliseconds: 240);
-  static const _fadeInDuration = Duration(milliseconds: 280);
+  static const _crossfadeDuration = Duration(milliseconds: 360);
 
-  late final AnimationController _opacity = AnimationController(
-    vsync: this,
-    duration: _fadeInDuration,
-  )..addStatusListener(_onStatusChanged);
-  late final CurvedAnimation _curvedOpacity = CurvedAnimation(
-    parent: _opacity,
-    curve: Curves.easeInOutCubic,
-  );
+  late final AnimationController _progress;
+  late final CurvedAnimation _incomingOpacity;
+  late final Animation<double> _outgoingOpacity;
+
+  @override
+  void initState() {
+    super.initState();
+    _progress = AnimationController(vsync: this, duration: _crossfadeDuration)
+      ..addStatusListener(_onStatusChanged);
+    _incomingOpacity = CurvedAnimation(
+      parent: _progress,
+      curve: Curves.easeInOutCubic,
+    );
+    _outgoingOpacity = ReverseAnimation(_incomingOpacity);
+  }
 
   bool _initialized = false;
-  bool _fadingOut = false;
+  bool _baking = false;
   int _bakeEpoch = 0;
-  String? _displayedKey;
-  ui.Image? _displayedImage;
-  String? _pendingKey;
-  ui.Image? _pendingImage;
+  String? _currentKey;
+  ui.Image? _currentImage;
+  String? _outgoingKey;
+  ui.Image? _outgoingImage;
 
   @override
   String? get _targetLocalPath => widget.localPath;
@@ -1134,11 +1158,11 @@ final class _SoneAmbientBackdropState extends State<SoneAmbientBackdrop>
     if (!_initialized) {
       _initialized = true;
       final target = _resolveTargetSync();
-      _displayedKey = target.key;
-      _displayedImage = target.image;
-      _pendingKey = target.key;
-      _pendingImage = target.image?.clone();
-      _opacity.value = target.key == null ? 0.0 : 1.0;
+      if (!target.pending) {
+        _currentKey = target.key;
+        _currentImage = target.image;
+        _progress.value = target.key == null ? 0.0 : 1.0;
+      }
     } else {
       _syncTransition();
     }
@@ -1167,41 +1191,42 @@ final class _SoneAmbientBackdropState extends State<SoneAmbientBackdrop>
   @override
   void dispose() {
     _bakeEpoch++;
-    _curvedOpacity.dispose();
-    _opacity.dispose();
-    _displayedImage?.dispose();
-    _displayedImage = null;
-    _pendingImage?.dispose();
-    _pendingImage = null;
+    _incomingOpacity.dispose();
+    _progress.dispose();
+    _currentImage?.dispose();
+    _currentImage = null;
+    _outgoingImage?.dispose();
+    _outgoingImage = null;
     _disposeArtworkResolution();
     super.dispose();
   }
 
   void _onStatusChanged(AnimationStatus status) {
-    if (status == AnimationStatus.dismissed && _fadingOut && mounted) {
-      _fadingOut = false;
-      setState(() {
-        _displayedImage?.dispose();
-        _displayedKey = _pendingKey;
-        _displayedImage = _pendingImage?.clone();
-      });
-      if (_displayedKey != null) {
-        _opacity.duration = _fadeInDuration;
-        unawaited(_opacity.forward(from: 0.0));
-      }
+    if (status == AnimationStatus.completed &&
+        _outgoingKey != null &&
+        mounted) {
+      setState(_clearOutgoing);
     }
   }
 
-  ({String? key, ui.Image? image}) _resolveTargetSync() {
+  void _clearOutgoing() {
+    _outgoingImage?.dispose();
+    _outgoingImage = null;
+    _outgoingKey = null;
+  }
+
+  ({String? key, ui.Image? image, bool pending}) _resolveTargetSync() {
+    _baking = false;
     if (!widget.enabled) {
-      return (key: null, image: null);
+      return (key: null, image: null, pending: false);
     }
     final bytes = _bytes;
     final loadedKey = _loadedKey;
     if (bytes != null && loadedKey != null) {
       final key = 'bytes:$loadedKey:${widget.placement.name}';
       final cached = _AmbientImageCache.peekClone(key);
-      if (cached != null) return (key: key, image: cached);
+      if (cached != null) return (key: key, image: cached, pending: false);
+      _baking = true;
       unawaited(
         _bakeBytesAndTransition(
           epoch: ++_bakeEpoch,
@@ -1210,20 +1235,23 @@ final class _SoneAmbientBackdropState extends State<SoneAmbientBackdrop>
           placement: widget.placement,
         ),
       );
-      return (key: null, image: null);
+      return (key: null, image: null, pending: true);
+    }
+    if (_resolving) {
+      return (key: null, image: null, pending: true);
     }
     if (widget.demo && widget.artwork != null) {
       final key = 'demo:${widget.artwork}:${widget.placement.name}';
       final cached = _AmbientImageCache.peekClone(key);
-      if (cached != null) return (key: key, image: cached);
+      if (cached != null) return (key: key, image: cached, pending: false);
       final baked = _AmbientImageCache.bake(
         placement: widget.placement,
         demoArtwork: widget.artwork,
       );
       _AmbientImageCache.store(key, baked);
-      return (key: key, image: baked.clone());
+      return (key: key, image: baked.clone(), pending: false);
     }
-    return (key: null, image: null);
+    return (key: null, image: null, pending: false);
   }
 
   Future<void> _bakeBytesAndTransition({
@@ -1244,10 +1272,13 @@ final class _SoneAmbientBackdropState extends State<SoneAmbientBackdrop>
       );
       _AmbientImageCache.store(key, baked);
       if (!mounted || epoch != _bakeEpoch) return;
+      _baking = false;
       final clone = baked.clone();
       setState(() => _applyTarget(key, clone));
     } on Object {
-      // Malformed cover bytes fall back cleanly to no ambient layer.
+      if (!mounted || epoch != _bakeEpoch) return;
+      _baking = false;
+      setState(() => _applyTarget(null, null));
     } finally {
       source?.dispose();
       codec?.dispose();
@@ -1257,76 +1288,103 @@ final class _SoneAmbientBackdropState extends State<SoneAmbientBackdrop>
   void _syncTransition() {
     ++_bakeEpoch;
     final target = _resolveTargetSync();
+    if (target.pending || _baking) {
+      // Keep the previous cover steady while the next cover loads or bakes so
+      // transitions never dip through a dark frame before the crossfade begins.
+      return;
+    }
     _applyTarget(target.key, target.image);
   }
 
   void _applyTarget(String? key, ui.Image? image) {
-    if (key == _pendingKey) {
+    if (key == _currentKey) {
       image?.dispose();
       return;
     }
-    _pendingImage?.dispose();
-    _pendingKey = key;
-    _pendingImage = image;
 
     final reduced = MediaQuery.disableAnimationsOf(context);
     if (reduced) {
-      _opacity.stop();
-      _fadingOut = false;
-      _displayedImage?.dispose();
-      _displayedKey = key;
-      _displayedImage = image?.clone();
-      _opacity.value = key == null ? 0.0 : 1.0;
+      _progress.stop();
+      _clearOutgoing();
+      _currentImage?.dispose();
+      _currentKey = key;
+      _currentImage = image;
+      _progress.value = key == null ? 0.0 : 1.0;
       return;
     }
 
-    if (_displayedKey == null || _opacity.value == 0.0) {
-      _fadingOut = false;
-      _displayedImage?.dispose();
-      _displayedKey = key;
-      _displayedImage = image?.clone();
-      if (key != null) {
-        _opacity.duration = _fadeInDuration;
-        unawaited(_opacity.forward(from: 0.0));
-      }
-      return;
+    if (_progress.isAnimating &&
+        _progress.value < 0.5 &&
+        _outgoingImage != null) {
+      // If interrupted early, keep the dominant outgoing layer rather than
+      // flashing the barely visible intermediate cover.
+      _currentImage?.dispose();
+    } else {
+      _clearOutgoing();
+      _outgoingKey = _currentKey;
+      _outgoingImage = _currentImage;
     }
 
-    if (key == _displayedKey) {
-      _fadingOut = false;
-      _opacity.duration = _fadeInDuration;
-      unawaited(_opacity.forward());
+    _currentKey = key;
+    _currentImage = image;
+    if (_outgoingKey == null && _currentKey == null) {
+      _progress.value = 0.0;
       return;
     }
-
-    _fadingOut = true;
-    _opacity.duration = _fadeOutDuration;
-    unawaited(_opacity.reverse());
+    unawaited(_progress.forward(from: 0.0));
   }
+
+  static Widget _buildLayer(String key, ui.Image image) => KeyedSubtree(
+    key: ValueKey(key),
+    child: RawImage(
+      image: image,
+      fit: BoxFit.cover,
+      width: double.infinity,
+      height: double.infinity,
+      filterQuality: FilterQuality.low,
+    ),
+  );
 
   @override
   Widget build(BuildContext context) {
-    final image = _displayedImage;
-    final key = _displayedKey;
-    return IgnorePointer(
-      child: ExcludeSemantics(
-        child: image == null || key == null
-            ? const SizedBox.shrink()
-            : FadeTransition(
-                opacity: _curvedOpacity,
-                child: KeyedSubtree(
-                  key: ValueKey(key),
-                  child: RawImage(
-                    image: image,
-                    fit: BoxFit.cover,
-                    width: double.infinity,
-                    height: double.infinity,
-                    filterQuality: FilterQuality.low,
-                  ),
-                ),
-              ),
-      ),
-    );
+    final outgoingKey = _outgoingKey;
+    final outgoingImage = _outgoingImage;
+    final currentKey = _currentKey;
+    final currentImage = _currentImage;
+
+    final Widget content;
+    if (outgoingKey != null &&
+        outgoingImage != null &&
+        currentKey != null &&
+        currentImage != null) {
+      content = Stack(
+        fit: StackFit.expand,
+        children: [
+          FadeTransition(
+            opacity: _outgoingOpacity,
+            child: _buildLayer(outgoingKey, outgoingImage),
+          ),
+          FadeTransition(
+            opacity: _incomingOpacity,
+            child: _buildLayer(currentKey, currentImage),
+          ),
+        ],
+      );
+    } else if (currentKey != null && currentImage != null) {
+      content = FadeTransition(
+        opacity: _incomingOpacity,
+        child: _buildLayer(currentKey, currentImage),
+      );
+    } else if (outgoingKey != null && outgoingImage != null) {
+      content = FadeTransition(
+        opacity: _outgoingOpacity,
+        child: _buildLayer(outgoingKey, outgoingImage),
+      );
+    } else {
+      content = const SizedBox.shrink();
+    }
+
+    return IgnorePointer(child: ExcludeSemantics(child: content));
   }
 }
 

@@ -132,10 +132,10 @@ final class SoneSurface extends StatelessWidget {
         ? baseColor
         : switch (AmbientBackdropScope.of(context)) {
             AmbientBackdropMode.off => baseColor,
-            AmbientBackdropMode.fullScreen => baseColor.withValues(alpha: 0.76),
+            AmbientBackdropMode.fullScreen => baseColor.withValues(alpha: 0.56),
             AmbientBackdropMode.topGlow ||
             AmbientBackdropMode.topAndMiniPlayer => baseColor.withValues(
-              alpha: 0.86,
+              alpha: 0.68,
             ),
           };
     return Material(

@@ -680,49 +680,70 @@ void main() {
     }
   });
 
-  testWidgets('SoneAmbientBackdrop fades old cover out before fading new in', (
-    tester,
-  ) async {
-    _usePhoneSize(tester);
+  testWidgets(
+    'SoneAmbientBackdrop crossfades directly between covers without dipping to dark background',
+    (tester) async {
+      _usePhoneSize(tester);
 
-    Widget buildBackdrop(int? artwork) => MaterialApp(
-      home: SizedBox.expand(
-        child: SoneAmbientBackdrop(
-          placement: AmbientBackdropPlacement.mainScreen,
-          demo: true,
-          artwork: artwork,
-          title: 'Track $artwork',
+      Widget buildBackdrop(int? artwork) => MaterialApp(
+        home: SizedBox.expand(
+          child: SoneAmbientBackdrop(
+            placement: AmbientBackdropPlacement.mainScreen,
+            demo: true,
+            artwork: artwork,
+            title: 'Track $artwork',
+          ),
         ),
-      ),
-    );
+      );
 
-    await tester.pumpWidget(buildBackdrop(0));
-    await tester.pump();
-    FadeTransition fade() => tester.widget<FadeTransition>(
-      find.descendant(
-        of: find.byType(SoneAmbientBackdrop),
-        matching: find.byType(FadeTransition),
-      ),
-    );
-    expect(fade().opacity.value, 1.0);
-    expect(find.byKey(const ValueKey('demo:0:mainScreen')), findsOneWidget);
+      await tester.pumpWidget(buildBackdrop(0));
+      await tester.pump();
+      List<FadeTransition> fades() => tester
+          .widgetList<FadeTransition>(
+            find.descendant(
+              of: find.byType(SoneAmbientBackdrop),
+              matching: find.byType(FadeTransition),
+            ),
+          )
+          .toList();
+      expect(fades().length, 1);
+      expect(fades().single.opacity.value, 1.0);
+      expect(find.byKey(const ValueKey('demo:0:mainScreen')), findsOneWidget);
 
-    // Switching to cover 2 must first fade cover 0 down before swapping.
-    await tester.pumpWidget(buildBackdrop(2));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 120));
-    expect(fade().opacity.value, inExclusiveRange(0.0, 1.0));
-    expect(find.byKey(const ValueKey('demo:0:mainScreen')), findsOneWidget);
-    expect(find.byKey(const ValueKey('demo:2:mainScreen')), findsNothing);
+      // Switching to cover 2 crossfades both layers simultaneously (combined
+      // weight stays ~1.0 so it never dips to the bare dark background).
+      await tester.pumpWidget(buildBackdrop(2));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 180));
+      expect(find.byKey(const ValueKey('demo:0:mainScreen')), findsOneWidget);
+      expect(find.byKey(const ValueKey('demo:2:mainScreen')), findsOneWidget);
+      final midFades = fades();
+      expect(midFades.length, 2);
+      expect(midFades[0].opacity.value, inExclusiveRange(0.0, 1.0));
+      expect(midFades[1].opacity.value, inExclusiveRange(0.0, 1.0));
+      expect(
+        midFades[0].opacity.value + midFades[1].opacity.value,
+        closeTo(1.0, 0.001),
+      );
 
-    // Once fade-out finishes (240ms total), cover 2 swaps in and fades up.
-    await tester.pump(const Duration(milliseconds: 130));
-    expect(find.byKey(const ValueKey('demo:0:mainScreen')), findsNothing);
-    expect(find.byKey(const ValueKey('demo:2:mainScreen')), findsOneWidget);
+      // Once crossfade completes (360ms), outgoing layer is removed cleanly.
+      await tester.pump(const Duration(milliseconds: 220));
+      expect(find.byKey(const ValueKey('demo:0:mainScreen')), findsNothing);
+      expect(find.byKey(const ValueKey('demo:2:mainScreen')), findsOneWidget);
+      expect(fades().length, 1);
+      expect(fades().single.opacity.value, 1.0);
 
-    await tester.pump(const Duration(milliseconds: 300));
-    expect(fade().opacity.value, 1.0);
-  });
+      // Switching to a coverless track fades the outgoing layer smoothly to 0.
+      await tester.pumpWidget(buildBackdrop(null));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 180));
+      expect(find.byKey(const ValueKey('demo:2:mainScreen')), findsOneWidget);
+      expect(fades().single.opacity.value, inExclusiveRange(0.0, 1.0));
+
+      await tester.pump(const Duration(milliseconds: 220));
+      expect(find.byType(RawImage), findsNothing);
+    },
+  );
 
   testWidgets('Settings ambient switch gates and controls the three targets', (
     tester,
