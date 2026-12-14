@@ -6,7 +6,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../l10n/generated/app_localizations.dart';
+import '../discovery/external_search_controller.dart';
+import '../discovery/yt_dlp_discovery.dart';
 import '../local/local_library.dart';
+import '../network_proxy.dart';
 import '../playback.dart';
 import '../session/session.dart';
 import '../update/update_controller.dart';
@@ -19,6 +22,7 @@ import 'local_sources_view.dart';
 import 'model.dart';
 import 'player_view.dart';
 import 'playlist_view.dart';
+import 'proxy_dialog.dart';
 import 'search_view.dart';
 import 'settings_view.dart';
 import 'shell_labels.dart';
@@ -32,6 +36,9 @@ final class SoneApp extends StatefulWidget {
     this.session,
     this.autoStartSession = false,
     this.updates,
+    this.discoveryClient,
+    this.proxyChecker = const SocketNetworkProxyChecker(),
+    this.onNetworkProxyChanged,
     this.publishMediaControls,
     this.closeAudioRouteMonitor,
     this.demo = false,
@@ -46,6 +53,9 @@ final class SoneApp extends StatefulWidget {
   final MusicSession? session;
   final bool autoStartSession;
   final UpdateController? updates;
+  final ExternalDiscoveryClient? discoveryClient;
+  final NetworkProxyChecker proxyChecker;
+  final ValueChanged<NetworkProxyPrefs>? onNetworkProxyChanged;
   final Future<Future<void> Function()> Function()? publishMediaControls;
   final Future<void> Function()? closeAudioRouteMonitor;
   final bool demo;
@@ -57,6 +67,7 @@ final class SoneApp extends StatefulWidget {
 
 final class _SoneAppState extends State<SoneApp> {
   late final ShellController? _model;
+  late final ExternalSearchController? _externalSearch;
   late final AppLifecycleListener _lifecycle;
   Future<Future<void> Function()?>? _mediaControls;
   Future<void>? _closing;
@@ -79,7 +90,19 @@ final class _SoneAppState extends State<SoneApp> {
             session: widget.session,
             demo: widget.demo,
             ambientArtworkOverride: overrideMode?.toPrefs(),
+            onNetworkProxyChanged: widget.onNetworkProxyChanged,
           );
+    final discovery = widget.discoveryClient;
+    final model = _model;
+    _externalSearch = discovery != null && model != null
+        ? ExternalSearchController(
+            client: discovery,
+            localLibrary: widget.localLibrary,
+            onPlayTrack: model.playExternalTrack,
+            currentPlayingPath: () => model.currentLocalPath,
+            proxyPrefs: model.networkProxy,
+          )
+        : null;
     _lifecycle = AppLifecycleListener(
       onExitRequested: () async {
         await _close();
@@ -130,6 +153,7 @@ final class _SoneAppState extends State<SoneApp> {
   @override
   void dispose() {
     _lifecycle.dispose();
+    _externalSearch?.dispose();
     _model?.dispose();
     unawaited(_close());
     super.dispose();
@@ -223,6 +247,8 @@ final class _SoneAppState extends State<SoneApp> {
       localLibrary: widget.localLibrary,
       session: widget.session,
       updates: widget.updates,
+      externalSearch: _externalSearch,
+      proxyChecker: widget.proxyChecker,
       mediaControlsFailed: _mediaControlsFailed,
     );
   }
@@ -234,12 +260,16 @@ final class _Workspace extends StatefulWidget {
     required this.localLibrary,
     required this.session,
     required this.updates,
+    required this.externalSearch,
+    required this.proxyChecker,
     required this.mediaControlsFailed,
   });
   final ShellController model;
   final LocalLibraryController? localLibrary;
   final MusicSession? session;
   final UpdateController? updates;
+  final ExternalSearchController? externalSearch;
+  final NetworkProxyChecker proxyChecker;
   final bool mediaControlsFailed;
 
   @override
@@ -360,8 +390,20 @@ final class _WorkspaceState extends State<_Workspace> {
                             localLibrary: widget.localLibrary,
                             session: widget.session,
                             updates: widget.updates,
+                            proxyChecker: widget.proxyChecker,
                           ),
-                          LibrarySection.search => SearchView(compact: phone),
+                          LibrarySection.search => SearchView(
+                            compact: phone,
+                            controller: widget.externalSearch,
+                            currentLocalPath: _model.currentLocalPath,
+                            onOpenProxySettings: () => unawaited(
+                              showProxySettingsSheet(
+                                context,
+                                model: _model,
+                                checker: widget.proxyChecker,
+                              ),
+                            ),
+                          ),
                           _ => LibraryView(
                             model: _model,
                             compact: phone,

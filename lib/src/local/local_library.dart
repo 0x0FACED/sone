@@ -14,6 +14,7 @@ import 'package:sqlite3/sqlite3.dart';
 import '../equalizer.dart';
 import '../library.dart';
 import '../lyrics.dart';
+import '../network_proxy.dart';
 import 'audio_metadata.dart';
 import 'duplicate_detector.dart';
 import 'remote_artwork.dart';
@@ -612,6 +613,7 @@ final class LocalLibraryController extends ChangeNotifier
   AccentPrefs _accentPrefs = const AccentPrefs();
   CrossfadePrefs _crossfadePrefs = const CrossfadePrefs();
   EqualizerPrefs _equalizerPrefs = EqualizerPrefs();
+  NetworkProxyPrefs _networkProxyPrefs = const NetworkProxyPrefs();
   String? _error;
   int _generation = 0;
   int _artworkRevision = 0;
@@ -638,6 +640,7 @@ final class LocalLibraryController extends ChangeNotifier
   AccentPrefs get accentPrefs => _accentPrefs;
   CrossfadePrefs get crossfadePrefs => _crossfadePrefs;
   EqualizerPrefs get equalizerPrefs => _equalizerPrefs;
+  NetworkProxyPrefs get networkProxyPrefs => _networkProxyPrefs;
   @override
   int get artworkRevision => _artworkRevision;
 
@@ -979,6 +982,14 @@ final class LocalLibraryController extends ChangeNotifier
     if (eqRows.isNotEmpty) {
       _equalizerPrefs = EqualizerPrefs.decode(eqRows.first['value'] as String);
     }
+    final proxyRows = _db.select(
+      "SELECT value FROM local_meta WHERE key = 'network_proxy'",
+    );
+    if (proxyRows.isNotEmpty) {
+      _networkProxyPrefs = NetworkProxyPrefs.decode(
+        proxyRows.first['value'] as String,
+      );
+    }
     _knownEmbeddedArt.clear();
     final embeddedRows = _db.select(
       'SELECT path, has_embedded FROM local_embedded_art',
@@ -1071,6 +1082,17 @@ final class LocalLibraryController extends ChangeNotifier
     _db.execute(
       "INSERT OR REPLACE INTO local_meta (key, value) VALUES ('equalizer', ?)",
       [prefs.encode()],
+    );
+    notifyListeners();
+  }
+
+  Future<void> setNetworkProxyPrefs(NetworkProxyPrefs prefs) async {
+    final normalized = prefs.normalized();
+    if (_disposed || _networkProxyPrefs == normalized) return;
+    _networkProxyPrefs = normalized;
+    _db.execute(
+      "INSERT OR REPLACE INTO local_meta (key, value) VALUES ('network_proxy', ?)",
+      [normalized.encode()],
     );
     notifyListeners();
   }
@@ -1585,6 +1607,137 @@ final class LocalLibraryController extends ChangeNotifier
       hash = (hash * 0x01000193) & 0x1FFFFFFFFFFFFF;
     }
     return hash == 0 ? 1 : hash;
+  }
+
+  static String? defaultDownloadsDirectoryPath({
+    Map<String, String>? environment,
+  }) {
+    final env = environment ?? Platform.environment;
+    final home = _homeDirectory(env);
+    if (home == null) return null;
+    final musicDir = Directory(_join(home, 'Music'));
+    if (musicDir.existsSync()) {
+      return _join(musicDir.path, 'Sone Downloads');
+    }
+    return _join(_join(home, 'Downloads'), 'Sone Downloads');
+  }
+
+  /// Registers [folderPath] if needed and immediately indexes [filePath]
+  /// without waiting for a full folder rescan.
+  Future<Track?> importExternalTrack(
+    String rawFilePath, {
+    required String folderPath,
+    String folderLabel = 'Sone Downloads',
+    String? fallbackTitle,
+    String? fallbackArtist,
+    Duration? fallbackDuration,
+  }) async {
+    if (_disposed) return null;
+    final file = File(rawFilePath).absolute;
+    final FileStat stat;
+    try {
+      stat = await file.stat();
+    } on FileSystemException {
+      return null;
+    }
+    if (stat.type != FileSystemEntityType.file || _disposed) return null;
+
+    final normalizedFolder = _normalizeFolderPath(folderPath);
+    final label = folderLabel.trim().isEmpty
+        ? _folderBasename(normalizedFolder)
+        : folderLabel.trim();
+
+    final meta = identical(_readMetadata, readAudioMetadata)
+        ? await readAudioMetadata(file.path, filenameFallback: false)
+        : await _readMetadata(file.path);
+    if (_disposed) return null;
+    final audioSig = stat.size >= 256
+        ? await computeAudioContentSignature(file.path)
+        : '';
+    if (_disposed) return null;
+
+    final fileStemTitle = file.uri.pathSegments.last.replaceFirst(
+      RegExp(r'\.[^.]+$'),
+      '',
+    );
+    final resolvedTitle = (fallbackTitle ?? '').trim().isNotEmpty
+        ? fallbackTitle!.trim()
+        : meta.title.trim().isNotEmpty
+        ? meta.title.trim()
+        : fileStemTitle;
+    final resolvedArtist = (fallbackArtist ?? '').trim().isNotEmpty
+        ? fallbackArtist!.trim()
+        : meta.artist.trim();
+    final resolvedArtists = resolvedArtist.isEmpty
+        ? const <String>[]
+        : (resolvedArtist == meta.artist.trim() && meta.artists.isNotEmpty)
+        ? meta.artists
+        : <String>[resolvedArtist];
+    final resolvedDuration = meta.duration > Duration.zero
+        ? meta.duration
+        : (fallbackDuration ?? Duration.zero);
+
+    _db.execute('BEGIN');
+    try {
+      _db.execute(
+        '''
+        INSERT INTO local_folder (path, label, added_at) VALUES (?, ?, ?)
+        ON CONFLICT(path) DO UPDATE SET label = excluded.label
+        ''',
+        [normalizedFolder, label, DateTime.now().millisecondsSinceEpoch],
+      );
+      _db.execute('DELETE FROM local_removed_track WHERE path = ?', [
+        file.path,
+      ]);
+      _db.execute(
+        '''
+        INSERT INTO local_track (
+          path, folder_path, mtime_ms, size, title, artist, album,
+          album_artist, artists_json, duration_us, audio_sig,
+          duration_revision, metadata_revision
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(path) DO UPDATE SET
+          folder_path = excluded.folder_path,
+          mtime_ms = excluded.mtime_ms,
+          size = excluded.size,
+          title = excluded.title,
+          artist = excluded.artist,
+          album = excluded.album,
+          album_artist = excluded.album_artist,
+          artists_json = excluded.artists_json,
+          duration_us = excluded.duration_us,
+          audio_sig = excluded.audio_sig,
+          duration_revision = excluded.duration_revision,
+          metadata_revision = excluded.metadata_revision
+        ''',
+        [
+          file.path,
+          normalizedFolder,
+          stat.modified.millisecondsSinceEpoch,
+          stat.size,
+          resolvedTitle,
+          resolvedArtist,
+          meta.album,
+          meta.albumArtist,
+          _encodeArtistsJson(resolvedArtists),
+          resolvedDuration.inMicroseconds,
+          audioSig,
+          _durationRevision,
+          _metadataRevision,
+        ],
+      );
+      _db.execute('COMMIT');
+    } catch (_) {
+      _db.execute('ROLLBACK');
+      rethrow;
+    }
+
+    _removedPaths.remove(file.path);
+    _generation++;
+    _reloadFromDb();
+    notifyListeners();
+    return trackForPath(file.path);
   }
 
   Future<bool> addFolder(String rawPath, {String? label}) async {

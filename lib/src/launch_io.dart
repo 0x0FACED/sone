@@ -5,7 +5,9 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import 'audio/media_kit_audio.dart';
+import 'discovery/yt_dlp_discovery.dart';
 import 'local/local_library.dart';
+import 'network_proxy.dart';
 import 'platform/android_audio_focus.dart';
 import 'platform/android_storage.dart';
 import 'platform/audio_service_media.dart';
@@ -36,6 +38,8 @@ Future<bool> launchNativeApp() async {
   final localLibrary = await LocalLibraryController.open(
     deleteSharedFiles: Platform.isAndroid ? requestAndroidAudioDeletion : null,
   );
+  var activeProxy = localLibrary.networkProxyPrefs;
+  HttpOverrides.global = _SoneProxyHttpOverrides(() => activeProxy);
   if (Platform.isAndroid) {
     unawaited(_requestAndroidAudioAndRescan(localLibrary));
   } else {
@@ -52,6 +56,11 @@ Future<bool> launchNativeApp() async {
       session: linux ? LinuxMusicSession() : null,
       autoStartSession: linux && _hasSavedTelegramSession(),
       updates: createNativeUpdateController(),
+      discoveryClient:
+          Platform.isLinux || Platform.isMacOS || Platform.isWindows
+          ? YtDlpDiscoveryClient()
+          : null,
+      onNetworkProxyChanged: (next) => activeProxy = next,
       closeAudioRouteMonitor: audioRoute?.close,
       publishMediaControls: linux
           ? () async {
@@ -123,4 +132,43 @@ bool _hasSavedTelegramSession() {
       : null;
   if (base == null) return false;
   return Directory('$base/sone-spike/tdlib').existsSync();
+}
+
+final class _SoneProxyHttpOverrides extends HttpOverrides {
+  _SoneProxyHttpOverrides(this._currentProxy);
+
+  final NetworkProxyPrefs Function() _currentProxy;
+
+  @override
+  HttpClient createHttpClient(SecurityContext? context) {
+    final client = super.createHttpClient(context);
+    return client
+      ..findProxy = ((uri) {
+        final prefs = _currentProxy();
+        if (prefs.enabled &&
+            prefs.isValid &&
+            prefs.type == NetworkProxyType.http) {
+          return 'PROXY ${prefs.trimmedHost}:${prefs.port}';
+        }
+        return HttpClient.findProxyFromEnvironment(uri);
+      })
+      ..authenticateProxy = ((host, port, scheme, realm) async {
+        final prefs = _currentProxy();
+        if (prefs.enabled &&
+            prefs.isValid &&
+            prefs.type == NetworkProxyType.http &&
+            prefs.hasCredentials &&
+            host == prefs.trimmedHost &&
+            port == prefs.port) {
+          client.addProxyCredentials(
+            host,
+            port,
+            realm ?? '',
+            HttpClientBasicCredentials(prefs.username, prefs.password),
+          );
+          return true;
+        }
+        return false;
+      });
+  }
 }

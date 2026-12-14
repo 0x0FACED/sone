@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import '../../l10n/generated/app_localizations.dart';
 import '../library.dart';
 import '../local/local_library.dart';
+import '../network_proxy.dart';
 import '../session/session.dart';
 import '../update/github_release.dart';
 import '../update/update_controller.dart';
@@ -15,6 +16,7 @@ import 'design.dart';
 import 'equalizer_sheet.dart';
 import 'local_sources_view.dart';
 import 'model.dart';
+import 'proxy_dialog.dart';
 import 'transfer_dialog.dart';
 
 final class SettingsView extends StatefulWidget {
@@ -24,6 +26,7 @@ final class SettingsView extends StatefulWidget {
     this.localLibrary,
     this.session,
     this.updates,
+    this.proxyChecker = const SocketNetworkProxyChecker(),
     super.key,
   });
 
@@ -32,6 +35,7 @@ final class SettingsView extends StatefulWidget {
   final LocalLibraryController? localLibrary;
   final MusicSession? session;
   final UpdateController? updates;
+  final NetworkProxyChecker proxyChecker;
 
   @override
   State<SettingsView> createState() => _SettingsViewState();
@@ -69,6 +73,7 @@ final class _SettingsViewState extends State<SettingsView> {
       model.accent,
       model.crossfade,
       model.equalizer,
+      model.networkProxy,
       ?widget.localLibrary,
       ?widget.session,
     ];
@@ -101,6 +106,7 @@ final class _SettingsViewState extends State<SettingsView> {
     final accentPrefs = model.accent.value;
     final crossfadePrefs = model.crossfade.value;
     final eqPrefs = model.equalizer.value;
+    final proxyPrefs = model.networkProxy.value;
 
     final bottomPad = pad + (compact && model.miniPlayerVisible ? 92.0 : 0.0);
 
@@ -385,6 +391,36 @@ final class _SettingsViewState extends State<SettingsView> {
                   ),
                 ],
               ),
+            _SettingsGroup(
+              title: l10n.networkSection,
+              children: [
+                _NavigationRow(
+                  key: const ValueKey('settings-proxy-row'),
+                  icon: Icons.hub_outlined,
+                  accentIcon: proxyPrefs.enabled && proxyPrefs.isValid,
+                  title: l10n.proxyTitle,
+                  subtitle: proxySummaryLabel(l10n, proxyPrefs),
+                  onTap: () => unawaited(
+                    showProxySettingsSheet(
+                      context,
+                      model: model,
+                      checker: widget.proxyChecker,
+                    ),
+                  ),
+                ),
+                if (proxyPrefs.isValid)
+                  _SwitchRow(
+                    icon: Icons.power_settings_new_rounded,
+                    title: l10n.proxyEnableTitle,
+                    subtitle: proxyPrefs.summaryLabel,
+                    switchKey: const ValueKey('settings-proxy-switch'),
+                    value: proxyPrefs.enabled,
+                    onChanged: (value) => model.setNetworkProxy(
+                      proxyPrefs.copyWith(enabled: value),
+                    ),
+                  ),
+              ],
+            ),
             _SettingsGroup(
               title: l10n.languageSection,
               children: [

@@ -10,6 +10,7 @@ import '../library.dart';
 import '../local/local_library.dart';
 import '../local/remote_lyrics.dart';
 import '../lyrics.dart';
+import '../network_proxy.dart';
 import '../playback.dart';
 import '../session/session.dart';
 import 'demo_audio.dart';
@@ -103,6 +104,8 @@ final class ShellController extends ChangeNotifier {
     AccentPrefs? accentOverride,
     CrossfadePrefs? crossfadeOverride,
     EqualizerPrefs? equalizerOverride,
+    NetworkProxyPrefs? networkProxyOverride,
+    ValueChanged<NetworkProxyPrefs>? onNetworkProxyChanged,
   }) : _playback = playback,
        _localLibrary = localLibrary,
        _lyricsResolver = lyricsResolver ?? localLibrary,
@@ -111,6 +114,8 @@ final class ShellController extends ChangeNotifier {
        _accentOverride = accentOverride,
        _crossfadeOverride = crossfadeOverride,
        _equalizerOverride = equalizerOverride,
+       _networkProxyOverride = networkProxyOverride,
+       _onNetworkProxyChanged = onNetworkProxyChanged,
        _tracks = demo ? _demoTracks() : const [],
        _state = playback.state {
     ambientArtwork.value =
@@ -127,6 +132,11 @@ final class ShellController extends ChangeNotifier {
     equalizer.value =
         equalizerOverride ?? localLibrary?.equalizerPrefs ?? EqualizerPrefs();
     _playback.setEqualizer(equalizer.value);
+    networkProxy.value =
+        networkProxyOverride ??
+        localLibrary?.networkProxyPrefs ??
+        const NetworkProxyPrefs();
+    _onNetworkProxyChanged?.call(networkProxy.value);
     if (demo) {
       _sources = _demoSources;
       for (final index in [2, 4, 7]) {
@@ -158,6 +168,8 @@ final class ShellController extends ChangeNotifier {
   final AccentPrefs? _accentOverride;
   final CrossfadePrefs? _crossfadeOverride;
   final EqualizerPrefs? _equalizerOverride;
+  final NetworkProxyPrefs? _networkProxyOverride;
+  final ValueChanged<NetworkProxyPrefs>? _onNetworkProxyChanged;
   final bool demo;
   late final StreamSubscription<PlaybackSnapshot> _playbackChanges;
   PlaybackSnapshot _state;
@@ -199,6 +211,9 @@ final class ShellController extends ChangeNotifier {
   final accent = ValueNotifier<AccentPrefs>(const AccentPrefs());
   final crossfade = ValueNotifier<CrossfadePrefs>(const CrossfadePrefs());
   final equalizer = ValueNotifier<EqualizerPrefs>(EqualizerPrefs());
+  final networkProxy = ValueNotifier<NetworkProxyPrefs>(
+    const NetworkProxyPrefs(),
+  );
   final lyrics = ValueNotifier<LyricsViewState>(const LyricsViewState());
   Timer? _eqSaveTimer;
   String? _activeLyricsKey;
@@ -590,6 +605,17 @@ final class ShellController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setNetworkProxy(NetworkProxyPrefs prefs) {
+    final next = prefs.normalized();
+    if (networkProxy.value == next) return;
+    networkProxy.value = next;
+    _onNetworkProxyChanged?.call(next);
+    if (_networkProxyOverride == null) {
+      unawaited(_localLibrary?.setNetworkProxyPrefs(next));
+    }
+    notifyListeners();
+  }
+
   void _updateEqualizer(EqualizerPrefs next, {bool persistImmediately = true}) {
     if (equalizer.value == next) return;
     equalizer.value = next;
@@ -847,6 +873,17 @@ final class ShellController extends ChangeNotifier {
     );
   }
 
+  String? get currentLocalPath => _playback.state.track?.localPath;
+
+  void playExternalTrack(Track track) {
+    final path = track.localPath;
+    if (path == null || path.isEmpty) return;
+    _activePlaylistId = null;
+    _run(
+      _playback.setQueue([PlayableTrack(track, () async => path)], index: 0),
+    );
+  }
+
   void addToQueue(ShellTrack track, {bool playNext = false}) =>
       _run(_playback.addToQueue(_playable(track), playNext: playNext));
 
@@ -1099,6 +1136,12 @@ final class ShellController extends ChangeNotifier {
       equalizer.value = local.equalizerPrefs;
       _playback.setEqualizer(equalizer.value);
     }
+    if (local != null &&
+        _networkProxyOverride == null &&
+        networkProxy.value != local.networkProxyPrefs) {
+      networkProxy.value = local.networkProxyPrefs;
+      _onNetworkProxyChanged?.call(networkProxy.value);
+    }
     final session = _session;
     final ready = session != null && session.stage == SessionStage.ready;
     final sessionReset = !ready && _sessionReady;
@@ -1347,6 +1390,7 @@ final class ShellController extends ChangeNotifier {
     accent.dispose();
     crossfade.dispose();
     equalizer.dispose();
+    networkProxy.dispose();
     lyrics.dispose();
     super.dispose();
   }

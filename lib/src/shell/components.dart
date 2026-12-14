@@ -294,6 +294,7 @@ final class SoneSearchField extends StatelessWidget {
     required this.label,
     required this.clearLabel,
     required this.onChanged,
+    this.onSubmitted,
     this.floating = false,
     super.key,
   });
@@ -302,6 +303,7 @@ final class SoneSearchField extends StatelessWidget {
   final FocusNode? focusNode;
   final String hint, label, clearLabel;
   final ValueChanged<String> onChanged;
+  final ValueChanged<String>? onSubmitted;
   final bool floating;
 
   static final _searchBorder = OutlineInputBorder(
@@ -324,7 +326,7 @@ final class SoneSearchField extends StatelessWidget {
         focusNode: focusNode,
         textInputAction: TextInputAction.search,
         onChanged: onChanged,
-        onSubmitted: (_) => focusNode?.unfocus(),
+        onSubmitted: onSubmitted ?? (_) => focusNode?.unfocus(),
         onTapOutside: (_) => focusNode?.unfocus(),
         style: SoneType.body,
         decoration: InputDecoration(
@@ -338,6 +340,7 @@ final class SoneSearchField extends StatelessWidget {
           prefixIconConstraints: const BoxConstraints(
             minWidth: 40,
             minHeight: 38,
+            maxHeight: 38,
           ),
           border: floating ? _floatingBorder : _searchBorder,
           enabledBorder: floating ? _floatingBorder : _searchBorder,
@@ -348,19 +351,26 @@ final class SoneSearchField extends StatelessWidget {
           suffixIcon: ValueListenableBuilder<TextEditingValue>(
             valueListenable: controller,
             builder: (context, value, _) => value.text.isEmpty
-                ? const SizedBox.shrink()
-                : SoneIconButton(
-                    icon: Icons.close_rounded,
-                    iconSize: 18,
-                    tooltip: clearLabel,
-                    onPressed: () {
-                      controller.clear();
-                      onChanged('');
-                      focusNode?.requestFocus();
-                    },
+                ? const SizedBox(width: 0, height: 38)
+                : Padding(
+                    padding: const EdgeInsets.only(right: 4),
+                    child: SoneIconButton(
+                      icon: Icons.close_rounded,
+                      size: 32,
+                      iconSize: 18,
+                      tooltip: clearLabel,
+                      onPressed: () {
+                        controller.clear();
+                        onChanged('');
+                        focusNode?.requestFocus();
+                      },
+                    ),
                   ),
           ),
-          suffixIconConstraints: const BoxConstraints(),
+          suffixIconConstraints: const BoxConstraints(
+            minHeight: 38,
+            maxHeight: 38,
+          ),
         ),
       ),
     );
