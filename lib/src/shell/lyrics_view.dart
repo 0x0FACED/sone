@@ -139,6 +139,7 @@ final class LyricsView extends StatefulWidget {
     required this.canSeek,
     required this.onSeek,
     required this.onRefresh,
+    this.isPlaying = false,
     this.compact = false,
     super.key,
   });
@@ -148,6 +149,7 @@ final class LyricsView extends StatefulWidget {
   final bool canSeek;
   final ValueChanged<Duration> onSeek;
   final VoidCallback onRefresh;
+  final bool isPlaying;
   final bool compact;
 
   @override
@@ -156,14 +158,25 @@ final class LyricsView extends StatefulWidget {
 
 final class _LyricsViewState extends State<LyricsView> {
   final _scrollController = ScrollController();
+  final _lineChangeWatch = Stopwatch();
   List<GlobalKey> _lineKeys = const [];
   String? _lastTrackKey;
   TrackLyrics? _lastLyrics;
   int _activeIndex = -1;
   bool _manualOverride = false;
   bool _isAutoScrolling = false;
+  int _scrollGen = 0;
+  int? _pendingScrollIndex;
+  bool _pendingScrollJump = false;
+  bool _scrollScheduled = false;
   double _lastViewportHeight = 0;
   Timer? _resumeTimer;
+  Timer? _nextLineTimer;
+
+  static const _normalScrollDuration = Duration(milliseconds: 210);
+  static const _rapidScrollDuration = Duration(milliseconds: 120);
+  static const _rapidLineThreshold = Duration(milliseconds: 450);
+  static const _lookaheadWindow = Duration(milliseconds: 500);
 
   @override
   void initState() {
@@ -185,12 +198,23 @@ final class _LyricsViewState extends State<LyricsView> {
       oldWidget.position.removeListener(_onPositionChanged);
       widget.position.addListener(_onPositionChanged);
       _onPositionChanged();
+    } else if (oldWidget.isPlaying != widget.isPlaying) {
+      if (widget.isPlaying) {
+        _scheduleNextLineTimer(
+          widget.state.value.lyrics,
+          widget.position.value,
+        );
+      } else {
+        _nextLineTimer?.cancel();
+        _nextLineTimer = null;
+      }
     }
   }
 
   @override
   void dispose() {
     _resumeTimer?.cancel();
+    _nextLineTimer?.cancel();
     widget.state.removeListener(_onStateChanged);
     widget.position.removeListener(_onPositionChanged);
     _scrollController.dispose();
@@ -213,38 +237,115 @@ final class _LyricsViewState extends State<LyricsView> {
       _lastLyrics = lyrics;
       _manualOverride = false;
       _resumeTimer?.cancel();
+      _nextLineTimer?.cancel();
+      _nextLineTimer = null;
+      _lineChangeWatch
+        ..reset()
+        ..start();
       final count = lyrics?.syncedLines.length ?? 0;
       _lineKeys = List<GlobalKey>.generate(count, (_) => GlobalKey());
       _activeIndex = lyrics?.activeLineIndex(widget.position.value) ?? -1;
       if (_scrollController.hasClients && trackChanged && _activeIndex < 0) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!mounted || !_scrollController.hasClients) return;
+          final gen = ++_scrollGen;
           _isAutoScrolling = true;
-          _scrollController.jumpTo(0);
-          _isAutoScrolling = false;
+          try {
+            _scrollController.jumpTo(0);
+          } finally {
+            if (gen == _scrollGen) _isAutoScrolling = false;
+          }
         });
       } else if (_activeIndex >= 0) {
-        WidgetsBinding.instance.addPostFrameCallback(
-          (_) => _scrollToLine(_activeIndex, jump: initial || trackChanged),
-        );
+        _scheduleScroll(_activeIndex, jump: initial || trackChanged);
       }
+      _scheduleNextLineTimer(lyrics, widget.position.value);
     }
   }
 
   void _onPositionChanged() {
     final lyrics = widget.state.value.lyrics;
-    if (lyrics == null || !lyrics.isSynced) return;
-    final nextIndex = lyrics.activeLineIndex(widget.position.value);
-    if (nextIndex == _activeIndex) return;
-    setState(() => _activeIndex = nextIndex);
-    if (!_manualOverride && nextIndex >= 0) {
-      WidgetsBinding.instance.addPostFrameCallback(
-        (_) => _scrollToLine(nextIndex),
-      );
+    if (lyrics == null || !lyrics.isSynced) {
+      _nextLineTimer?.cancel();
+      _nextLineTimer = null;
+      return;
     }
+    final pos = widget.position.value;
+    final nextIndex = lyrics.activeLineIndex(pos);
+    if (nextIndex != _activeIndex) {
+      final rapid =
+          _isAutoScrolling ||
+          (_lineChangeWatch.isRunning &&
+              _lineChangeWatch.elapsed < _rapidLineThreshold);
+      _lineChangeWatch
+        ..reset()
+        ..start();
+      setState(() => _activeIndex = nextIndex);
+      if (!_manualOverride && nextIndex >= 0) {
+        _scheduleScroll(nextIndex, rapid: rapid);
+      }
+    }
+    _scheduleNextLineTimer(lyrics, pos);
   }
 
-  Future<void> _scrollToLine(int index, {bool jump = false}) async {
+  void _scheduleNextLineTimer(TrackLyrics? lyrics, Duration anchorPosition) {
+    _nextLineTimer?.cancel();
+    _nextLineTimer = null;
+    if (!widget.isPlaying || lyrics == null || !lyrics.isSynced) return;
+    final nextIndex = _activeIndex + 1;
+    if (nextIndex < 0 || nextIndex >= lyrics.syncedLines.length) return;
+    final delay = lyrics.syncedLines[nextIndex].timestamp - anchorPosition;
+    if (delay <= Duration.zero || delay > _lookaheadWindow) return;
+    _nextLineTimer = Timer(delay, () {
+      _nextLineTimer = null;
+      if (!mounted || !widget.isPlaying) return;
+      final currentLyrics = widget.state.value.lyrics;
+      if (!identical(currentLyrics, lyrics)) return;
+      if (nextIndex <= _activeIndex || nextIndex >= lyrics.syncedLines.length) {
+        return;
+      }
+      final rapid =
+          _isAutoScrolling ||
+          (_lineChangeWatch.isRunning &&
+              _lineChangeWatch.elapsed < _rapidLineThreshold);
+      _lineChangeWatch
+        ..reset()
+        ..start();
+      setState(() => _activeIndex = nextIndex);
+      if (!_manualOverride) {
+        _scheduleScroll(nextIndex, rapid: rapid);
+      }
+      _scheduleNextLineTimer(lyrics, lyrics.syncedLines[nextIndex].timestamp);
+    });
+  }
+
+  bool _pendingScrollRapid = false;
+
+  void _scheduleScroll(int index, {bool jump = false, bool rapid = false}) {
+    _pendingScrollIndex = index;
+    _pendingScrollJump = _pendingScrollJump || jump;
+    _pendingScrollRapid = _pendingScrollRapid || rapid;
+    if (_scrollScheduled) return;
+    _scrollScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _scrollScheduled = false;
+      final targetIndex = _pendingScrollIndex;
+      final shouldJump = _pendingScrollJump;
+      final isRapid = _pendingScrollRapid;
+      _pendingScrollIndex = null;
+      _pendingScrollJump = false;
+      _pendingScrollRapid = false;
+      if (targetIndex != null) {
+        unawaited(_scrollToLine(targetIndex, jump: shouldJump, rapid: isRapid));
+      }
+    });
+  }
+
+  Future<void> _scrollToLine(
+    int index, {
+    bool jump = false,
+    bool rapid = false,
+  }) async {
     if (!mounted || index < 0 || index >= _lineKeys.length) return;
     if (!_scrollController.hasClients) return;
     final lineContext = _lineKeys[index].currentContext;
@@ -260,6 +361,7 @@ final class _LyricsViewState extends State<LyricsView> {
     if ((pos.pixels - target).abs() < 1.5) return;
 
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
+    final gen = ++_scrollGen;
     _isAutoScrolling = true;
     try {
       if (jump || reduceMotion) {
@@ -267,12 +369,14 @@ final class _LyricsViewState extends State<LyricsView> {
       } else {
         await _scrollController.animateTo(
           target,
-          duration: const Duration(milliseconds: 340),
-          curve: Curves.easeOutCubic,
+          duration: rapid ? _rapidScrollDuration : _normalScrollDuration,
+          curve: rapid ? Curves.linearToEaseOut : Curves.easeOutCubic,
         );
       }
     } finally {
-      _isAutoScrolling = false;
+      if (gen == _scrollGen) {
+        _isAutoScrolling = false;
+      }
     }
   }
 
@@ -294,9 +398,7 @@ final class _LyricsViewState extends State<LyricsView> {
       setState(() => _manualOverride = false);
     }
     if (_activeIndex >= 0) {
-      WidgetsBinding.instance.addPostFrameCallback(
-        (_) => _scrollToLine(_activeIndex),
-      );
+      _scheduleScroll(_activeIndex);
     }
   }
 
@@ -452,9 +554,7 @@ final class _LyricsViewState extends State<LyricsView> {
               if ((height - _lastViewportHeight).abs() > 4) {
                 _lastViewportHeight = height;
                 if (!_manualOverride && _activeIndex >= 0) {
-                  WidgetsBinding.instance.addPostFrameCallback(
-                    (_) => _scrollToLine(_activeIndex, jump: true),
-                  );
+                  _scheduleScroll(_activeIndex, jump: true);
                 }
               }
             },
@@ -483,9 +583,7 @@ final class _LyricsViewState extends State<LyricsView> {
                               _resumeTimer?.cancel();
                               widget.onSeek(lines[i].timestamp);
                               setState(() => _activeIndex = i);
-                              WidgetsBinding.instance.addPostFrameCallback(
-                                (_) => _scrollToLine(i),
-                              );
+                              _scheduleScroll(i);
                             }
                           : null,
                     ),
@@ -546,7 +644,7 @@ final class _KaraokeLineRow extends StatelessWidget {
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
     final duration = reduceMotion
         ? Duration.zero
-        : const Duration(milliseconds: 220);
+        : const Duration(milliseconds: 120);
 
     if (line.isPause) {
       return Padding(

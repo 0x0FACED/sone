@@ -6,9 +6,12 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:flutter/services.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:sone/l10n/generated/app_localizations.dart';
 import 'package:sone/src/library.dart';
 import 'package:sone/src/local/local_library.dart';
+import 'package:sone/src/lyrics.dart';
 import 'package:sone/src/playback.dart';
 import 'package:sone/src/shell/lyrics_view.dart';
 import 'package:sone/src/shell/player_view.dart';
@@ -460,6 +463,127 @@ void main() {
       final reopened = LocalLibraryController.openSync(databasePath: dbPath);
       expect(reopened.remoteLyricsEnabled, isFalse);
       await tester.runAsync(reopened.close);
+    },
+  );
+
+  testWidgets(
+    'LyricsView keeps up with rapid consecutive lines via lookahead and snappy scroll',
+    (tester) async {
+      final lines = [
+        for (var i = 0; i < 30; i++)
+          LrcLine(
+            timestamp: Duration(milliseconds: 1000 + i * 250),
+            text: 'Rapid verse line $i keeping pace',
+          ),
+      ];
+      final lyrics = TrackLyrics(
+        syncedLines: lines,
+        plainText: lines.map((l) => l.text).join('\n'),
+        source: LyricsSource.lrclib,
+      );
+      final state = ValueNotifier(
+        LyricsViewState(
+          trackKey: 'rapid-track',
+          status: LyricsLoadStatus.loaded,
+          lyrics: lyrics,
+        ),
+      );
+      final position = ValueNotifier(const Duration(milliseconds: 900));
+      addTearDown(state.dispose);
+      addTearDown(position.dispose);
+
+      Widget buildSubject({required bool isPlaying}) => MaterialApp(
+        localizationsDelegates: const [
+          AppLocalizations.delegate,
+          GlobalMaterialLocalizations.delegate,
+          GlobalWidgetsLocalizations.delegate,
+          GlobalCupertinoLocalizations.delegate,
+        ],
+        supportedLocales: AppLocalizations.supportedLocales,
+        locale: const Locale('en'),
+        home: Scaffold(
+          body: SizedBox(
+            width: 360,
+            height: 260,
+            child: LyricsView(
+              state: state,
+              position: position,
+              canSeek: true,
+              onSeek: (_) {},
+              onRefresh: () {},
+              isPlaying: isPlaying,
+            ),
+          ),
+        ),
+      );
+
+      await tester.pumpWidget(buildSubject(isPlaying: true));
+      await tester.pump();
+
+      bool isLineSelected(int idx) =>
+          tester
+              .widget<Semantics>(
+                find.byWidgetPredicate(
+                  (w) =>
+                      w is Semantics && w.properties.label == lines[idx].text,
+                ),
+              )
+              .properties
+              .selected ==
+          true;
+
+      expect(isLineSelected(0), isFalse);
+
+      // Lookahead advances to line 0 at 1000ms (+100ms) and line 1 at 1250ms (+250ms)
+      // even before another engine position tick arrives.
+      await tester.pump(const Duration(milliseconds: 110));
+      expect(isLineSelected(0), isTrue);
+
+      await tester.pump(const Duration(milliseconds: 260));
+      expect(isLineSelected(1), isTrue);
+
+      // Rapidly step through further lines at realistic frame cadence (~50fps)
+      // and verify scroll advances cleanly without entering manual override.
+      for (var i = 2; i < 20; i++) {
+        position.value = Duration(milliseconds: 1000 + i * 250);
+        for (var f = 0; f < 8; f++) {
+          await tester.pump(const Duration(milliseconds: 20));
+        }
+      }
+      // At i=19 (5750ms), 160ms elapsed in the loop; after +120ms lookahead
+      // advances right onto line 20 (6000ms).
+      expect(isLineSelected(19), isTrue);
+      for (var f = 0; f < 6; f++) {
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+      expect(isLineSelected(20), isTrue);
+
+      final scrollView = tester.widget<SingleChildScrollView>(
+        find.byType(SingleChildScrollView),
+      );
+      expect(scrollView.controller!.offset, greaterThan(120));
+      expect(
+        tester
+            .widget<AnimatedOpacity>(
+              find.ancestor(
+                of: find.byKey(const ValueKey('lyrics-resync-pill')),
+                matching: find.byType(AnimatedOpacity),
+              ),
+            )
+            .opacity,
+        0.0,
+      );
+
+      // Pausing disables lookahead advancement.
+      await tester.pumpWidget(buildSubject(isPlaying: false));
+      await tester.pump();
+      position.value = const Duration(
+        milliseconds: 6150,
+      ); // 100ms before line 21 (6250ms)
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(isLineSelected(20), isTrue);
+      expect(isLineSelected(21), isFalse);
     },
   );
 }

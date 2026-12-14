@@ -248,6 +248,7 @@ final class NowPlayingPanel extends StatelessWidget {
                 canSeek: model.canSeek,
                 onSeek: model.seek,
                 onRefresh: model.refreshLyrics,
+                isPlaying: model.isPlaying,
               ),
             ),
           ] else
@@ -766,6 +767,7 @@ final class _NowPlayingPageState extends State<NowPlayingPage>
             canSeek: model.canSeek,
             onSeek: model.seek,
             onRefresh: model.refreshLyrics,
+            isPlaying: model.isPlaying,
             compact: true,
           ),
         ),
