@@ -74,7 +74,7 @@ final class RemoteLyricsStore {
   final DateTime Function() _now;
   late final RemoteHttpGet _httpGet;
   final _http = RemoteLookupHttp(
-    userAgent: 'Sone/1.4.0 (https://github.com/0x0FACED/sone)',
+    userAgent: 'Sone/1.5.0 (https://github.com/0x0FACED/sone)',
     accept: 'application/json',
     maxBytes: 1024 * 1024,
   );
