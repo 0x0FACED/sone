@@ -26,8 +26,11 @@ duration nor the last position update is a completion signal. When optional cros
 a second `NativePlayer` slot to pre-open the next ready track and applies an
 equal-power (`sin`/`cos`) ramp while keeping `userVolume` separate and unloading
 the fading slot as soon as the transition completes. Live 10-band equalization
-and preamp gain are applied across active slots via throttled `libmpv` `lavfi`
-audio filters (`equalizer` + `volume`), bypassed cleanly when disabled or flat.
+is applied across active slots via `format=floatp` and throttled per-band
+labeled `libmpv` `lavfi` `equalizer` filters (`af-command ... equalizer`),
+bypassed cleanly when disabled. Preamp and crossfade gain use `libmpv`'s
+`volume-gain` when available (`mpv >= 0.39.0`) and fall back to cubic `volume`
+scaling on older prebuilt `libmpv` binaries.
 
 ## First spike acceptance
 On Linux: authorize a real account using locally supplied Telegram API credentials, select one chat, index audio, download and play a track, seek/pause/resume, switch tracks, verify MPRIS via `playerctl`. Restart and verify local catalog/session persistence. Document packaging constraints, credentials handling and any unresolved risks. Use local fixtures for automated tests; never require real credentials in CI.

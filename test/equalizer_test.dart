@@ -79,22 +79,22 @@ void main() {
     );
 
     test(
-      'buildMpvFilter emits labeled 10-band equalizer without lavfi volume',
+      'buildMpvFilter emits format=floatp and per-band labeled equalizer filters',
       () {
         final flatEnabled = EqualizerPrefs().setEnabled(true);
         expect(
           flatEnabled.buildMpvFilter(),
-          '@eq:lavfi=['
-          'equalizer@b0=f=31:t=q:w=1.41:g=0.0,'
-          'equalizer@b1=f=62:t=q:w=1.41:g=0.0,'
-          'equalizer@b2=f=125:t=q:w=1.41:g=0.0,'
-          'equalizer@b3=f=250:t=q:w=1.41:g=0.0,'
-          'equalizer@b4=f=500:t=q:w=1.41:g=0.0,'
-          'equalizer@b5=f=1000:t=q:w=1.41:g=0.0,'
-          'equalizer@b6=f=2000:t=q:w=1.41:g=0.0,'
-          'equalizer@b7=f=4000:t=q:w=1.41:g=0.0,'
-          'equalizer@b8=f=8000:t=q:w=1.41:g=0.0,'
-          'equalizer@b9=f=16000:t=q:w=1.41:g=0.0]',
+          'format=floatp,'
+          '@eq0:lavfi=[equalizer=f=31:t=q:w=1.41:g=0.0],'
+          '@eq1:lavfi=[equalizer=f=62:t=q:w=1.41:g=0.0],'
+          '@eq2:lavfi=[equalizer=f=125:t=q:w=1.41:g=0.0],'
+          '@eq3:lavfi=[equalizer=f=250:t=q:w=1.41:g=0.0],'
+          '@eq4:lavfi=[equalizer=f=500:t=q:w=1.41:g=0.0],'
+          '@eq5:lavfi=[equalizer=f=1000:t=q:w=1.41:g=0.0],'
+          '@eq6:lavfi=[equalizer=f=2000:t=q:w=1.41:g=0.0],'
+          '@eq7:lavfi=[equalizer=f=4000:t=q:w=1.41:g=0.0],'
+          '@eq8:lavfi=[equalizer=f=8000:t=q:w=1.41:g=0.0],'
+          '@eq9:lavfi=[equalizer=f=16000:t=q:w=1.41:g=0.0]',
         );
 
         final bass = flatEnabled.selectPreset('bass');
@@ -102,17 +102,17 @@ void main() {
         expect(filter, isNot(contains('volume=')));
         expect(
           filter,
-          '@eq:lavfi=['
-          'equalizer@b0=f=31:t=q:w=1.41:g=5.5,'
-          'equalizer@b1=f=62:t=q:w=1.41:g=4.5,'
-          'equalizer@b2=f=125:t=q:w=1.41:g=3.0,'
-          'equalizer@b3=f=250:t=q:w=1.41:g=1.0,'
-          'equalizer@b4=f=500:t=q:w=1.41:g=0.0,'
-          'equalizer@b5=f=1000:t=q:w=1.41:g=0.0,'
-          'equalizer@b6=f=2000:t=q:w=1.41:g=0.0,'
-          'equalizer@b7=f=4000:t=q:w=1.41:g=0.5,'
-          'equalizer@b8=f=8000:t=q:w=1.41:g=1.0,'
-          'equalizer@b9=f=16000:t=q:w=1.41:g=1.0]',
+          'format=floatp,'
+          '@eq0:lavfi=[equalizer=f=31:t=q:w=1.41:g=5.5],'
+          '@eq1:lavfi=[equalizer=f=62:t=q:w=1.41:g=4.5],'
+          '@eq2:lavfi=[equalizer=f=125:t=q:w=1.41:g=3.0],'
+          '@eq3:lavfi=[equalizer=f=250:t=q:w=1.41:g=1.0],'
+          '@eq4:lavfi=[equalizer=f=500:t=q:w=1.41:g=0.0],'
+          '@eq5:lavfi=[equalizer=f=1000:t=q:w=1.41:g=0.0],'
+          '@eq6:lavfi=[equalizer=f=2000:t=q:w=1.41:g=0.0],'
+          '@eq7:lavfi=[equalizer=f=4000:t=q:w=1.41:g=0.5],'
+          '@eq8:lavfi=[equalizer=f=8000:t=q:w=1.41:g=1.0],'
+          '@eq9:lavfi=[equalizer=f=16000:t=q:w=1.41:g=1.0]',
         );
 
         expect(bass.setEnabled(false).buildMpvFilter(), '');
@@ -120,16 +120,30 @@ void main() {
     );
 
     test(
-      'combineVolumeGainDb applies active preamp alongside crossfade gain',
+      'combineVolumeGainDb and combineCubicVolume apply preamp and crossfade gain',
       () {
         final bassDisabled = EqualizerPrefs().selectPreset('bass');
         expect(MediaKitAudioEngine.combineVolumeGainDb(1.0, bassDisabled), 0.0);
+        expect(
+          MediaKitAudioEngine.combineCubicVolume(1.0, 1.0, bassDisabled),
+          100.0,
+        );
 
         final bassEnabled = bassDisabled.setEnabled(true);
         expect(MediaKitAudioEngine.combineVolumeGainDb(1.0, bassEnabled), -2.5);
         expect(
           MediaKitAudioEngine.combineVolumeGainDb(0.5, bassEnabled),
           closeTo(-8.52, 0.05),
+        );
+        // -2.5 dB => 10^(-2.5/20) = 0.74989 => cbrt * 100 = 90.85
+        expect(
+          MediaKitAudioEngine.combineCubicVolume(1.0, 1.0, bassEnabled),
+          closeTo(90.85, 0.1),
+        );
+        // 0.5 linear gain * 0.74989 preamp * 0.5^3 master => cbrt(0.3749) * 50 = 36.05
+        expect(
+          MediaKitAudioEngine.combineCubicVolume(0.5, 0.5, bassEnabled),
+          closeTo(36.05, 0.1),
         );
 
         final boostedPreamp = bassEnabled.withPreamp(6.0);
@@ -140,6 +154,15 @@ void main() {
         expect(
           MediaKitAudioEngine.combineVolumeGainDb(0.0, boostedPreamp),
           -90.0,
+        );
+        // +6.0 dB => 10^(6/60) * 100 = 125.89
+        expect(
+          MediaKitAudioEngine.combineCubicVolume(1.0, 1.0, boostedPreamp),
+          closeTo(125.89, 0.1),
+        );
+        expect(
+          MediaKitAudioEngine.combineCubicVolume(1.0, 0.0, boostedPreamp),
+          0.0,
         );
       },
     );

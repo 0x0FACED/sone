@@ -38,12 +38,40 @@ final class MediaKitAudioEngine
   bool _eqDirty = false;
   bool _disposed = false;
 
+  static const double maxFallbackVolume = 200.0;
+
   /// Combines crossfade linear [gain] and active equalizer preamp into a single
   /// `libmpv` `volume-gain` value in dB (clamped to mpv's default [-96, 12]).
   static double combineVolumeGainDb(double gain, EqualizerPrefs equalizer) {
     final fadeDb = _PlayerSlot._gainToDb(gain);
     final preampDb = equalizer.enabled ? equalizer.preampDb : 0.0;
     return (fadeDb + preampDb).clamp(-96.0, 12.0).toDouble();
+  }
+
+  /// Combines [masterVolume], crossfade linear [gain], and active equalizer
+  /// preamp into `libmpv`'s cubic `volume` scale (`amp = (volume / 100)^3`)
+  /// for `libmpv` builds older than 0.39.0 without `volume-gain`.
+  static double combineCubicVolume(
+    double masterVolume,
+    double gain,
+    EqualizerPrefs equalizer,
+  ) {
+    final master = masterVolume.clamp(0.0, 1.0).toDouble();
+    final linearGain = gain.clamp(0.0, 1.0).toDouble();
+    if (master <= 0.0 || linearGain <= 0.0) return 0.0;
+    final preampDb = equalizer.enabled ? equalizer.preampDb : 0.0;
+    final preampLinear = math.pow(10.0, preampDb / 20.0).toDouble();
+    final ampScale = linearGain * preampLinear;
+    final volume = 100.0 * master * math.pow(ampScale, 1.0 / 3.0).toDouble();
+    return volume.clamp(0.0, maxFallbackVolume).toDouble();
+  }
+
+  /// Computes equal-power `(inGain, outGain)` for normalized progress [progress]
+  /// in `[0, 1]` using a standard `sin`/`cos` quarter-wave curve.
+  static ({double inGain, double outGain}) crossfadeGains(double progress) {
+    final t = progress.clamp(0.0, 1.0).toDouble();
+    final angle = t * (math.pi / 2);
+    return (inGain: math.sin(angle), outGain: math.cos(angle));
   }
 
   _PlayerSlot _createSlot() => _PlayerSlot(
@@ -191,6 +219,7 @@ final class MediaKitAudioEngine
       _prepared = null;
       _preparedPath = null;
       incoming.assignSession(nextSession);
+      await incoming.setMasterVolume(_volume);
     } else {
       await cancelPrepared();
       if (_disposed) return false;
@@ -276,12 +305,11 @@ final class MediaKitAudioEngine
       0.0,
       1.0,
     );
-    // Raised-cosine equal-power curve in linear amplitude (mapped to dB via
-    // libmpv's volume-gain) for a soft entry/exit and constant midpoint power.
-    final eased = 0.5 * (1.0 - math.cos(t * math.pi));
-    final angle = eased * (math.pi / 2);
-    final inGain = math.sin(angle);
-    final outGain = math.cos(angle);
+    // Equal-power quarter-wave curve so incoming track rises smoothly from
+    // the start of the overlap while total acoustic power stays constant.
+    final gains = crossfadeGains(t);
+    final inGain = gains.inGain;
+    final outGain = gains.outGain;
     fade.inGain = inGain;
     fade.outGain = outGain;
 
@@ -366,6 +394,10 @@ final class MediaKitAudioEngine
     final incoming = _incoming;
     if (incoming != null) {
       await incoming.setMasterVolume(_volume);
+    }
+    final prepared = _prepared;
+    if (prepared != null) {
+      await prepared.setMasterVolume(_volume);
     }
   }
 
@@ -462,6 +494,7 @@ final class _PlayerSlot {
   Duration _duration = Duration.zero;
   Duration _lastPosition = Duration.zero;
   bool _seekable = false;
+  bool _supportsVolumeGain = false;
   double _gain = 1.0;
   double _masterVolume = 1.0;
   EqualizerPrefs _equalizer;
@@ -525,8 +558,15 @@ final class _PlayerSlot {
     if (Platform.isLinux) {
       await _player.setProperty('audio-client-name', 'Sone');
     }
-    await _applyMasterVolume();
-    await _applyGain();
+    final volumeGainValue = await _player.getProperty('volume-gain');
+    _supportsVolumeGain = double.tryParse(volumeGainValue.trim()) != null;
+    if (!_supportsVolumeGain) {
+      await _player.setProperty(
+        'volume-max',
+        MediaKitAudioEngine.maxFallbackVolume.toInt().toString(),
+      );
+    }
+    await _applyVolumeAndGain();
     await _mountFilter();
     await _player.observeProperty('seeking', _onSeekingChanged);
     await _player.observeProperty('idle-active', (value) async {
@@ -534,15 +574,43 @@ final class _PlayerSlot {
     });
   }
 
+  Future<void> _applyVolumeAndGain() async {
+    if (_supportsVolumeGain) {
+      await _applyMasterVolume();
+      await _applyGain();
+    } else {
+      await _applyFallbackVolume();
+    }
+  }
+
+  Future<void> _applyFallbackVolume() async {
+    final native = _native;
+    if (native == null) return;
+    final volume = MediaKitAudioEngine.combineCubicVolume(
+      _masterVolume,
+      _gain,
+      _equalizer,
+    );
+    await native.command(['set', 'volume', volume.toStringAsFixed(2)]);
+  }
+
   Future<void> _applyMasterVolume() async {
     final native = _native;
     if (native == null) return;
+    if (!_supportsVolumeGain) {
+      await _applyFallbackVolume();
+      return;
+    }
     await native.setVolume((_masterVolume * 100).clamp(0.0, 100.0));
   }
 
   Future<void> _applyGain() async {
     final native = _native;
     if (native == null) return;
+    if (!_supportsVolumeGain) {
+      await _applyFallbackVolume();
+      return;
+    }
     final totalDb = MediaKitAudioEngine.combineVolumeGainDb(_gain, _equalizer);
     await native.command(['set', 'volume-gain', totalDb.toStringAsFixed(2)]);
   }
@@ -580,10 +648,10 @@ final class _PlayerSlot {
       if ((gain - _mountedBands[i]).abs() < 0.05) continue;
       await native.command([
         'af-command',
-        'eq',
+        EqualizerPrefs.bandFilterLabel(i),
         'gain',
         gain.toStringAsFixed(1),
-        'equalizer@b$i',
+        'equalizer',
       ]);
       _mountedBands[i] = gain;
     }
@@ -624,9 +692,7 @@ final class _PlayerSlot {
       if (!identical(_opening, request)) return null;
       await _player.pause();
       if (!identical(_opening, request)) return null;
-      await _applyMasterVolume();
-      if (!identical(_opening, request)) return null;
-      await _applyGain();
+      await _applyVolumeAndGain();
       if (!identical(_opening, request)) return null;
       if (_lastSetAfSpec != _equalizer.buildMpvFilter()) {
         await _mountFilter();

@@ -308,22 +308,33 @@ final class EqualizerPrefs {
     );
   }
 
+  /// Label assigned to band [index] in `libmpv`'s `af` filter chain.
+  static String bandFilterLabel(int index) {
+    RangeError.checkValidIndex(index, bandFrequencies, 'index');
+    return 'eq$index';
+  }
+
   /// Builds the `libmpv` `af` property value for this equalizer curve.
   ///
-  /// Preamp is applied separately through `libmpv`'s native `volume-gain`
-  /// property instead of FFmpeg's `volume` filter, because prebuilt Android and
-  /// macOS `libavfilter` binaries only compile `equalizer` without `volume`.
+  /// Preamp is applied separately through `libmpv`'s native volume controls
+  /// instead of FFmpeg's `volume` filter, because prebuilt Android and macOS
+  /// `libavfilter` binaries only compile `equalizer` without `volume` or
+  /// `aresample`.
   ///
-  /// Returns an empty string when disabled; otherwise mounts a fixed 10-band
-  /// labeled `lavfi` graph so live band changes update gains in-place via
-  /// `af-command` without rebuilding the filter graph.
+  /// Returns an empty string when disabled; otherwise converts to planar
+  /// 32-bit float via mpv's built-in `format=floatp` filter (so FFmpeg never
+  /// needs `aresample` for packed codecs such as FLAC or WAV) and mounts ten
+  /// individually labeled single-filter `lavfi` nodes so live band changes
+  /// update gains in-place via `af-command <label> gain <dB> equalizer` across
+  /// both FFmpeg 6.0 and 7+/9.0.
   String buildMpvFilter() {
     if (!enabled) return '';
-    final nodes = <String>[
+    final filters = <String>[
+      'format=floatp',
       for (var i = 0; i < bandCount; i++)
-        'equalizer@b$i=f=${bandFrequencies[i]}:t=q:w=1.41:g=${bands[i].toStringAsFixed(1)}',
+        '@${bandFilterLabel(i)}:lavfi=[equalizer=f=${bandFrequencies[i]}:t=q:w=1.41:g=${bands[i].toStringAsFixed(1)}]',
     ];
-    return '@eq:lavfi=[${nodes.join(',')}]';
+    return filters.join(',');
   }
 
   String encode() => jsonEncode({

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:sone/src/audio/media_kit_audio.dart';
 import 'package:sone/src/library.dart';
 import 'package:sone/src/local/local_library.dart';
 import 'package:sone/src/playback.dart';
@@ -52,6 +53,32 @@ void main() {
         const CrossfadePrefs(enabled: true),
       );
     });
+
+    test(
+      'crossfadeGains keeps symmetric equal-power curve across transition',
+      () {
+        final start = MediaKitAudioEngine.crossfadeGains(0.0);
+        expect(start.inGain, 0.0);
+        expect(start.outGain, 1.0);
+
+        final quarter = MediaKitAudioEngine.crossfadeGains(0.25);
+        final threeQuarters = MediaKitAudioEngine.crossfadeGains(0.75);
+        expect(quarter.inGain, greaterThan(0.35));
+        expect(quarter.inGain, closeTo(threeQuarters.outGain, 1e-9));
+        expect(
+          quarter.inGain * quarter.inGain + quarter.outGain * quarter.outGain,
+          closeTo(1.0, 1e-9),
+        );
+
+        final mid = MediaKitAudioEngine.crossfadeGains(0.5);
+        expect(mid.inGain, closeTo(0.7071, 1e-4));
+        expect(mid.outGain, closeTo(0.7071, 1e-4));
+
+        final end = MediaKitAudioEngine.crossfadeGains(1.0);
+        expect(end.inGain, closeTo(1.0, 1e-9));
+        expect(end.outGain, closeTo(0.0, 1e-9));
+      },
+    );
 
     test('persists across LocalLibraryController reopen', () async {
       final dir = Directory.systemTemp.createTempSync('sone_crossfade_db_');
