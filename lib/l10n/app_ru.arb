@@ -421,5 +421,9 @@
   "proxyClear": "Сбросить",
   "proxyConfigureAction": "Настроить прокси",
   "proxyActiveBadge": "Прокси: {summary}",
-  "@proxyActiveBadge": {"placeholders": {"summary": {"type": "String"}}}
+  "@proxyActiveBadge": {"placeholders": {"summary": {"type": "String"}}},
+  "shareTrack": "Поделиться",
+  "shareCopied": "Файл скопирован в буфер: «{label}»",
+  "@shareCopied": {"placeholders": {"label": {"type": "String"}}},
+  "shareFailed": "Не удалось поделиться треком."
 }

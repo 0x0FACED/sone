@@ -1,8 +1,11 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:sone/src/library.dart';
 import 'package:sone/src/local/local_library.dart';
+import 'package:sone/src/platform/desktop_share.dart';
 import 'package:sone/src/transfer/lan_transfer.dart';
 
 void main() {
@@ -114,7 +117,7 @@ void main() {
     final imported = receiver.tracks
         .singleWhere((track) => track.title == 'New song')
         .localPath!;
-    expect(imported, startsWith('${root.path}/desktop/transferred_music/'));
+    expect(imported, '${root.path}/desktop/transferred_music/New song.mp3');
     expect(File(imported).readAsBytesSync(), newAudio.readAsBytesSync());
     expect(receiver.trackForPath(desktopMatch.path)?.title, 'Phone title');
     expect(receiver.trackForPath(desktopMatch.path)?.artist, 'Phone artist');
@@ -447,6 +450,399 @@ void main() {
       );
       expect(phone.userPlaylists.single.name, 'To Phone');
       expect(phone.userPlaylists.single.trackKeys.length, 2);
+    },
+  );
+
+  test(
+    'delta LAN transfer reuses existing local audio and artwork bytes without re-downloading duplicates',
+    () async {
+      final phone = music('dup_phone');
+      final desktop = music('dup_desktop');
+      final sharedBytes = utf8.encode('duplicate audio payload ' * 30);
+      final phoneOriginal = File('${phone.path}/Song.mp3')
+        ..writeAsBytesSync(sharedBytes);
+      final phoneCopy = File('${phone.path}/Song (1).mp3')
+        ..writeAsBytesSync(sharedBytes);
+      final desktopOriginal = File('${desktop.path}/Song.mp3')
+        ..writeAsBytesSync(sharedBytes);
+      final desktopOther = File('${desktop.path}/Other.mp3')
+        ..writeAsBytesSync(utf8.encode('other audio payload ' * 30));
+      final cover = base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAwAAAAMCAIAAADZF8uwAAABmklEQVQY0wXBy47SUBgA4P9cei8gKZcOGY3E0Yw6a5fO3qVb'
+        'X8A3c+UbmGiMGyeROBoGhIIBpnJpej8tnF79PvQlHV8rmuso+s6XFDy9yMJfdrvXfWZeAuTsYLNWSd6+u5pA1J8wq3B0Xqxu'
+        'fopR+ScNGy7jfPYtLImcUf9DEryxt/6oIi/H1voVk6JcTMzF104Na5Mfp1slwO3L5ug2nAvqnkaacY4Fzk+ERAZL1urB1nC'
+        'gLypa3Me8WZ+lQzd1vxdW7tGVJlP5UWkJf6umIZKsjUhlPF+6pXSzKT7hze/yozTfm/Fny7IvMrufH8tTP7olL15f4ya2'
+        'VjGgE35K4HEtOVupltieNUSn4cw8lNHkNF4STO3zXZSXND3CJPV0Ac06g16ww/Oh8KTw0PuHMCLGSCwUsd/dVH4o5FBImp'
+        'SJMTeHQldTzH/0MDB9EZFAj+VAhSsftgCUJcoAMsO+r9oieD3SaZV3P3yuqkoQB8SGRBNhUQLS6+yAmLeMaRQgHT8wqnAF'
+        'tQCgQYsBKoDLcIaAH6nWknCYTP8Dyqje6s5/+nMAAAAASUVORK5CYII=',
+      );
+
+      final sender = open('dup_phone', folders: [phone]);
+      final receiver = open('dup_desktop', folders: [desktop]);
+      addTearDown(sender.close);
+      addTearDown(receiver.close);
+      await sender.rescan();
+      await receiver.rescan();
+
+      await sender.updateTrackMetadata(
+        path: phoneOriginal.path,
+        title: 'Song',
+        artist: 'Artist',
+        artworkBytes: cover,
+      );
+      await sender.updateTrackMetadata(
+        path: phoneCopy.path,
+        title: 'Song (1)',
+        artist: 'Artist',
+        artworkBytes: cover,
+      );
+      await receiver.updateTrackMetadata(
+        path: desktopOther.path,
+        title: 'Other',
+        artist: 'Artist',
+        artworkBytes: cover,
+      );
+
+      var tailBytes = 0;
+      late LibraryTransferSummary senderSummary;
+      late LibraryTransferSummary receiverSummary;
+      final offer = await LanReceiver.openExchange(
+        loopbackOnly: true,
+        receive: (head, requestBlobs, isCancelled) async {
+          final imported = await receiver.importLibraryDelta(
+            head,
+            requestBlobs,
+            isCancelled: isCancelled,
+          );
+          receiverSummary = imported.summary;
+        },
+      );
+      try {
+        final done = offer.done;
+        done.ignore();
+        final peer = await LanSender.connect(offer.code, allowLoopback: true);
+        try {
+          final export = sender.exportLibraryDelta();
+          await peer.sendExchange(
+            head: export.head,
+            tail: (request) => export.tail(request).map((chunk) {
+              tailBytes += chunk.length;
+              return chunk;
+            }),
+          );
+          senderSummary = await export.summary;
+          await done;
+        } finally {
+          await peer.close();
+        }
+      } finally {
+        await offer.close();
+      }
+
+      expect(tailBytes, 0);
+      expect(senderSummary.transferredFiles, 0);
+      expect(senderSummary.skippedFiles, 2);
+      expect(receiverSummary.transferredFiles, 0);
+      expect(receiverSummary.skippedFiles, 2);
+      expect(await receiver.readCustomArtwork(desktopOriginal.path), cover);
+    },
+  );
+
+  test(
+    'delta LAN transfer waits for active scan before matching local files',
+    () async {
+      final phone = music('scan_phone');
+      final desktop = music('scan_desktop');
+      final sharedBytes = utf8.encode('scan race audio payload ' * 25);
+      File('${phone.path}/Track.mp3').writeAsBytesSync(sharedBytes);
+      File('${desktop.path}/Track.mp3').writeAsBytesSync(sharedBytes);
+
+      final sender = open('scan_phone', folders: [phone]);
+      final receiver = open('scan_desktop', folders: [desktop]);
+      addTearDown(sender.close);
+      addTearDown(receiver.close);
+      await sender.rescan();
+
+      // Trigger receiver rescan without awaiting it before starting transfer.
+      final pendingScan = receiver.rescan(restoreRemoved: false);
+      var tailBytes = 0;
+      late LibraryTransferSummary receiverSummary;
+      final offer = await LanReceiver.openExchange(
+        loopbackOnly: true,
+        receive: (head, requestBlobs, isCancelled) async {
+          final imported = await receiver.importLibraryDelta(
+            head,
+            requestBlobs,
+            isCancelled: isCancelled,
+          );
+          receiverSummary = imported.summary;
+        },
+      );
+      try {
+        final done = offer.done;
+        done.ignore();
+        final peer = await LanSender.connect(offer.code, allowLoopback: true);
+        try {
+          final export = sender.exportLibraryDelta();
+          await peer.sendExchange(
+            head: export.head,
+            tail: (request) => export.tail(request).map((chunk) {
+              tailBytes += chunk.length;
+              return chunk;
+            }),
+          );
+          await export.summary;
+          await done;
+        } finally {
+          await peer.close();
+        }
+      } finally {
+        await offer.close();
+      }
+      await pendingScan;
+
+      expect(tailBytes, 0);
+      expect(receiverSummary.transferredFiles, 0);
+      expect(receiverSummary.skippedFiles, 1);
+      expect(receiver.tracks, hasLength(1));
+    },
+  );
+
+  test(
+    'delta LAN transfer omits hidden duplicates, remaps references, and matches by audio_sig across differing tags',
+    () async {
+      final phone = music('sig_phone');
+      final desktop = music('sig_desktop');
+
+      List<int> id3Mp3(String title, String artist, List<int> payload) {
+        final body = <int>[
+          // TIT2 frame
+          ...ascii.encode('TIT2'),
+          0, 0, 0, title.length + 1,
+          0, 0,
+          3, ...utf8.encode(title),
+          // TPE1 frame
+          ...ascii.encode('TPE1'),
+          0, 0, 0, artist.length + 1,
+          0, 0,
+          3, ...utf8.encode(artist),
+        ];
+        final s = body.length;
+        return [
+          ...ascii.encode('ID3'),
+          4,
+          0,
+          0,
+          (s >> 21) & 0x7f,
+          (s >> 14) & 0x7f,
+          (s >> 7) & 0x7f,
+          s & 0x7f,
+          ...body,
+          ...payload,
+        ];
+      }
+
+      final audioPayload = List<int>.generate(1024, (i) => (i * 13 + 7) % 251);
+      // Same audio payload, different ID3 tags (e.g. yt-dlp vs Telegram).
+      final phoneTrack = File('${phone.path}/Track.mp3')
+        ..writeAsBytesSync(id3Mp3('Phone Tag', 'Artist', audioPayload));
+      final desktopTrack = File('${desktop.path}/Track.mp3')
+        ..writeAsBytesSync(id3Mp3('Desktop Clean', 'Artist', audioPayload));
+
+      // Auto-hidden exact duplicate on phone.
+      final hiddenVoiceA = File('${phone.path}/audio.mp3')
+        ..writeAsBytesSync(utf8.encode('voice note payload ' * 30));
+      final hiddenVoiceB = File('${phone.path}/audio (1).mp3')
+        ..writeAsBytesSync(utf8.encode('voice note payload ' * 30));
+
+      // Manually hidden low-quality copy on phone.
+      final keptHq = File('${phone.path}/Song_hq.mp3')
+        ..writeAsBytesSync(
+          id3Mp3(
+            'Song',
+            'Artist',
+            List<int>.generate(2048, (i) => (i * 3) % 251),
+          ),
+        );
+      File('${phone.path}/Song.mp3').writeAsBytesSync(
+        id3Mp3(
+          'Song',
+          'Artist',
+          List<int>.generate(1024, (i) => (i * 5) % 251),
+        ),
+      );
+
+      final sender = open('sig_phone', folders: [phone]);
+      final receiver = open('sig_desktop', folders: [desktop]);
+      addTearDown(sender.close);
+      addTearDown(receiver.close);
+      await sender.rescan();
+      await receiver.rescan();
+
+      // Hide hiddenLq manually, keeping keptHq.
+      final group = sender.pendingDuplicateGroups.single;
+      sender.keepOnlyDuplicateCandidate(group, keptHq.path);
+
+      // Reference the hidden copy in a playlist & favorite to verify remapping.
+      sender.setFavorite(hiddenVoiceB.path, true);
+      sender.setFavorite(phoneTrack.path, true);
+      final pl = sender.createPlaylist(
+        'Mix',
+        initialTrackKey: hiddenVoiceB.path,
+      )!;
+      sender.addTracksToPlaylist(pl.id, [phoneTrack.path, keptHq.path]);
+
+      var tailBytes = 0;
+      late LibraryTransferSummary senderSummary;
+      late LibraryTransferSummary receiverSummary;
+      final offer = await LanReceiver.openExchange(
+        loopbackOnly: true,
+        receive: (head, requestBlobs, isCancelled) async {
+          final imported = await receiver.importLibraryDelta(
+            head,
+            requestBlobs,
+            isCancelled: isCancelled,
+          );
+          receiverSummary = imported.summary;
+        },
+      );
+      try {
+        final done = offer.done;
+        done.ignore();
+        final peer = await LanSender.connect(offer.code, allowLoopback: true);
+        try {
+          final export = sender.exportLibraryDelta();
+          await peer.sendExchange(
+            head: export.head,
+            tail: (request) => export.tail(request).map((chunk) {
+              tailBytes += chunk.length;
+              return chunk;
+            }),
+          );
+          senderSummary = await export.summary;
+          await done;
+        } finally {
+          await peer.close();
+        }
+      } finally {
+        await offer.close();
+      }
+
+      // Only the 2 phone-only visible tracks (hiddenVoiceA and keptHq) should transfer;
+      // phoneTrack matches desktopTrack by audio_sig (0 bytes), and hiddenVoiceB + hiddenLq are omitted.
+      expect(tailBytes, hiddenVoiceA.lengthSync() + keptHq.lengthSync());
+      expect(senderSummary.totalTracks, 3);
+      expect(senderSummary.transferredFiles, 2);
+      expect(senderSummary.skippedFiles, 1);
+      expect(receiverSummary.addedTracks, 2);
+      expect(receiver.tracks, hasLength(3));
+      // Receiver's clean tag on desktopTrack is preserved when sender has no override.
+      expect(receiver.trackForPath(desktopTrack.path)?.title, 'Desktop Clean');
+      expect(receiver.favoritePaths, containsAll([desktopTrack.path]));
+      expect(receiver.favoritePaths, hasLength(2));
+      expect(receiver.userPlaylists.single.trackKeys, hasLength(3));
+    },
+  );
+
+  test(
+    'readable transferred filenames handle sanitization, collisions, and legacy share staging',
+    () async {
+      expect(
+        buildReadableAudioFileName(
+          extension: '.MP3',
+          title: 'Title: Part/1?',
+          artist: 'Artist*Name',
+        ),
+        'Artist_Name - Title_ Part_1_.mp3',
+      );
+      expect(
+        buildReadableAudioFileName(extension: '.mp3', title: 'CON'),
+        'CON_.mp3',
+      );
+
+      final folderA = Directory('${root.path}/phone_a')..createSync();
+      final folderB = Directory('${root.path}/phone_b')..createSync();
+      File('${folderA.path}/Track.mp3').writeAsBytesSync(
+        utf8.encode('first version audio ' * 25),
+      );
+      File('${folderB.path}/Track.mp3').writeAsBytesSync(
+        utf8.encode('second version audio ' * 25),
+      );
+      final sender = open(
+        'col_phone',
+        folders: [
+          LocalFolder(path: folderA.path, label: 'A', addedAtMs: 0),
+          LocalFolder(path: folderB.path, label: 'B', addedAtMs: 1),
+        ],
+      );
+      final receiver = open('col_desktop');
+      addTearDown(sender.close);
+      addTearDown(receiver.close);
+      await sender.rescan();
+      await sender.updateTrackMetadata(
+        path: '${folderA.path}/Track.mp3',
+        title: 'Same Name',
+        artist: 'Artist',
+      );
+      await sender.updateTrackMetadata(
+        path: '${folderB.path}/Track.mp3',
+        title: 'Same Name',
+        artist: 'Artist',
+      );
+      // Keep both distinct audio tracks visible.
+      sender.keepDuplicateGroup(sender.pendingDuplicateGroups.single);
+
+      final offer = await LanReceiver.openExchange(
+        loopbackOnly: true,
+        receive: (head, requestBlobs, isCancelled) async {
+          await receiver.importLibraryDelta(
+            head,
+            requestBlobs,
+            isCancelled: isCancelled,
+          );
+        },
+      );
+      final done = offer.done;
+      done.ignore();
+      final peer = await LanSender.connect(offer.code, allowLoopback: true);
+      final export = sender.exportLibraryDelta();
+      await peer.sendExchange(head: export.head, tail: export.tail);
+      await done;
+      await peer.close();
+      await offer.close();
+
+      final names = receiver.tracks
+          .map((t) => File(t.localPath!).uri.pathSegments.last)
+          .toList()
+        ..sort();
+      expect(names, ['Artist - Same Name (2).mp3', 'Artist - Same Name.mp3']);
+
+      // Legacy sone-transfer-* files are staged under a readable name on desktop share.
+      TestWidgetsFlutterBinding.ensureInitialized();
+      const channel = MethodChannel('dev.sone.sone/desktop_share');
+      String? copiedPath;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+            if (call.method == 'copyFileToClipboard') {
+              copiedPath = call.arguments as String?;
+              return true;
+            }
+            return null;
+          });
+      addTearDown(
+        () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, null),
+      );
+      final legacyFile = File('${root.path}/sone-transfer-abc123-0.mp3')
+        ..writeAsStringSync('legacy');
+      final ok = await copyFileToDesktopClipboard(
+        legacyFile.path,
+        title: 'Legacy Song',
+        artist: 'Artist',
+      );
+      expect(ok, isTrue);
+      expect(copiedPath, endsWith('Artist - Legacy Song.mp3'));
+      expect(File(copiedPath!).existsSync(), isTrue);
     },
   );
 }

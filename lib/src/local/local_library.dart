@@ -692,7 +692,8 @@ final class LocalLibraryController extends ChangeNotifier
   bool isTransferredFolder(String path) =>
       _normalizeFolderPath(path) == _transferredMusicDir.path;
 
-  /// Streams the local catalog and playable media, including hidden duplicates.
+  /// Streams the visible local catalog and playable media, omitting hidden
+  /// duplicates and remapping any playlist, favorite, or queue references.
   ///
   /// [favorites] supplements persisted local favorites. Unavailable or nonlocal
   /// keys are omitted from playlists and playback; the queue index is remapped.

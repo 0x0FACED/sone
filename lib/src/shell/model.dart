@@ -106,6 +106,13 @@ final class ShellController extends ChangeNotifier {
     EqualizerPrefs? equalizerOverride,
     NetworkProxyPrefs? networkProxyOverride,
     ValueChanged<NetworkProxyPrefs>? onNetworkProxyChanged,
+    Future<bool> Function(
+      String path, {
+      String? title,
+      String? artist,
+      bool forceCleanCopy,
+    })?
+    onShareFile,
   }) : _playback = playback,
        _localLibrary = localLibrary,
        _lyricsResolver = lyricsResolver ?? localLibrary,
@@ -116,6 +123,7 @@ final class ShellController extends ChangeNotifier {
        _equalizerOverride = equalizerOverride,
        _networkProxyOverride = networkProxyOverride,
        _onNetworkProxyChanged = onNetworkProxyChanged,
+       _onShareFile = onShareFile,
        _tracks = demo ? _demoTracks() : const [],
        _state = playback.state {
     ambientArtwork.value =
@@ -170,6 +178,13 @@ final class ShellController extends ChangeNotifier {
   final EqualizerPrefs? _equalizerOverride;
   final NetworkProxyPrefs? _networkProxyOverride;
   final ValueChanged<NetworkProxyPrefs>? _onNetworkProxyChanged;
+  final Future<bool> Function(
+    String path, {
+    String? title,
+    String? artist,
+    bool forceCleanCopy,
+  })?
+  _onShareFile;
   final bool demo;
   late final StreamSubscription<PlaybackSnapshot> _playbackChanges;
   PlaybackSnapshot _state;
@@ -551,6 +566,75 @@ final class ShellController extends ChangeNotifier {
         clearArtwork: clearArtwork,
       );
     }
+  }
+
+  bool canShareTrack(ShellTrack track) {
+    if (demo || _onShareFile == null) return false;
+    final path = track.localPath;
+    if (path != null && path.isNotEmpty) return true;
+    return defaultTargetPlatform != TargetPlatform.android && _session != null;
+  }
+
+  /// Opens the Android system share sheet or copies the audio file to the
+  /// desktop clipboard.
+  Future<({bool ok, String? copiedText})> shareTrack(ShellTrack track) async {
+    final shareFile = _onShareFile;
+    if (demo || shareFile == null) {
+      return (ok: false, copiedText: null);
+    }
+    var path = track.localPath;
+    if ((path == null || path.isEmpty) &&
+        defaultTargetPlatform != TargetPlatform.android) {
+      final session = _session;
+      if (session != null) {
+        try {
+          path = await _downloadTelegramTrack(session, track._track);
+        } catch (_) {
+          return (ok: false, copiedText: null);
+        }
+      }
+    }
+    if (path == null || path.isEmpty || _disposed) {
+      return (ok: false, copiedText: null);
+    }
+    final isTelegramCache = !track._track.isLocal;
+    final shared = await shareFile(
+      path,
+      title: track.title,
+      artist: track.artist,
+      forceCleanCopy: isTelegramCache,
+    );
+    if (!shared) return (ok: false, copiedText: null);
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      return (ok: true, copiedText: null);
+    }
+    final basename = _fileBasename(path);
+    final label = (isTelegramCache || basename.startsWith('sone-transfer-'))
+        ? buildReadableAudioFileName(
+            extension: _fileExtension(basename),
+            title: track.title,
+            artist: track.artist,
+            fallbackStem: _fileStem(basename),
+          )
+        : basename;
+    return (ok: true, copiedText: label);
+  }
+
+  static String _fileBasename(String path) {
+    final slash = path.lastIndexOf('/');
+    final winSlash = path.lastIndexOf('\\');
+    final split = slash > winSlash ? slash : winSlash;
+    return split >= 0 ? path.substring(split + 1) : path;
+  }
+
+  static String _fileExtension(String basename) {
+    final dot = basename.lastIndexOf('.');
+    return dot > 0 ? basename.substring(dot) : '';
+  }
+
+  static String _fileStem(String basename) {
+    final dot = basename.lastIndexOf('.');
+    return dot > 0 ? basename.substring(0, dot) : basename;
   }
 
   void setLocaleOverride(Locale? locale) {

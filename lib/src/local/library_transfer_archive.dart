@@ -17,6 +17,7 @@ typedef _TransferOverride = ({String title, String artist, String? art});
 typedef _TransferTrack = ({
   String id,
   String media,
+  String audioSig,
   String extension,
   String title,
   String artist,
@@ -82,6 +83,7 @@ final class _TransferManifest {
           {
             'id': track.id,
             'media': track.media,
+            if (track.audioSig.isNotEmpty) 'audioSig': track.audioSig,
             'extension': track.extension,
             'title': track.title,
             'artist': track.artist,
@@ -157,22 +159,29 @@ final class _TransferManifest {
     final trackIds = <String>{};
     final tracks = <_TransferTrack>[];
     for (final value in _archiveList(root['tracks'])) {
-      final row = _archiveObject(value, const {
-        'id',
-        'media',
-        'extension',
-        'title',
-        'artist',
-        'album',
-        'durationUs',
-        'override',
-        'decision',
-      });
+      final row = _archiveObject(
+        value,
+        const {
+          'id',
+          'media',
+          'extension',
+          'title',
+          'artist',
+          'album',
+          'durationUs',
+          'override',
+          'decision',
+        },
+        optional: const {'audioSig'},
+      );
       final id = _archiveId(row['id']);
       final hash = _archiveId(row['media']);
+      final rawAudioSig = row['audioSig'];
+      final audioSig = rawAudioSig == null ? '' : _archiveText(rawAudioSig);
       final extension = row['extension'];
       if (!trackIds.add(id) ||
           !mediaHashes.contains(hash) ||
+          audioSig.length > 128 ||
           extension is! String ||
           !supportedAudioExtensions.contains(extension)) {
         _invalidArchive();
@@ -201,6 +210,7 @@ final class _TransferManifest {
       tracks.add((
         id: id,
         media: hash,
+        audioSig: audioSig,
         extension: extension,
         title: _archiveText(row['title']),
         artist: _archiveText(row['artist']),
@@ -327,11 +337,18 @@ Uint8List _encodeBlobSelection({
 Never _invalidArchive() =>
     throw const FormatException('Invalid library transfer manifest.');
 
-Map<String, dynamic> _archiveObject(Object? value, Set<String> keys) {
-  if (value is! Map<String, dynamic> ||
-      value.length != keys.length ||
-      !keys.every(value.containsKey)) {
+Map<String, dynamic> _archiveObject(
+  Object? value,
+  Set<String> keys, {
+  Set<String> optional = const {},
+}) {
+  if (value is! Map<String, dynamic> || !keys.every(value.containsKey)) {
     _invalidArchive();
+  }
+  for (final key in value.keys) {
+    if (!keys.contains(key) && !optional.contains(key)) {
+      _invalidArchive();
+    }
   }
   return value;
 }

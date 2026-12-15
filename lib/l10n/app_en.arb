@@ -447,5 +447,9 @@
   "proxyClear": "Clear",
   "proxyConfigureAction": "Proxy settings",
   "proxyActiveBadge": "Proxy: {summary}",
-  "@proxyActiveBadge": {"placeholders": {"summary": {"type": "String"}}}
+  "@proxyActiveBadge": {"placeholders": {"summary": {"type": "String"}}},
+  "shareTrack": "Share",
+  "shareCopied": "Copied file “{label}” to clipboard",
+  "@shareCopied": {"placeholders": {"label": {"type": "String"}}},
+  "shareFailed": "Could not share this track."
 }

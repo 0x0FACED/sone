@@ -1,12 +1,107 @@
 #include "my_application.h"
 
 #include <clocale>
+#include <cstring>
 #include <flutter_linux/flutter_linux.h>
 #ifdef GDK_WINDOWING_X11
 #include <gdk/gdkx.h>
 #endif
 
 #include "flutter/generated_plugin_registrant.h"
+
+namespace {
+
+struct ClipboardFilePayload {
+  gchar* uri;
+  gchar* gnome_copied;
+};
+
+void clipboard_file_get_cb(GtkClipboard* /*clipboard*/,
+                           GtkSelectionData* selection_data,
+                           guint info,
+                           gpointer user_data) {
+  auto* payload = static_cast<ClipboardFilePayload*>(user_data);
+  if (info == 0) {
+    gchar* uris[] = {payload->uri, nullptr};
+    gtk_selection_data_set_uris(selection_data, uris);
+  } else if (info == 1) {
+    gtk_selection_data_set(
+        selection_data,
+        gdk_atom_intern_static_string("x-special/gnome-copied-files"), 8,
+        reinterpret_cast<const guchar*>(payload->gnome_copied),
+        static_cast<gint>(std::strlen(payload->gnome_copied)));
+  }
+}
+
+void clipboard_file_clear_cb(GtkClipboard* /*clipboard*/, gpointer user_data) {
+  auto* payload = static_cast<ClipboardFilePayload*>(user_data);
+  g_free(payload->uri);
+  g_free(payload->gnome_copied);
+  delete payload;
+}
+
+void desktop_share_method_call_cb(FlMethodChannel* /*channel*/,
+                                  FlMethodCall* method_call,
+                                  gpointer /*user_data*/) {
+  const gchar* method = fl_method_call_get_name(method_call);
+  if (std::strcmp(method, "copyFileToClipboard") != 0) {
+    fl_method_call_respond_not_implemented(method_call, nullptr);
+    return;
+  }
+  FlValue* args = fl_method_call_get_args(method_call);
+  if (fl_value_get_type(args) != FL_VALUE_TYPE_STRING) {
+    g_autoptr(FlValue) result = fl_value_new_bool(FALSE);
+    fl_method_call_respond_success(method_call, result, nullptr);
+    return;
+  }
+  const gchar* path = fl_value_get_string(args);
+  if (path == nullptr || !g_path_is_absolute(path) ||
+      !g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
+    g_autoptr(FlValue) result = fl_value_new_bool(FALSE);
+    fl_method_call_respond_success(method_call, result, nullptr);
+    return;
+  }
+  gchar* uri = g_filename_to_uri(path, nullptr, nullptr);
+  if (uri == nullptr) {
+    g_autoptr(FlValue) result = fl_value_new_bool(FALSE);
+    fl_method_call_respond_success(method_call, result, nullptr);
+    return;
+  }
+  auto* payload = new ClipboardFilePayload{
+      uri,
+      g_strdup_printf("copy\n%s", uri),
+  };
+  GtkTargetEntry targets[] = {
+      {const_cast<gchar*>("text/uri-list"), 0, 0},
+      {const_cast<gchar*>("x-special/gnome-copied-files"), 0, 1},
+  };
+  GtkClipboard* clipboard = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+  gboolean ok = gtk_clipboard_set_with_data(
+      clipboard, targets, G_N_ELEMENTS(targets), clipboard_file_get_cb,
+      clipboard_file_clear_cb, payload);
+  if (ok) {
+    gtk_clipboard_set_can_store(clipboard, targets, G_N_ELEMENTS(targets));
+  } else {
+    clipboard_file_clear_cb(clipboard, payload);
+  }
+  g_autoptr(FlValue) result = fl_value_new_bool(ok);
+  fl_method_call_respond_success(method_call, result, nullptr);
+}
+
+void register_desktop_share_channel(FlView* view) {
+  FlEngine* engine = fl_view_get_engine(view);
+  g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
+  FlMethodChannel* channel = fl_method_channel_new(
+      fl_engine_get_binary_messenger(engine), "dev.sone.sone/desktop_share",
+      FL_METHOD_CODEC(codec));
+  fl_method_channel_set_method_call_handler(
+      channel, desktop_share_method_call_cb, nullptr, nullptr);
+  // Keep channel alive for the engine's lifetime by attaching it to the view.
+  g_object_set_data_full(G_OBJECT(view), "sone_desktop_share_channel", channel,
+                         g_object_unref);
+}
+
+}  // namespace
 
 struct _MyApplication {
   GtkApplication parent_instance;
@@ -75,6 +170,7 @@ static void my_application_activate(GApplication* application) {
   gtk_widget_realize(GTK_WIDGET(view));
 
   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
+  register_desktop_share_channel(view);
 
   // libmpv requires the C numeric locale after GTK initializes process locale.
   std::setlocale(LC_NUMERIC, "C");

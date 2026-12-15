@@ -1,9 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 import 'dart:ui' show PointerDeviceKind;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:flutter/services.dart' show LogicalKeyboardKey;
@@ -1280,6 +1280,91 @@ void main() {
       await tester.pumpAndSettle();
       unawaited(playback.dispose());
       await tester.pump();
+    },
+  );
+
+  testWidgets(
+    'track menu Share copies file on desktop and invokes native share on Android',
+    (tester) async {
+      final dir = Directory.systemTemp.createTempSync('sone_shell_share_');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final musicDir = Directory('${dir.path}/Music')..createSync();
+      final songFile = File('${musicDir.path}/Daft Punk - Instant Crush.mp3')
+        ..writeAsStringSync('audio');
+
+      final local = LocalLibraryController.openSync(
+        databasePath: '${dir.path}/local.sqlite',
+        defaultFolders: [
+          LocalFolder(path: musicDir.path, label: 'Music', addedAtMs: 0),
+        ],
+      );
+      await tester.runAsync(local.rescan);
+      final playback = PlaybackController(
+        _FakeAudioEngine(),
+        advanceOnEnd: true,
+      );
+
+      String? desktopSharedPath;
+      String? androidSharedPath;
+      Future<void> pumpShell({required bool android}) async {
+        debugDefaultTargetPlatformOverride = android
+            ? TargetPlatform.android
+            : TargetPlatform.linux;
+        tester.view.physicalSize = android
+            ? const Size(390, 844)
+            : const Size(1100, 760);
+        tester.view.devicePixelRatio = 1.0;
+        await tester.pumpWidget(
+          SoneApp(
+            key: ValueKey(android),
+            playback: playback,
+            localLibrary: local,
+            onShareFile: (path, {title, artist, forceCleanCopy = false}) async {
+              if (android) {
+                androidSharedPath = path;
+              } else {
+                desktopSharedPath = path;
+              }
+              return true;
+            },
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      try {
+        // Desktop: invokes onShareFile (copies file to OS clipboard) and shows SnackBar.
+        await pumpShell(android: false);
+        final menuButton = find.byIcon(Icons.more_horiz_rounded).first;
+        await tester.tap(menuButton);
+        await tester.pumpAndSettle();
+        expect(find.byIcon(Icons.share_outlined), findsOneWidget);
+        await tester.tap(find.text('Share'));
+        await tester.pumpAndSettle();
+        expect(desktopSharedPath, songFile.path);
+        expect(
+          find.text('Copied file “Daft Punk - Instant Crush.mp3” to clipboard'),
+          findsOneWidget,
+        );
+
+        // Android: invokes onShareFile with the track's local path.
+        await pumpShell(android: true);
+        final androidMenuButton = find.byIcon(Icons.more_vert_rounded).first;
+        await tester.tap(androidMenuButton);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Share'));
+        await tester.pumpAndSettle();
+        expect(androidSharedPath, songFile.path);
+      } finally {
+        debugDefaultTargetPlatformOverride = null;
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pumpAndSettle();
+        await tester.runAsync(local.close);
+        unawaited(playback.dispose());
+        await tester.pump();
+      }
     },
   );
 }

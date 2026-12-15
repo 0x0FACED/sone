@@ -1745,7 +1745,15 @@ class LibraryTrackRow extends StatefulWidget {
   State<LibraryTrackRow> createState() => _LibraryTrackRowState();
 }
 
-enum _TrackAction { next, enqueue, favorite, playlist, removePlaylist, edit }
+enum _TrackAction {
+  next,
+  enqueue,
+  favorite,
+  playlist,
+  removePlaylist,
+  edit,
+  share,
+}
 
 class _LibraryTrackRowState extends State<LibraryTrackRow> {
   static final _artistStyle = SoneType.caption.copyWith(height: 1.2);
@@ -1910,6 +1918,8 @@ class _LibraryTrackRowState extends State<LibraryTrackRow> {
           ),
         if (model.canEditTrack(track))
           item(_TrackAction.edit, Icons.edit_outlined, l10n.editTrack),
+        if (model.canShareTrack(track))
+          item(_TrackAction.share, Icons.share_outlined, l10n.shareTrack),
       ],
     );
     if (!mounted || action == null || widget.selectionMode) return;
@@ -1928,6 +1938,19 @@ class _LibraryTrackRowState extends State<LibraryTrackRow> {
         final playlistId = widget.playlistId;
         if (playlistId != null) {
           model.removeFromPlaylist(playlistId, track);
+        }
+      case _TrackAction.share:
+        final outcome = await model.shareTrack(track);
+        if (!mounted) return;
+        final message = !outcome.ok
+            ? l10n.shareFailed
+            : outcome.copiedText != null
+            ? l10n.shareCopied(outcome.copiedText!)
+            : null;
+        if (message != null) {
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(SnackBar(content: Text(message)));
         }
     }
   }

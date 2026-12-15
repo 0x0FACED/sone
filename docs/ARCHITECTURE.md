@@ -229,15 +229,19 @@ The transport and archive are independently versioned.
 
 The archive is an explicit catalog snapshot, not a copied database or
 an archive of arbitrary paths. In LAN transfer (`sone-transfer:2:`), the
-sender first streams the manifest; the receiver matches existing audio and
-custom covers by SHA-256 on disk and requests only missing media and artwork
-indices before the sender streams those blobs. SQLite remaps playlist, local
-favorite and playback references to receiver paths, updates matching records,
-and retains receiver-only records. Full SHA-256 matches reuse receiver files
+sender excludes hidden duplicate tracks (remapping playlist, favorite and
+queue references to the canonical visible track) and streams the manifest; the
+receiver matches existing audio and custom covers by SHA-256 on disk, falls back
+to audio content signature (`audio_sig`) when file tags differ on the same
+audio, and requests only missing media and artwork indices before the sender
+streams those blobs. SQLite remaps playlist, local favorite and playback
+references to receiver paths, updates matching records, and retains
+receiver-only records. Full SHA-256 and `audio_sig` matches reuse receiver files
 without rewriting them or retransferring their bytes. New audio is staged and
-verified before publication in `transferred_music/` next to the local database. Telegram credentials, source state, device settings and caches
-stay local. Queue order, selected track and seek position are session state;
-they never start audio automatically on import.
+verified before publication in `transferred_music/` next to the local database.
+Telegram credentials, source state, device settings and caches stay local.
+Queue order, selected track and seek position are session state; they never
+start audio automatically on import.
 
 All targets run the same Dart listener and sender. macOS needs
 `com.apple.security.network.server` and `com.apple.security.network.client` in

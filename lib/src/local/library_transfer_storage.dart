@@ -9,6 +9,7 @@ typedef _TransferCandidate = ({String path, FileStat stat});
 typedef _TransferTarget = ({
   _TransferTrack track,
   _TransferCandidate? existing,
+  bool matchedByAudioSig,
   File? stagedMedia,
   String path,
   File? stagedArt,
@@ -347,6 +348,8 @@ final class _LibraryTransferStore {
     int positionMs,
   ) async {
     _requireOpen();
+    await _library._activeScan?.catchError((Object _) {});
+    _requireOpen();
     _archiveInt(positionMs, _maxTransferTime);
     if (queueIndex != null) _archiveInt(queueIndex, queue.length - 1);
     if (favorites.length + queue.length > _maxTransferReferences) {
@@ -359,9 +362,10 @@ final class _LibraryTransferStore {
     // These SQLite snapshots don't span any await or depend on the filtered UI.
     final rows = _db.select(
       '''
-      SELECT t.path, t.title, t.artist, t.album, t.duration_us, t.size, t.mtime_ms,
+      SELECT t.path, t.folder_path, t.title, t.artist, t.album, t.album_artist,
+        t.artists_json, t.duration_us, t.size, t.mtime_ms, t.audio_sig,
         o.title AS override_title, o.artist AS override_artist, o.artwork_path,
-        d.decision
+        d.decision, d.group_key
       FROM local_track t
       LEFT JOIN local_track_override o ON t.path = o.path
       LEFT JOIN local_duplicate_decision d ON t.path = d.path
@@ -389,6 +393,105 @@ final class _LibraryTransferStore {
         memberships.length > _maxTransferReferences) {
       _invalidArchive();
     }
+
+    final exportCandidates = <DuplicateCandidate>[];
+    final decisions = <String, DuplicateDecision>{};
+    final rowAudioSigByPath = <String, String>{};
+    final rowGroupKeyByPath = <String, String>{};
+    for (final row in rows) {
+      final path = row['path'] as String;
+      if (!isSupportedAudioPath(path)) continue;
+      final decision = row['decision'] as String?;
+      if (decision == 'hidden') {
+        decisions[path] = DuplicateDecision.hidden;
+      } else if (decision == 'keep') {
+        decisions[path] = DuplicateDecision.keep;
+      }
+      final groupKey = row['group_key'] as String?;
+      if (groupKey != null && groupKey.isNotEmpty) {
+        rowGroupKeyByPath[path] = groupKey;
+      }
+      final audioSig = row['audio_sig'] as String;
+      rowAudioSigByPath[path] = audioSig;
+      final overrideTitle = row['override_title'] as String?;
+      final overrideArtist = row['override_artist'] as String?;
+      final title = overrideTitle != null && overrideTitle.isNotEmpty
+          ? overrideTitle
+          : row['title'] as String;
+      final artist = overrideArtist ?? (row['artist'] as String);
+      exportCandidates.add(
+        DuplicateCandidate(
+          path: path,
+          size: row['size'] as int,
+          mtimeMs: row['mtime_ms'] as int,
+          audioSig: audioSig,
+          track: LocalLibraryController._toTrack(
+            path: path,
+            folderPath: row['folder_path'] as String,
+            title: title,
+            artist: artist,
+            album: row['album'] as String,
+            albumArtist:
+                overrideArtist != null && overrideArtist != row['artist']
+                ? ''
+                : row['album_artist'] as String,
+            artists: overrideArtist != null && overrideArtist != row['artist']
+                ? const []
+                : LocalLibraryController._decodeArtistsJson(
+                    row['artists_json'] as String,
+                  ),
+            durationUs: row['duration_us'] as int,
+          ),
+        ),
+      );
+    }
+    final duplicateAnalysis = analyzeLibraryDuplicates(
+      candidates: exportCandidates,
+      decisions: decisions,
+    );
+    final hiddenPaths = <String>{
+      for (final item in exportCandidates)
+        if (decisions[item.path] == DuplicateDecision.hidden ||
+            duplicateAnalysis.autoHiddenPaths.contains(item.path))
+          item.path,
+    };
+    final visibleByAudioSig = <String, String>{};
+    final visibleByGroupKey = <String, String>{};
+    final visibleBySemantic = <String, String>{};
+    for (final item in exportCandidates) {
+      if (hiddenPaths.contains(item.path)) continue;
+      if (item.audioSig.isNotEmpty) {
+        visibleByAudioSig.putIfAbsent(item.audioSig, () => item.path);
+      }
+      final groupKey = rowGroupKeyByPath[item.path];
+      if (groupKey != null) {
+        visibleByGroupKey.putIfAbsent(groupKey, () => item.path);
+      }
+      final semantic = buildSemanticDuplicateKey(item.track, item.path);
+      if (semantic != null) {
+        visibleBySemantic.putIfAbsent(semantic, () => item.path);
+      }
+    }
+    final canonicalForHidden = <String, String>{};
+    if (hiddenPaths.isNotEmpty) {
+      for (final item in exportCandidates) {
+        if (!hiddenPaths.contains(item.path)) continue;
+        String? replacement;
+        if (item.audioSig.isNotEmpty) {
+          replacement = visibleByAudioSig[item.audioSig];
+        }
+        replacement ??= switch (rowGroupKeyByPath[item.path]) {
+          final gk? => visibleByGroupKey[gk],
+          null => null,
+        };
+        if (replacement == null) {
+          final semantic = buildSemanticDuplicateKey(item.track, item.path);
+          if (semantic != null) replacement = visibleBySemantic[semantic];
+        }
+        if (replacement != null) canonicalForHidden[item.path] = replacement;
+      }
+    }
+
     final favoriteKeys = {..._library.favoritePaths, ...favorites};
     final queueKeys = List<String>.of(queue);
     final media = <String, _OutgoingBlob>{};
@@ -412,7 +515,7 @@ final class _LibraryTransferStore {
       _requireOpen();
       processedRows++;
       final path = row['path'] as String;
-      if (!isSupportedAudioPath(path)) continue;
+      if (!isSupportedAudioPath(path) || hiddenPaths.contains(path)) continue;
       final fileName = _folderBasename(path);
       _progress.emit(
         LibraryTransferProgress(
@@ -471,11 +574,16 @@ final class _LibraryTransferStore {
       if (payloadBytes > _maxTransferBytes) _invalidArchive();
       // A file can be edited between scans. Send tags that describe the bytes
       // being sent, while preserving the separately stored user overrides.
-      final reread =
-          row['size'] != hashed.stat.size ||
-              row['mtime_ms'] != hashed.stat.modified.millisecondsSinceEpoch
-          ? await _library._readMetadata(path)
-          : null;
+      final unchangedStat =
+          row['size'] == hashed.stat.size &&
+          row['mtime_ms'] == hashed.stat.modified.millisecondsSinceEpoch;
+      final reread = unchangedStat ? null : await _library._readMetadata(path);
+      final existingAudioSig = row['audio_sig'] as String;
+      final audioSig = unchangedStat && existingAudioSig.isNotEmpty
+          ? existingAudioSig
+          : (hashed.stat.size >= 256
+                ? await computeAudioContentSignature(path)
+                : '');
       final duration =
           reread?.duration.inMicroseconds ?? row['duration_us'] as int;
       final tagTitle = _archiveText(reread?.title ?? row['title']);
@@ -509,6 +617,7 @@ final class _LibraryTransferStore {
       tracks.add((
         id: id,
         media: hashed.blob.hash,
+        audioSig: audioSig,
         extension: path.substring(path.lastIndexOf('.')).toLowerCase(),
         title: tagTitle,
         artist: tagArtist,
@@ -527,12 +636,23 @@ final class _LibraryTransferStore {
       force: true,
     );
 
+    String? resolveExportTrackId(String rawPath) {
+      final direct = trackIds[rawPath];
+      if (direct != null) return direct;
+      final canonical = canonicalForHidden[rawPath];
+      return canonical == null ? null : trackIds[canonical];
+    }
+
     final playlistTracks = <String, List<String>>{};
+    final playlistSeen = <String, Set<String>>{};
     var referenceCount = 0;
     for (final row in memberships) {
-      final trackId = trackIds[row['track_key']];
+      final trackId = resolveExportTrackId(row['track_key'] as String);
       if (trackId == null) continue;
-      (playlistTracks[row['playlist_id'] as String] ??= []).add(trackId);
+      final playlistId = row['playlist_id'] as String;
+      final seen = playlistSeen[playlistId] ??= <String>{};
+      if (!seen.add(trackId)) continue;
+      (playlistTracks[playlistId] ??= []).add(trackId);
       referenceCount++;
     }
     final playlists = <_TransferPlaylist>[];
@@ -549,13 +669,18 @@ final class _LibraryTransferStore {
         tracks: playlistTracks[localId] ?? const [],
       ));
     }
-    final selectedFavorites = [
-      for (final path in favoriteKeys) ?trackIds[path],
-    ];
+    final selectedFavorites = <String>[];
+    final seenFavorites = <String>{};
+    for (final path in favoriteKeys) {
+      final trackId = resolveExportTrackId(path);
+      if (trackId != null && seenFavorites.add(trackId)) {
+        selectedFavorites.add(trackId);
+      }
+    }
     final selectedQueue = <String>[];
     int? selectedQueueIndex;
     for (var i = 0; i < queueKeys.length; i++) {
-      final id = trackIds[queueKeys[i]];
+      final id = resolveExportTrackId(queueKeys[i]);
       if (id == null) continue;
       if (i == queueIndex) selectedQueueIndex = selectedQueue.length;
       selectedQueue.add(id);
@@ -635,6 +760,8 @@ final class _LibraryTransferStore {
 
       await matching;
       _requireOpen();
+      await _library._activeScan?.catchError((Object _) {});
+      _requireOpen();
       _progress.emit(
         const LibraryTransferProgress(phase: LibraryTransferPhase.committing),
         force: true,
@@ -647,7 +774,19 @@ final class _LibraryTransferStore {
         reportProgress: false,
       );
       _requireOpen();
-      final assignments = _assignMatches(manifest, candidates);
+      final neededAudioSigs = <String>{
+        for (final track in manifest.tracks)
+          if (track.audioSig.isNotEmpty &&
+              !(candidates[track.media]?.isNotEmpty ?? false))
+            track.audioSig,
+      };
+      final audioSigCandidates = await _findAudioSigMatches(neededAudioSigs);
+      _requireOpen();
+      final assignments = _assignMatches(
+        manifest,
+        candidates,
+        audioSigCandidates: audioSigCandidates,
+      );
       final result = await _stageAndPublish(
         manifest: manifest,
         assignments: assignments,
@@ -706,24 +845,42 @@ final class _LibraryTransferStore {
       _requireOpen();
 
       final checked = <String, _CheckedTransferPath>{};
+      late Map<String, List<_TransferCandidate>> candidates;
       late Map<String, _TransferAssignment> assignments;
       final reusedArtwork = <String, _ReusedArtwork>{};
+      final localArtworkSources = <String, _ReusedArtwork>{};
       late List<int> missingMediaIndices;
       late List<int> missingArtworkIndices;
 
       final blobs = await requestBlobs(() async {
         _requireOpen();
-        final candidates = await _findExactMatches(
+        await _library._activeScan?.catchError((Object _) {});
+        _requireOpen();
+        candidates = await _findExactMatches(
           manifest.media,
           checked,
           reportProgress: true,
         );
         _requireOpen();
-        assignments = _assignMatches(manifest, candidates);
+        final neededAudioSigs = <String>{
+          for (final track in manifest.tracks)
+            if (track.audioSig.isNotEmpty &&
+                !(candidates[track.media]?.isNotEmpty ?? false))
+              track.audioSig,
+        };
+        final audioSigCandidates = await _findAudioSigMatches(neededAudioSigs);
+        _requireOpen();
+        assignments = _assignMatches(
+          manifest,
+          candidates,
+          audioSigCandidates: audioSigCandidates,
+        );
 
         final neededMediaHashes = <String>{
           for (final assignment in assignments.values)
-            if (assignment.existing == null) assignment.track.media,
+            if (assignment.existing == null &&
+                !(candidates[assignment.track.media]?.isNotEmpty ?? false))
+              assignment.track.media,
         };
         missingMediaIndices = [
           for (var i = 0; i < manifest.media.length; i++)
@@ -745,6 +902,19 @@ final class _LibraryTransferStore {
             }
           }
           neededArtworkHashes.add(cover);
+        }
+        if (neededArtworkHashes.isNotEmpty) {
+          final artworkSizes = {
+            for (final blob in manifest.artwork)
+              if (neededArtworkHashes.contains(blob.hash)) blob.size,
+          };
+          localArtworkSources.addAll(
+            await _findExistingArtworkByHash(
+              neededArtworkHashes,
+              allowedSizes: artworkSizes,
+            ),
+          );
+          neededArtworkHashes.removeAll(localArtworkSources.keys);
         }
         missingArtworkIndices = [
           for (var i = 0; i < manifest.artwork.length; i++)
@@ -797,15 +967,54 @@ final class _LibraryTransferStore {
       _publishing = Completer<void>();
       _library._generation++;
       final cachedSignatures = _existingAudioSignatures();
+      var nextStageIndex = staged.nextIndex;
       for (final assignment in assignments.values) {
         final existing = assignment.existing;
-        if (existing == null) continue;
         final hash = assignment.track.media;
-        if (signatures.containsKey(hash)) continue;
-        final cached = cachedSignatures[existing.path];
-        signatures[hash] = cached != null && cached.isNotEmpty
-            ? cached
-            : await computeAudioContentSignature(existing.path);
+        if (existing != null) {
+          if (!signatures.containsKey(hash)) {
+            final cached = cachedSignatures[existing.path];
+            signatures[hash] = cached != null && cached.isNotEmpty
+                ? cached
+                : await computeAudioContentSignature(existing.path);
+          }
+          continue;
+        }
+        if (!media.containsKey(hash)) {
+          final localSource = candidates[hash]?.firstOrNull;
+          if (localSource == null ||
+              !_matchesTransferStat(localSource.path, localSource.stat)) {
+            throw StateError(
+              'A matching local track changed during the transfer.',
+            );
+          }
+          stagedBytes += localSource.stat.size;
+          if (stagedBytes > _maxTransferBytes) _invalidArchive();
+          media[hash] = await File(
+            localSource.path,
+          ).copy(_join(stage.path, 'local-${nextStageIndex++}'));
+          if (!signatures.containsKey(hash)) {
+            final cached = cachedSignatures[localSource.path];
+            signatures[hash] = cached != null && cached.isNotEmpty
+                ? cached
+                : await computeAudioContentSignature(localSource.path);
+          }
+        }
+      }
+      for (final entry in localArtworkSources.entries) {
+        final hash = entry.key;
+        if (artwork.containsKey(hash)) continue;
+        final source = entry.value;
+        if (!_matchesTransferStat(source.path, source.stat)) {
+          throw StateError(
+            'Matching custom artwork changed during the transfer.',
+          );
+        }
+        stagedBytes += source.stat.size;
+        if (stagedBytes > _maxTransferBytes) _invalidArchive();
+        artwork[hash] = await File(
+          source.path,
+        ).copy(_join(stage.path, 'art-local-${nextStageIndex++}'));
       }
 
       final transferredFiles =
@@ -823,7 +1032,7 @@ final class _LibraryTransferStore {
         published: published,
         createdDirectories: createdDirectories,
         stagedBytes: stagedBytes,
-        startIndex: staged.nextIndex,
+        startIndex: nextStageIndex,
         precheckedArt: reusedArtwork,
         transferredFiles: transferredFiles,
         skippedFiles: skippedFiles,
@@ -1027,6 +1236,34 @@ final class _LibraryTransferStore {
     return (path: currentPath, stat: current!.stat);
   }
 
+  Future<Map<String, _ReusedArtwork>> _findExistingArtworkByHash(
+    Set<String> neededHashes, {
+    required Set<int> allowedSizes,
+  }) async {
+    if (neededHashes.isEmpty || allowedSizes.isEmpty) return const {};
+    final found = <String, _ReusedArtwork>{};
+    final checkedPaths = <String>{};
+    for (final override in _library._trackOverrides.values) {
+      _requireOpen();
+      final artPath = override.artworkPath;
+      if (artPath.isEmpty || !checkedPaths.add(artPath)) continue;
+      final hashed = await _hashTransferFile(
+        File(artPath),
+        maxSize: _maxArtworkBytes,
+        allowedSizes: allowedSizes,
+        strict: false,
+        checkCancelled: _requireOpen,
+      );
+      if (hashed == null) continue;
+      final hash = hashed.blob.hash;
+      if (neededHashes.contains(hash) && !found.containsKey(hash)) {
+        found[hash] = (path: artPath, stat: hashed.stat);
+        if (found.length == neededHashes.length) break;
+      }
+    }
+    return found;
+  }
+
   Map<String, String> _existingAudioSignatures() => {
     for (final row in _db.select('SELECT path, audio_sig FROM local_track'))
       row['path'] as String: row['audio_sig'] as String,
@@ -1052,6 +1289,35 @@ final class _LibraryTransferStore {
     final targets = <String, _TransferTarget>{};
     final nonce = _folderBasename(stage.path).substring(1);
     final claimedStageFiles = <String>{};
+    final plannedTransferNames = <String>{};
+    String allocateTransferPath(_TransferTrack track) {
+      final displayTitle = (track.override?.title ?? track.title).trim();
+      final displayArtist = (track.override?.artist ?? track.artist).trim();
+      final baseName = buildReadableAudioFileName(
+        extension: track.extension,
+        title: displayTitle,
+        artist: displayArtist,
+      );
+      final dot = baseName.lastIndexOf('.');
+      final stem = dot > 0 ? baseName.substring(0, dot) : baseName;
+      final ext = dot > 0 ? baseName.substring(dot) : '';
+      final dirPath = _library._transferredMusicDir.path;
+      for (var attempt = 1; attempt < 10000; attempt++) {
+        final candidate = attempt == 1 ? baseName : '$stem ($attempt)$ext';
+        final lower = candidate.toLowerCase();
+        if (plannedTransferNames.contains(lower)) continue;
+        final fullPath = _join(dirPath, candidate);
+        if (FileSystemEntity.typeSync(fullPath, followLinks: false) ==
+            FileSystemEntityType.notFound) {
+          plannedTransferNames.add(lower);
+          return fullPath;
+        }
+      }
+      final fallback = '$stem-$nonce-${index++}$ext';
+      plannedTransferNames.add(fallback.toLowerCase());
+      return _join(dirPath, fallback);
+    }
+
     Future<File> claim(File file) async {
       if (claimedStageFiles.add(file.path)) return file;
       stagedBytes += await file.length();
@@ -1065,12 +1331,7 @@ final class _LibraryTransferStore {
       if (targets.containsKey(assignment.id)) continue;
       final representative = assignment.track;
       final match = assignment.existing;
-      final path =
-          match?.path ??
-          _join(
-            _library._transferredMusicDir.path,
-            '$nonce-${index++}${representative.extension}',
-          );
+      final path = match?.path ?? allocateTransferPath(representative);
       final cover = representative.override?.art;
       final String artworkPath;
       File? stagedArt;
@@ -1103,6 +1364,7 @@ final class _LibraryTransferStore {
       targets[assignment.id] = (
         track: representative,
         existing: match,
+        matchedByAudioSig: assignment.matchedByAudioSig,
         stagedMedia: stagedMedia,
         path: path,
         stagedArt: stagedArt,
@@ -1284,10 +1546,55 @@ final class _LibraryTransferStore {
     return matches;
   }
 
+  Future<Map<String, List<_TransferCandidate>>> _findAudioSigMatches(
+    Set<String> neededAudioSigs,
+  ) async {
+    final matches = <String, List<_TransferCandidate>>{};
+    if (neededAudioSigs.isEmpty) return matches;
+    final rows = _db.select(
+      'SELECT path, size, mtime_ms, audio_sig FROM local_track ORDER BY path',
+    );
+    final visible = {for (final track in _library.tracks) track.localPath};
+    for (final row in rows) {
+      _requireOpen();
+      final path = row['path'] as String;
+      if (FileSystemEntity.typeSync(path, followLinks: false) !=
+          FileSystemEntityType.file) {
+        continue;
+      }
+      final FileStat stat;
+      try {
+        stat = File(path).statSync();
+      } on FileSystemException {
+        continue;
+      }
+      if (stat.type != FileSystemEntityType.file || stat.size < 256) continue;
+      final cachedSig = row['audio_sig'] as String;
+      final unchanged =
+          row['size'] == stat.size &&
+          row['mtime_ms'] == stat.modified.millisecondsSinceEpoch;
+      final audioSig = unchanged && cachedSig.isNotEmpty
+          ? cachedSig
+          : await computeAudioContentSignature(path);
+      if (audioSig.isEmpty || !neededAudioSigs.contains(audioSig)) continue;
+      (matches[audioSig] ??= []).add((path: path, stat: stat));
+    }
+    for (final candidates in matches.values) {
+      candidates.sort((a, b) {
+        final visibility =
+            (visible.contains(b.path) ? 1 : 0) -
+            (visible.contains(a.path) ? 1 : 0);
+        return visibility == 0 ? a.path.compareTo(b.path) : visibility;
+      });
+    }
+    return matches;
+  }
+
   Map<String, _TransferAssignment> _assignMatches(
     _TransferManifest manifest,
-    Map<String, List<_TransferCandidate>> candidates,
-  ) {
+    Map<String, List<_TransferCandidate>> candidates, {
+    Map<String, List<_TransferCandidate>> audioSigCandidates = const {},
+  }) {
     final priorPaths = {
       for (final row in _db.select(
         '''
@@ -1304,6 +1611,14 @@ final class _LibraryTransferStore {
     final hashByPath = {
       for (final entry in candidates.entries)
         for (final candidate in entry.value) candidate.path: entry.key,
+    };
+    final sigByPath = {
+      for (final entry in audioSigCandidates.entries)
+        for (final candidate in entry.value) candidate.path: entry.key,
+    };
+    final sigCandidateByPath = <String, _TransferCandidate>{
+      for (final group in audioSigCandidates.values)
+        for (final candidate in group) candidate.path: candidate,
     };
     final claimed = <String>{};
     final assignments = <String, _TransferAssignment>{};
@@ -1353,6 +1668,40 @@ final class _LibraryTransferStore {
         final assignment = _TransferAssignment(track.id, track, option);
         assignments[track.id] = assignment;
         equivalent.putIfAbsent(key, () => assignment);
+      } else if (options.isEmpty && track.audioSig.isNotEmpty) {
+        final sigOptions =
+            audioSigCandidates[track.audioSig] ?? const <_TransferCandidate>[];
+        final priorPath = priorPaths[track.id];
+        _TransferCandidate? sigOption;
+        if (priorPath != null &&
+            sigByPath[priorPath] == track.audioSig &&
+            !claimed.contains(priorPath)) {
+          sigOption = sigCandidateByPath[priorPath];
+        } else {
+          for (final candidate in sigOptions) {
+            if (!claimed.contains(candidate.path)) {
+              sigOption = candidate;
+              break;
+            }
+          }
+        }
+        if (sigOption != null) {
+          claimed.add(sigOption.path);
+          final assignment = _TransferAssignment(
+            track.id,
+            track,
+            sigOption,
+            matchedByAudioSig: true,
+          );
+          assignments[track.id] = assignment;
+          equivalent.putIfAbsent(key, () => assignment);
+        } else {
+          cursor[track.media] = next;
+          assignments[track.id] = equivalent.putIfAbsent(
+            key,
+            () => _TransferAssignment(track.id, track, null),
+          );
+        }
       } else {
         cursor[track.media] = next;
         // Collapse copies with identical library data, but retain distinct
@@ -1398,10 +1747,14 @@ final class _LibraryTransferStore {
         final existing = target.existing;
         var folder = managedPath;
         var trackChanged = false;
+        var effectiveTitle = track.title;
+        var effectiveArtist = track.artist;
+        var effectiveAlbum = track.album;
+        var effectiveDurationUs = track.durationUs;
         if (existing != null) {
           final rows = _db.select(
             '''
-            SELECT t.folder_path, t.size, t.mtime_ms, t.title, t.artist, t.album,
+            SELECT t.folder_path, t.size, t.mtime_ms, t.title, t.artist, t.album, t.duration_us,
               o.title AS override_title, o.artist AS override_artist, o.artwork_path,
               d.decision,
               EXISTS(SELECT 1 FROM local_favorite f WHERE f.path = t.path) AS is_fav
@@ -1426,6 +1779,18 @@ final class _LibraryTransferStore {
               path,
             ]);
           }
+          final prevTitle = prev['title'] as String;
+          final prevArtist = prev['artist'] as String;
+          final prevAlbum = prev['album'] as String;
+          final prevDurationUs = prev['duration_us'] as int;
+          if (target.matchedByAudioSig &&
+              track.override == null &&
+              prevTitle.isNotEmpty) {
+            effectiveTitle = prevTitle;
+            effectiveArtist = prevArtist;
+            effectiveAlbum = prevAlbum;
+            effectiveDurationUs = prevDurationUs;
+          }
           final prevOverrideTitle = prev['override_title'] as String?;
           final prevOverrideArtist = prev['override_artist'] as String?;
           final prevArt = (prev['artwork_path'] as String?) ?? '';
@@ -1433,9 +1798,9 @@ final class _LibraryTransferStore {
           final prevFav = (prev['is_fav'] as int) != 0;
           final nextOverride = track.override;
           trackChanged =
-              prev['title'] != track.title ||
-              prev['artist'] != track.artist ||
-              prev['album'] != track.album ||
+              prevTitle != effectiveTitle ||
+              prevArtist != effectiveArtist ||
+              prevAlbum != effectiveAlbum ||
               prevOverrideTitle != nextOverride?.title ||
               prevOverrideArtist != nextOverride?.artist ||
               prevArt != target.artworkPath ||
@@ -1446,8 +1811,9 @@ final class _LibraryTransferStore {
             path,
           ]);
         }
-        final displayTitle = (track.override?.title ?? track.title).trim();
-        final displayArtist = (track.override?.artist ?? track.artist).trim();
+        final displayTitle = (track.override?.title ?? effectiveTitle).trim();
+        final displayArtist = (track.override?.artist ?? effectiveArtist)
+            .trim();
         final changeTitle = displayTitle.isEmpty
             ? _folderBasename(path)
             : displayTitle;
@@ -1490,12 +1856,12 @@ final class _LibraryTransferStore {
             folder,
             stat.modified.millisecondsSinceEpoch,
             stat.size,
-            track.title,
-            track.artist,
-            track.album,
+            effectiveTitle,
+            effectiveArtist,
+            effectiveAlbum,
             target.albumArtist,
             target.artistsJson,
-            track.durationUs,
+            effectiveDurationUs,
             signatures[track.media],
             LocalLibraryController._durationRevision,
             LocalLibraryController._metadataRevision,
@@ -1688,11 +2054,17 @@ final class _LibraryTransferStore {
 }
 
 final class _TransferAssignment {
-  const _TransferAssignment(this.id, this.track, this.existing);
+  const _TransferAssignment(
+    this.id,
+    this.track,
+    this.existing, {
+    this.matchedByAudioSig = false,
+  });
 
   final String id;
   final _TransferTrack track;
   final _TransferCandidate? existing;
+  final bool matchedByAudioSig;
 }
 
 bool _sameTransferStat(FileStat a, FileStat b) =>

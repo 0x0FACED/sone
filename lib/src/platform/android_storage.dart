@@ -22,3 +22,24 @@ Future<Set<String>> requestAndroidAudioDeletion(Set<String> paths) async {
     return <String>{};
   }
 }
+
+/// Opens Android's system share sheet for an existing local audio file.
+Future<bool> shareAndroidAudioFile({
+  required String path,
+  String? title,
+  String? artist,
+}) async {
+  if (!Platform.isAndroid || path.isEmpty) return false;
+  try {
+    final shared = await _androidStorage.invokeMethod<bool>('shareAudioFile', {
+      'path': path,
+      'title': title,
+      'artist': artist,
+    });
+    return shared == true;
+  } on PlatformException {
+    return false;
+  } on MissingPluginException {
+    return false;
+  }
+}

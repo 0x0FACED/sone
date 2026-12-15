@@ -48,3 +48,55 @@ final class SourceChat {
   final String title;
   final bool isSavedMessages;
 }
+
+final _unsafeFileNameChars = RegExp(r'[\\/:*?"<>|\x00-\x1F]');
+final _multiWhitespace = RegExp(r'\s+');
+final _windowsReservedNames = RegExp(
+  r'^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$',
+  caseSensitive: false,
+);
+
+/// Builds a sanitized, human-readable audio filename (e.g. `Artist - Title.mp3`)
+/// safe for Linux, macOS, Windows, and Android filesystems.
+String buildReadableAudioFileName({
+  required String extension,
+  String? title,
+  String? artist,
+  String fallbackStem = 'track',
+}) {
+  final cleanTitle = (title ?? '').trim();
+  final cleanArtist = (artist ?? '').trim();
+  final rawStem = cleanArtist.isNotEmpty && cleanTitle.isNotEmpty
+      ? '$cleanArtist - $cleanTitle'
+      : cleanTitle.isNotEmpty
+      ? cleanTitle
+      : cleanArtist.isNotEmpty
+      ? cleanArtist
+      : fallbackStem;
+  var stem = rawStem
+      .replaceAll(_unsafeFileNameChars, '_')
+      .replaceAll(_multiWhitespace, ' ')
+      .trim();
+  while (stem.startsWith('.')) {
+    stem = stem.substring(1).trimLeft();
+  }
+  while (stem.endsWith('.') || stem.endsWith(' ')) {
+    stem = stem.substring(0, stem.length - 1);
+  }
+  if (stem.isEmpty || stem == '.' || stem == '..') {
+    stem = 'track';
+  } else if (_windowsReservedNames.hasMatch(stem)) {
+    stem = '${stem}_';
+  }
+  if (stem.length > 120) {
+    stem = stem.substring(0, 120).trimRight();
+    while (stem.endsWith('.')) {
+      stem = stem.substring(0, stem.length - 1);
+    }
+    if (stem.isEmpty) stem = 'track';
+  }
+  final normalizedExt = extension.startsWith('.') || extension.isEmpty
+      ? extension.toLowerCase()
+      : '.${extension.toLowerCase()}';
+  return '$stem$normalizedExt';
+}

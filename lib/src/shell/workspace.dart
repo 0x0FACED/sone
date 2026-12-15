@@ -39,6 +39,7 @@ final class SoneApp extends StatefulWidget {
     this.discoveryClient,
     this.proxyChecker = const SocketNetworkProxyChecker(),
     this.onNetworkProxyChanged,
+    this.onShareFile,
     this.publishMediaControls,
     this.closeAudioRouteMonitor,
     this.demo = false,
@@ -56,6 +57,13 @@ final class SoneApp extends StatefulWidget {
   final ExternalDiscoveryClient? discoveryClient;
   final NetworkProxyChecker proxyChecker;
   final ValueChanged<NetworkProxyPrefs>? onNetworkProxyChanged;
+  final Future<bool> Function(
+    String path, {
+    String? title,
+    String? artist,
+    bool forceCleanCopy,
+  })?
+  onShareFile;
   final Future<Future<void> Function()> Function()? publishMediaControls;
   final Future<void> Function()? closeAudioRouteMonitor;
   final bool demo;
@@ -91,6 +99,7 @@ final class _SoneAppState extends State<SoneApp> {
             demo: widget.demo,
             ambientArtworkOverride: overrideMode?.toPrefs(),
             onNetworkProxyChanged: widget.onNetworkProxyChanged,
+            onShareFile: widget.onShareFile,
           );
     final discovery = widget.discoveryClient;
     final model = _model;

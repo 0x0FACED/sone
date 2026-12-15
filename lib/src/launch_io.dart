@@ -11,6 +11,7 @@ import 'network_proxy.dart';
 import 'platform/android_audio_focus.dart';
 import 'platform/android_storage.dart';
 import 'platform/audio_service_media.dart';
+import 'platform/desktop_share.dart';
 import 'platform/linux_audio_route.dart';
 import 'platform/mpris.dart';
 import 'platform/windows_media.dart';
@@ -61,6 +62,16 @@ Future<bool> launchNativeApp() async {
           ? YtDlpDiscoveryClient()
           : null,
       onNetworkProxyChanged: (next) => activeProxy = next,
+      onShareFile: android
+          ? (path, {title, artist, forceCleanCopy = false}) =>
+                shareAndroidAudioFile(path: path, title: title, artist: artist)
+          : (path, {title, artist, forceCleanCopy = false}) =>
+                copyFileToDesktopClipboard(
+                  path,
+                  title: title,
+                  artist: artist,
+                  forceCleanCopy: forceCleanCopy,
+                ),
       closeAudioRouteMonitor: audioRoute?.close,
       publishMediaControls: linux
           ? () async {

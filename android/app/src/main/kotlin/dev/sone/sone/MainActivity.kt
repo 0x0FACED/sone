@@ -77,6 +77,13 @@ class MainActivity : AudioServiceActivity() {
                         if (deletion == null) result.success(emptyList<String>())
                         else deletion.request(call.arguments, result)
                     }
+                    "shareAudioFile" -> AndroidAudioShare.share(
+                        this,
+                        call.argument<String>("path"),
+                        call.argument<String>("title"),
+                        call.argument<String>("artist"),
+                        result,
+                    )
                     else -> result.notImplemented()
                 }
             }
