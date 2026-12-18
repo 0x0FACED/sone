@@ -272,3 +272,47 @@ duration/metadata-scored `/api/search`) via the shared `RemoteLookupHttp` client
 when `remote_lyrics_enabled` is enabled in Settings. `LyricsView` drives karaoke
 highlighting and auto-scroll directly from `ShellController.position` and seeks
 via `ShellController.seek`.
+
+### Continuous LAN sync (planned)
+
+Not implemented yet; planned as an opt-in extension of the existing one-shot
+`sone-transfer:2:` transport and deduplication layer.
+
+- **Discovery and trust:** Devices announce a minimal public payload over UDP
+  broadcast (random persistent `deviceId`, display name, platform, sync TCP
+  port, protocol version, and a short version-vector digest). Because Android
+  Wi-Fi stacks frequently drop or throttle UDP broadcasts, paired peers also
+  persist their last known endpoint and probe it directly over TCP. Discovery
+  alone never grants access: each peer pair completes a one-time pairing
+  confirmation and stores a 256-bit shared `peerKey` to reuse the existing
+  HKDF-SHA-256 / HMAC-SHA-256 / ChaCha20-Poly1305 session handshake from
+  `lib/src/transfer/lan_transfer.dart`.
+- **Loop-free, race-free replication:** Instead of blind event rebroadcasting,
+  sync uses a per-device operation log (`op_log`) with immutable origin
+  `(originDeviceId, seq)`, a Lamport timestamp `(lamportTs, originDeviceId)`,
+  and a persisted version vector (`seen[deviceId] = maxSeq`):
+  1. Applying a remote operation preserves its original `(originDeviceId, seq)`
+     and does **not** increment the local `seq` or enqueue a re-emission.
+  2. Any incoming operation with `seq <= seen[originDeviceId]` is ignored
+     idempotently, preventing echo loops across 3+ peers (e.g. Linux → Mac /
+     Android → Linux).
+  3. Peers notify each other with a lightweight vector digest and pull only
+     missing operations and missing content-addressed blobs (matched by
+     SHA-256 and `audio_sig`).
+- **Conflict resolution and deletions:** Metadata, favorites, and playlist
+  state converge deterministically via Last-Write-Wins (LWW) ordered by
+  `(lamportTs, originDeviceId)`. Deletions replicate as versioned tombstones so
+  removed tracks or playlists cannot reappear from an older peer. Audio files
+  and custom covers are content-addressed and transferred via the existing
+  two-phase delta exchange into a dedicated sync folder with atomic staging.
+- **Platform caveats:** On Android, OS background limits prevent reliable
+  always-on sockets without a foreground service; initial behavior targets live
+  sync while Sone is open and automatic catch-up on resume.
+- **Planned stages:**
+  1. Persistent `deviceId`, UDP broadcast + direct-endpoint discovery UI in
+     Settings, one-time pairing, and per-device sync toggle.
+  2. Metadata, favorites, playlists, and tombstone replication via `op_log` and
+     version vector, validated with deterministic 3-peer simulation tests
+     (including echo suppression, concurrent edits, reordering, and restart).
+  3. Background delta transfer for missing audio files and custom covers on top
+     of `sone-transfer:2:`.
