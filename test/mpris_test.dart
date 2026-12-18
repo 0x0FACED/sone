@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:dbus/dbus.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -84,6 +85,7 @@ void main() {
 
       final rootProperties = await remote.getAllProperties(_root);
       expect(rootProperties['Identity'], const DBusString('Sone'));
+      expect(rootProperties['DesktopEntry'], const DBusString('dev.sone.sone'));
       expect(rootProperties['CanQuit'], const DBusBoolean(false));
       expect(rootProperties['CanRaise'], const DBusBoolean(false));
       expect(rootProperties['HasTrackList'], const DBusBoolean(false));
@@ -347,6 +349,104 @@ void main() {
       expect(await client.listQueuedOwners(_name), [owner]);
       await service.close();
       expect(await client.nameHasOwner(_name), isFalse);
+    },
+  );
+
+  test(
+    'supports Raise, effectiveArtists, and mpris:artUrl lifecycle',
+    () async {
+      await service.close();
+      var raised = 0;
+      final pngBytes = Uint8List.fromList([
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, // PNG header
+        0x00, 0x00, 0x00, 0x0D,
+      ]);
+      final jpgBytes = Uint8List.fromList([
+        0xFF, 0xD8, 0xFF, 0xE0, // JPEG header
+        0x00, 0x10, 0x4A, 0x46,
+      ]);
+      var currentArt = pngBytes;
+
+      final customService = await MprisService.start(
+        playback,
+        address: address,
+        onRaise: () async {
+          raised++;
+        },
+        resolveArtwork: (_) async => currentArt,
+      );
+      addTearDown(customService.close);
+
+      final rootProperties = await remote.getAllProperties(_root);
+      expect(rootProperties['CanRaise'], const DBusBoolean(true));
+      expect(rootProperties['DesktopEntry'], const DBusString('dev.sone.sone'));
+      await remote.callMethod(
+        _root,
+        'Raise',
+        [],
+        replySignature: DBusSignature(''),
+      );
+      expect(raised, 1);
+
+      final properties = StreamIterator(remote.propertiesChanged);
+      addTearDown(properties.cancel);
+
+      await playback.setQueue([
+        PlayableTrack(
+          Track(
+            chatId: 1,
+            messageId: 42,
+            title: 'Dual Signal',
+            artist: 'Alice, Bob',
+            album: 'Noctalia',
+            duration: _length,
+            artists: const ['Alice', 'Bob'],
+          ),
+          () async => '/local/dual.flac',
+        ),
+      ]);
+      await playback.play();
+
+      // Wait until async artwork resolution emits mpris:artUrl.
+      String? artUrl;
+      while (artUrl == null && await properties.moveNext()) {
+        final meta = properties.current.changedProperties['Metadata'];
+        if (meta == null) continue;
+        artUrl = meta.asStringVariantDict()['mpris:artUrl']?.asString();
+      }
+      expect(artUrl, isNotNull);
+      final artUri = Uri.parse(artUrl!);
+      expect(artUri.scheme, 'file');
+      expect(artUri.path, endsWith('.png'));
+      final firstFile = File(artUri.toFilePath());
+      expect(firstFile.existsSync(), isTrue);
+
+      final meta = await metadata();
+      expect(meta['xesam:artist']!.asStringArray(), ['Alice', 'Bob']);
+      expect(meta['mpris:artUrl'], DBusString(artUrl));
+
+      // Refresh artwork with JPEG bytes and verify the temp file updates.
+      currentArt = jpgBytes;
+      customService.refreshArtwork();
+      String? refreshedArtUrl;
+      while (refreshedArtUrl == null && await properties.moveNext()) {
+        final updated = properties.current.changedProperties['Metadata'];
+        if (updated == null) continue;
+        final candidate = updated
+            .asStringVariantDict()['mpris:artUrl']
+            ?.asString();
+        if (candidate != null && candidate != artUrl) {
+          refreshedArtUrl = candidate;
+        }
+      }
+      expect(refreshedArtUrl, isNotNull);
+      final refreshedUri = Uri.parse(refreshedArtUrl!);
+      expect(refreshedUri.path, endsWith('.jpg'));
+      final secondFile = File(refreshedUri.toFilePath());
+      expect(secondFile.existsSync(), isTrue);
+
+      await customService.close();
+      expect(secondFile.existsSync(), isFalse);
     },
   );
 }

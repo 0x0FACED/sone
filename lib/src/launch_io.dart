@@ -21,6 +21,7 @@ import 'shell/workspace.dart';
 import 'update/update_io.dart';
 
 const _androidStorageChannel = MethodChannel('dev.sone.sone/android_storage');
+const _desktopWindowChannel = MethodChannel('dev.sone.sone/desktop_window');
 
 Future<bool> launchNativeApp() async {
   final supported =
@@ -75,8 +76,27 @@ Future<bool> launchNativeApp() async {
       closeAudioRouteMonitor: audioRoute?.close,
       publishMediaControls: linux
           ? () async {
-              final mpris = await MprisService.start(playback);
-              return mpris.close;
+              final mpris = await MprisService.start(
+                playback,
+                onRaise: () async {
+                  await _desktopWindowChannel.invokeMethod<bool>('raiseWindow');
+                },
+                resolveArtwork: (track) =>
+                    localLibrary.resolveTrackArtwork(track, priority: true),
+              );
+              var lastArtworkRevision = localLibrary.artworkRevision;
+              void onArtworkChanged() {
+                final nextRevision = localLibrary.artworkRevision;
+                if (nextRevision == lastArtworkRevision) return;
+                lastArtworkRevision = nextRevision;
+                mpris.refreshArtwork();
+              }
+
+              localLibrary.addListener(onArtworkChanged);
+              return () async {
+                localLibrary.removeListener(onArtworkChanged);
+                await mpris.close();
+              };
             }
           : android
           ? () async {

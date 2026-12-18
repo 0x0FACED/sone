@@ -1,13 +1,20 @@
 import 'dart:async';
+import 'dart:io';
+import 'dart:isolate';
+import 'dart:typed_data';
 
 import 'package:dbus/dbus.dart';
 
 import '../library.dart';
+import '../local/audio_metadata.dart';
 import '../playback.dart';
 
 const _busName = 'org.mpris.MediaPlayer2.sone';
 const _root = 'org.mpris.MediaPlayer2';
 const _player = 'org.mpris.MediaPlayer2.Player';
+const _desktopEntry = 'dev.sone.sone';
+
+typedef MprisArtworkResolver = Future<Uint8List?> Function(Track track);
 
 final class MprisService {
   MprisService._(this._client, this._object);
@@ -20,6 +27,8 @@ final class MprisService {
   static Future<MprisService> start(
     PlaybackController playback, {
     DBusAddress? address,
+    Future<void> Function()? onRaise,
+    MprisArtworkResolver? resolveArtwork,
   }) async {
     final DBusClient client;
     try {
@@ -27,7 +36,11 @@ final class MprisService {
     } catch (_) {
       throw StateError('Could not open the D-Bus session bus.');
     }
-    final object = _MprisObject(playback);
+    final object = _MprisObject(
+      playback,
+      onRaise: onRaise,
+      resolveArtwork: resolveArtwork,
+    );
     DBusRequestNameReply? ownership;
     try {
       await client.registerObject(object);
@@ -54,6 +67,9 @@ final class MprisService {
     return MprisService._(client, object);
   }
 
+  /// Re-resolves artwork for the currently active track and notifies D-Bus if it changed.
+  void refreshArtwork() => _object.refreshArtwork();
+
   Future<void> close() => _closing ??= _close();
 
   Future<void> _close() async {
@@ -70,16 +86,28 @@ final class MprisService {
 }
 
 final class _MprisObject extends DBusObject {
-  _MprisObject(this._playback)
-    : super(DBusObjectPath('/org/mpris/MediaPlayer2'));
+  _MprisObject(
+    this._playback, {
+    Future<void> Function()? onRaise,
+    MprisArtworkResolver? resolveArtwork,
+  }) : _onRaise = onRaise,
+       _resolveArtwork = resolveArtwork,
+       super(DBusObjectPath('/org/mpris/MediaPlayer2'));
 
   final PlaybackController _playback;
+  final Future<void> Function()? _onRaise;
+  final MprisArtworkResolver? _resolveArtwork;
   StreamSubscription<PlaybackSnapshot>? _changes;
   StreamSubscription<Duration>? _seeks;
+  Track? _artTrack;
+  String? _artUrl;
+  File? _artFile;
+  int _artGeneration = 0;
 
-  static final _rootProperties = <String, DBusValue>{
+  late final _rootProperties = <String, DBusValue>{
     'Identity': const DBusString('Sone'),
-    'CanRaise': const DBusBoolean(false),
+    'DesktopEntry': const DBusString(_desktopEntry),
+    'CanRaise': DBusBoolean(_onRaise != null),
     'CanQuit': const DBusBoolean(false),
     'HasTrackList': const DBusBoolean(false),
     'SupportedUriSchemes': DBusArray.string(const []),
@@ -154,13 +182,22 @@ final class _MprisObject extends DBusObject {
         ],
       );
 
+  static const _rootPropertyTypes = <String, String>{
+    'Identity': 's',
+    'DesktopEntry': 's',
+    'CanRaise': 'b',
+    'CanQuit': 'b',
+    'HasTrackList': 'b',
+    'SupportedUriSchemes': 'as',
+    'SupportedMimeTypes': 'as',
+  };
   static final _interfaces = [
     DBusIntrospectInterface(
       _root,
       methods: _rootMethods.values.toList(),
       properties: [
-        for (final entry in _rootProperties.entries)
-          _property(entry.key, entry.value.signature),
+        for (final entry in _rootPropertyTypes.entries)
+          _property(entry.key, DBusSignature(entry.value)),
       ],
     ),
     DBusIntrospectInterface(
@@ -206,7 +243,18 @@ final class _MprisObject extends DBusObject {
     if (call.signature != method.inputSignature) {
       return DBusMethodErrorResponse.invalidArgs();
     }
-    if (interface == _root || call.name == 'OpenUri') {
+    if (interface == _root) {
+      if (call.name == 'Raise' && _onRaise != null) {
+        try {
+          await _onRaise();
+          return DBusMethodSuccessResponse();
+        } catch (_) {
+          return DBusMethodErrorResponse.failed('Could not raise Sone.');
+        }
+      }
+      return DBusMethodErrorResponse.notSupported();
+    }
+    if (call.name == 'OpenUri') {
       return DBusMethodErrorResponse.notSupported();
     }
 
@@ -342,12 +390,12 @@ final class _MprisObject extends DBusObject {
     }
   }
 
-  static DBusValue? _dynamicProperty(String name, PlaybackSnapshot state) =>
+  DBusValue? _dynamicProperty(String name, PlaybackSnapshot state) =>
       switch (name) {
         'PlaybackStatus' => _status(state.status),
         'LoopStatus' => _loopStatus(state.repeat),
         'Shuffle' => DBusBoolean(state.shuffle),
-        'Metadata' => _metadata(state),
+        'Metadata' => _metadata(state, artUrl: _artUrlFor(state.track)),
         'Volume' => DBusDouble(state.volume),
         'Position' => DBusInt64(state.position.inMicroseconds),
         'CanGoNext' => DBusBoolean(state.canNext),
@@ -379,17 +427,36 @@ final class _MprisObject extends DBusObject {
 
   static final _emptyMetadata = DBusDict.stringVariant(const {});
 
-  static DBusDict _metadata(PlaybackSnapshot state) {
+  String? _artUrlFor(Track? track) {
+    if (track == null || _artTrack == null) return null;
+    return _sameTrackIdentity(_artTrack!, track) ? _artUrl : null;
+  }
+
+  static bool _sameTrackIdentity(Track a, Track b) =>
+      a.chatId == b.chatId &&
+      a.messageId == b.messageId &&
+      a.localPath == b.localPath;
+
+  static DBusDict _metadata(PlaybackSnapshot state, {String? artUrl}) {
     final track = state.track;
     if (track == null) return _emptyMetadata;
+    final artists = track.effectiveArtists
+        .map((artist) => artist.trim())
+        .where((artist) => artist.isNotEmpty)
+        .map(_text)
+        .toList(growable: false);
+    final artistList = artists.isNotEmpty
+        ? artists
+        : (track.artist.isNotEmpty ? [_text(track.artist)] : const <String>[]);
     return DBusDict.stringVariant({
       'mpris:trackid': _trackPath(track),
       if (state.duration > Duration.zero)
         'mpris:length': DBusInt64(state.duration.inMicroseconds),
       if (track.title.isNotEmpty) 'xesam:title': DBusString(_text(track.title)),
-      if (track.artist.isNotEmpty)
-        'xesam:artist': DBusArray.string([_text(track.artist)]),
+      if (artistList.isNotEmpty) 'xesam:artist': DBusArray.string(artistList),
       if (track.album.isNotEmpty) 'xesam:album': DBusString(_text(track.album)),
+      if (artUrl != null && artUrl.isNotEmpty)
+        'mpris:artUrl': DBusString(artUrl),
     });
   }
 
@@ -402,20 +469,173 @@ final class _MprisObject extends DBusObject {
     if (a == null || b == null) return a == b;
     return before.duration == after.duration &&
         (identical(a, b) ||
-            (a.chatId == b.chatId &&
-                a.messageId == b.messageId &&
-                a.localPath == b.localPath &&
+            (_sameTrackIdentity(a, b) &&
                 a.title == b.title &&
                 a.artist == b.artist &&
+                a.albumArtist == b.albumArtist &&
+                _sameStringList(a.artists, b.artists) &&
                 a.album == b.album));
+  }
+
+  static bool _sameStringList(List<String> a, List<String> b) {
+    if (identical(a, b)) return true;
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
+  void refreshArtwork() {
+    final track = _playback.state.track;
+    if (track == null) return;
+    _artTrack = track;
+    final hadArt = _artUrl != null;
+    _artUrl = null;
+    final generation = ++_artGeneration;
+    if (hadArt) {
+      unawaited(
+        _publish(
+          emitPropertiesChanged(
+            _player,
+            changedProperties: {
+              'Metadata': _metadata(_playback.state, artUrl: null),
+            },
+          ),
+        ),
+      );
+    }
+    unawaited(_resolveAndPublishArtwork(track, generation));
+  }
+
+  void _syncArtworkFor(Track? track) {
+    if (track == null) {
+      _artGeneration++;
+      _artTrack = null;
+      _artUrl = null;
+      _deleteArtFile();
+      return;
+    }
+    final previous = _artTrack;
+    if (previous != null && _sameTrackIdentity(previous, track)) return;
+    _artTrack = track;
+    _artUrl = null;
+    _deleteArtFile();
+    final generation = ++_artGeneration;
+    unawaited(_resolveAndPublishArtwork(track, generation));
+  }
+
+  Future<void> _resolveAndPublishArtwork(Track track, int generation) async {
+    try {
+      final path = track.localPath;
+      Uint8List? bytes;
+      if (_resolveArtwork != null) {
+        bytes = await _resolveArtwork(track);
+      } else if (path != null) {
+        bytes = await Isolate.run(() => readAudioArtwork(path));
+      }
+      if (generation != _artGeneration) return;
+      final current = _playback.state.track;
+      if (current == null || !_sameTrackIdentity(current, track)) return;
+      if (bytes == null || bytes.isEmpty) return;
+
+      final ext = _artworkExtension(bytes);
+      final file = File(
+        '${Directory.systemTemp.path}/sone_mpris_art_${pid}_$generation$ext',
+      );
+      await file.writeAsBytes(bytes, flush: true);
+      if (generation != _artGeneration) {
+        unawaited(_deleteFile(file));
+        return;
+      }
+      final previousFile = _artFile;
+      _artFile = file;
+      if (previousFile != null && previousFile.path != file.path) {
+        unawaited(_deleteFile(previousFile));
+      }
+      final uri = Uri.file(file.path).toString();
+      if (_artUrl == uri) return;
+      _artUrl = uri;
+      final latestState = _playback.state;
+      final latestTrack = latestState.track;
+      if (latestTrack == null || !_sameTrackIdentity(latestTrack, track)) {
+        return;
+      }
+      await _publish(
+        emitPropertiesChanged(
+          _player,
+          changedProperties: {'Metadata': _metadata(latestState, artUrl: uri)},
+        ),
+      );
+    } catch (_) {
+      // Missing or unreadable artwork never blocks MPRIS state updates.
+    }
+  }
+
+  void _deleteArtFile() {
+    final file = _artFile;
+    if (file == null) return;
+    _artFile = null;
+    unawaited(_deleteFile(file));
+  }
+
+  static Future<void> _deleteFile(File file) async {
+    try {
+      await file.delete();
+    } on FileSystemException {
+      // Ignore already removed temp artwork.
+    }
+  }
+
+  static String _artworkExtension(Uint8List bytes) {
+    if (bytes.length >= 8 &&
+        bytes[0] == 0x89 &&
+        bytes[1] == 0x50 &&
+        bytes[2] == 0x4E &&
+        bytes[3] == 0x47) {
+      return '.png';
+    }
+    if (bytes.length >= 3 &&
+        bytes[0] == 0xFF &&
+        bytes[1] == 0xD8 &&
+        bytes[2] == 0xFF) {
+      return '.jpg';
+    }
+    if (bytes.length >= 12 &&
+        bytes[0] == 0x52 &&
+        bytes[1] == 0x49 &&
+        bytes[2] == 0x46 &&
+        bytes[3] == 0x46 &&
+        bytes[8] == 0x57 &&
+        bytes[9] == 0x45 &&
+        bytes[10] == 0x42 &&
+        bytes[11] == 0x50) {
+      return '.webp';
+    }
+    if (bytes.length >= 6 &&
+        bytes[0] == 0x47 &&
+        bytes[1] == 0x49 &&
+        bytes[2] == 0x46) {
+      return '.gif';
+    }
+    return '.img';
   }
 
   void subscribe() {
     // Retain the previous snapshot only to compute the outgoing D-Bus diff.
     var previous = _playback.state;
+    _syncArtworkFor(previous.track);
     _changes = _playback.changes.listen((state) {
       final before = previous;
       previous = state;
+      final trackChanged =
+          (before.track == null) != (state.track == null) ||
+          (before.track != null &&
+              state.track != null &&
+              !_sameTrackIdentity(before.track!, state.track!));
+      if (trackChanged) {
+        _syncArtworkFor(state.track);
+      }
       Map<String, DBusValue>? changed;
       if (before.status != state.status) {
         (changed ??= {})['PlaybackStatus'] = _status(state.status);
@@ -427,7 +647,10 @@ final class _MprisObject extends DBusObject {
         (changed ??= {})['Shuffle'] = DBusBoolean(state.shuffle);
       }
       if (!_sameMetadata(before, state)) {
-        (changed ??= {})['Metadata'] = _metadata(state);
+        (changed ??= {})['Metadata'] = _metadata(
+          state,
+          artUrl: _artUrlFor(state.track),
+        );
       }
       if (before.volume != state.volume) {
         (changed ??= {})['Volume'] = DBusDouble(state.volume);
@@ -463,6 +686,8 @@ final class _MprisObject extends DBusObject {
   }
 
   Future<void> unsubscribe() async {
+    _artGeneration++;
+    _deleteArtFile();
     await _changes?.cancel();
     await _seeks?.cancel();
   }

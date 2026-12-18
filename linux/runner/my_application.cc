@@ -101,6 +101,35 @@ void register_desktop_share_channel(FlView* view) {
                          g_object_unref);
 }
 
+void desktop_window_method_call_cb(FlMethodChannel* /*channel*/,
+                                   FlMethodCall* method_call,
+                                   gpointer user_data) {
+  const gchar* method = fl_method_call_get_name(method_call);
+  if (std::strcmp(method, "raiseWindow") != 0) {
+    fl_method_call_respond_not_implemented(method_call, nullptr);
+    return;
+  }
+  auto* window = GTK_WINDOW(user_data);
+  if (window != nullptr) {
+    gtk_window_deiconify(window);
+    gtk_window_present(window);
+  }
+  g_autoptr(FlValue) result = fl_value_new_bool(window != nullptr);
+  fl_method_call_respond_success(method_call, result, nullptr);
+}
+
+void register_desktop_window_channel(FlView* view, GtkWindow* window) {
+  FlEngine* engine = fl_view_get_engine(view);
+  g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
+  FlMethodChannel* channel = fl_method_channel_new(
+      fl_engine_get_binary_messenger(engine), "dev.sone.sone/desktop_window",
+      FL_METHOD_CODEC(codec));
+  fl_method_channel_set_method_call_handler(
+      channel, desktop_window_method_call_cb, window, nullptr);
+  g_object_set_data_full(G_OBJECT(view), "sone_desktop_window_channel", channel,
+                         g_object_unref);
+}
+
 }  // namespace
 
 struct _MyApplication {
@@ -171,6 +200,7 @@ static void my_application_activate(GApplication* application) {
 
   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
   register_desktop_share_channel(view);
+  register_desktop_window_channel(view, window);
 
   // libmpv requires the C numeric locale after GTK initializes process locale.
   std::setlocale(LC_NUMERIC, "C");
