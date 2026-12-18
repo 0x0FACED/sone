@@ -6,6 +6,16 @@
 
 ## [Unreleased]
 
+## [1.5.2] - 2026-12-19
+
+### Added
+
+- Улучшена интеграция с MPRIS на Linux (в том числе для **noctalia-shell**, `playerctl` и системных медиа-виджетов):
+  - добавлено root-свойство `DesktopEntry` (`dev.sone.sone`) для иконки плеера и правил приоритизации/blacklist;
+  - добавлена поддержка `CanRaise` и `Raise` для поднятия и фокуса окна Sone;
+  - добавлена публикация обложки трека в `mpris:artUrl` с обновлением при смене обложки и очисткой временных файлов;
+  - в `xesam:artist` теперь передаётся полный список исполнителей (`effectiveArtists`).
+
 ### Fixed
 
 - На macOS отказ в запуске `yt-dlp` мог закрыть Sone из-за `SIGPIPE`. Теперь при ошибке запуска поиск показывает причину и код ОС без запроса и данных прокси.
@@ -205,7 +215,8 @@
 - Android запрашивает аудиофокус перед стартом, ставит музыку на паузу при потере фокуса или отключении гарнитуры и принимает системную команду возобновления.
 - На Linux потеря активного аудиовыхода ставит воспроизведение на паузу; отключение другого устройства его не прерывает.
 
-[Unreleased]: https://github.com/0x0FACED/sone/compare/v1.5.1...HEAD
+[Unreleased]: https://github.com/0x0FACED/sone/compare/v1.5.2...HEAD
+[1.5.2]: https://github.com/0x0FACED/sone/compare/v1.5.1...v1.5.2
 [1.5.1]: https://github.com/0x0FACED/sone/compare/v1.5.0...v1.5.1
 [1.5.0]: https://github.com/0x0FACED/sone/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/0x0FACED/sone/compare/v1.3.1...v1.4.0

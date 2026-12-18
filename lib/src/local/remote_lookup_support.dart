@@ -9,7 +9,7 @@ typedef RemoteHttpGet =
 /// Shared HTTP client wrapper for metadata-driven remote lookups.
 final class RemoteLookupHttp {
   RemoteLookupHttp({
-    this.userAgent = 'Sone/1.5.1 (https://github.com/0x0FACED/sone)',
+    this.userAgent = 'Sone/1.5.2 (https://github.com/0x0FACED/sone)',
     this.accept = 'application/json',
     this.maxBytes = 5 * 1024 * 1024,
   });

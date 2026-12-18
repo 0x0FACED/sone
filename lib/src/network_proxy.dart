@@ -279,7 +279,7 @@ final class SocketNetworkProxyChecker implements NetworkProxyChecker {
           utf8.encode(
             'HEAD /generate_204 HTTP/1.1\r\n'
             'Host: $targetHost\r\n'
-            'User-Agent: Sone/1.5.1\r\n'
+            'User-Agent: Sone/1.5.2\r\n'
             'Connection: close\r\n'
             '\r\n',
           ),
