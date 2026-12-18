@@ -136,6 +136,7 @@ final class ShellController extends ChangeNotifier {
         crossfadeOverride ??
         localLibrary?.crossfadePrefs ??
         const CrossfadePrefs();
+    uiScale.value = normalizeUiScale(localLibrary?.uiScale ?? 1.0);
     _playback.setCrossfade(crossfade.value.duration);
     equalizer.value =
         equalizerOverride ?? localLibrary?.equalizerPrefs ?? EqualizerPrefs();
@@ -220,6 +221,7 @@ final class ShellController extends ChangeNotifier {
   String? _activePlaylistId;
   final _random = Random();
   final localeOverride = ValueNotifier<Locale?>(null);
+  final uiScale = ValueNotifier<double>(1.0);
   final ambientArtwork = ValueNotifier<AmbientArtworkPrefs>(
     const AmbientArtworkPrefs(),
   );
@@ -641,6 +643,20 @@ final class ShellController extends ChangeNotifier {
     if (localeOverride.value == locale) return;
     localeOverride.value = locale;
   }
+
+  void setUiScale(double scale) {
+    final normalized = normalizeUiScale(scale);
+    if (uiScale.value == normalized) return;
+    uiScale.value = normalized;
+    final local = _localLibrary;
+    if (local != null) unawaited(local.setUiScale(normalized));
+  }
+
+  void zoomIn() => setUiScale(uiScale.value + kUiScaleStep);
+
+  void zoomOut() => setUiScale(uiScale.value - kUiScaleStep);
+
+  void resetUiScale() => setUiScale(1.0);
 
   void setAmbientArtwork({
     bool? enabled,
@@ -1213,6 +1229,9 @@ final class ShellController extends ChangeNotifier {
       crossfade.value = local.crossfadePrefs;
       _playback.setCrossfade(crossfade.value.duration);
     }
+    if (local != null && uiScale.value != local.uiScale) {
+      uiScale.value = normalizeUiScale(local.uiScale);
+    }
     if (local != null &&
         _equalizerOverride == null &&
         _eqSaveTimer == null &&
@@ -1470,6 +1489,7 @@ final class ShellController extends ChangeNotifier {
     _playbackChanges.cancel().ignore();
     position.dispose();
     localeOverride.dispose();
+    uiScale.dispose();
     ambientArtwork.dispose();
     accent.dispose();
     crossfade.dispose();

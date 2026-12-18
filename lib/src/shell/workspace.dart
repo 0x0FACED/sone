@@ -2,6 +2,10 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' show AppExitResponse;
 
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform;
+import 'package:flutter/gestures.dart'
+    show PointerScrollEvent, PointerSignalEvent;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -235,6 +239,10 @@ final class _SoneAppState extends State<SoneApp> {
                           MediaQuery.disableAnimationsOf(context)
                           ? Duration.zero
                           : const Duration(milliseconds: 220),
+                      builder: (context, appChild) => _DesktopZoomHost(
+                        model: model,
+                        child: appChild ?? const SizedBox.shrink(),
+                      ),
                       home: innerChild,
                     ),
                   ),
@@ -259,6 +267,226 @@ final class _SoneAppState extends State<SoneApp> {
       externalSearch: _externalSearch,
       proxyChecker: widget.proxyChecker,
       mediaControlsFailed: _mediaControlsFailed,
+    );
+  }
+}
+
+final class _DesktopZoomHost extends StatefulWidget {
+  const _DesktopZoomHost({required this.model, required this.child});
+
+  final ShellController model;
+  final Widget child;
+
+  @override
+  State<_DesktopZoomHost> createState() => _DesktopZoomHostState();
+}
+
+final class _DesktopZoomHostState extends State<_DesktopZoomHost> {
+  static const _badgeDuration = Duration(milliseconds: 1100);
+  Timer? _hideBadgeTimer;
+  bool _badgeVisible = false;
+
+  bool get _isDesktop => switch (defaultTargetPlatform) {
+    TargetPlatform.linux ||
+    TargetPlatform.macOS ||
+    TargetPlatform.windows => true,
+    _ => false,
+  };
+
+  @override
+  void dispose() {
+    _hideBadgeTimer?.cancel();
+    super.dispose();
+  }
+
+  void _zoomIn() {
+    widget.model.zoomIn();
+    _showBadge();
+  }
+
+  void _zoomOut() {
+    widget.model.zoomOut();
+    _showBadge();
+  }
+
+  void _resetZoom() {
+    widget.model.resetUiScale();
+    _showBadge();
+  }
+
+  void _showBadge() {
+    _hideBadgeTimer?.cancel();
+    if (!_badgeVisible) {
+      setState(() => _badgeVisible = true);
+    }
+    _hideBadgeTimer = Timer(_badgeDuration, () {
+      if (!mounted) return;
+      setState(() => _badgeVisible = false);
+    });
+  }
+
+  bool _isZoomModifierPressed() {
+    final keys = HardwareKeyboard.instance;
+    if (defaultTargetPlatform == TargetPlatform.macOS) {
+      return keys.isMetaPressed || keys.isControlPressed;
+    }
+    return keys.isControlPressed;
+  }
+
+  void _onPointerSignal(PointerSignalEvent event) {
+    if (!_isDesktop || event is! PointerScrollEvent) return;
+    if (!_isZoomModifierPressed()) return;
+    final dy = event.scrollDelta.dy;
+    if (dy == 0) return;
+    if (dy < 0) {
+      _zoomIn();
+    } else {
+      _zoomOut();
+    }
+  }
+
+  static EdgeInsets _scaleInsets(EdgeInsets insets, double scale) =>
+      EdgeInsets.fromLTRB(
+        insets.left / scale,
+        insets.top / scale,
+        insets.right / scale,
+        insets.bottom / scale,
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_isDesktop) return widget.child;
+    final disableAnimations = MediaQuery.disableAnimationsOf(context);
+    final bindings = <ShortcutActivator, VoidCallback>{
+      const SingleActivator(LogicalKeyboardKey.equal, control: true): _zoomIn,
+      const SingleActivator(
+        LogicalKeyboardKey.equal,
+        control: true,
+        shift: true,
+      ): _zoomIn,
+      const SingleActivator(LogicalKeyboardKey.add, control: true): _zoomIn,
+      const SingleActivator(LogicalKeyboardKey.add, control: true, shift: true):
+          _zoomIn,
+      const SingleActivator(LogicalKeyboardKey.numpadAdd, control: true):
+          _zoomIn,
+      const SingleActivator(LogicalKeyboardKey.minus, control: true): _zoomOut,
+      const SingleActivator(LogicalKeyboardKey.numpadSubtract, control: true):
+          _zoomOut,
+      const SingleActivator(LogicalKeyboardKey.digit0, control: true):
+          _resetZoom,
+      const SingleActivator(LogicalKeyboardKey.numpad0, control: true):
+          _resetZoom,
+      if (defaultTargetPlatform == TargetPlatform.macOS) ...{
+        const SingleActivator(LogicalKeyboardKey.equal, meta: true): _zoomIn,
+        const SingleActivator(
+          LogicalKeyboardKey.equal,
+          meta: true,
+          shift: true,
+        ): _zoomIn,
+        const SingleActivator(LogicalKeyboardKey.add, meta: true): _zoomIn,
+        const SingleActivator(LogicalKeyboardKey.add, meta: true, shift: true):
+            _zoomIn,
+        const SingleActivator(LogicalKeyboardKey.numpadAdd, meta: true):
+            _zoomIn,
+        const SingleActivator(LogicalKeyboardKey.minus, meta: true): _zoomOut,
+        const SingleActivator(LogicalKeyboardKey.numpadSubtract, meta: true):
+            _zoomOut,
+        const SingleActivator(LogicalKeyboardKey.digit0, meta: true):
+            _resetZoom,
+        const SingleActivator(LogicalKeyboardKey.numpad0, meta: true):
+            _resetZoom,
+      },
+    };
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerSignal: _onPointerSignal,
+      child: CallbackShortcuts(
+        bindings: bindings,
+        child: ValueListenableBuilder<double>(
+          valueListenable: widget.model.uiScale,
+          child: widget.child,
+          builder: (context, scale, child) {
+            final scaled = scale == 1.0
+                ? child!
+                : LayoutBuilder(
+                    builder: (context, constraints) {
+                      if (!constraints.hasBoundedWidth ||
+                          !constraints.hasBoundedHeight ||
+                          constraints.maxWidth <= 0 ||
+                          constraints.maxHeight <= 0) {
+                        return child!;
+                      }
+                      final logicalWidth = constraints.maxWidth / scale;
+                      final logicalHeight = constraints.maxHeight / scale;
+                      final media = MediaQuery.of(context);
+                      return MediaQuery(
+                        data: media.copyWith(
+                          size: Size(logicalWidth, logicalHeight),
+                          devicePixelRatio: media.devicePixelRatio * scale,
+                          padding: _scaleInsets(media.padding, scale),
+                          viewPadding: _scaleInsets(media.viewPadding, scale),
+                          viewInsets: _scaleInsets(media.viewInsets, scale),
+                        ),
+                        child: FittedBox(
+                          fit: BoxFit.fill,
+                          child: SizedBox(
+                            width: logicalWidth,
+                            height: logicalHeight,
+                            child: child,
+                          ),
+                        ),
+                      );
+                    },
+                  );
+            final percent = (scale * 100).round();
+            return Stack(
+              fit: StackFit.expand,
+              children: [
+                scaled,
+                if (_badgeVisible || !disableAnimations)
+                  Positioned(
+                    top: SoneSpace.lg,
+                    left: 0,
+                    right: 0,
+                    child: IgnorePointer(
+                      child: Center(
+                        child: AnimatedOpacity(
+                          opacity: _badgeVisible ? 1.0 : 0.0,
+                          duration: disableAnimations
+                              ? Duration.zero
+                              : const Duration(milliseconds: 160),
+                          child: Container(
+                            key: const ValueKey('desktop_zoom_badge'),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: SoneSpace.md,
+                              vertical: SoneSpace.sm,
+                            ),
+                            decoration: BoxDecoration(
+                              color: SonePalette.elevated,
+                              borderRadius: BorderRadius.circular(
+                                SoneRadius.control,
+                              ),
+                              border: Border.all(color: SonePalette.border),
+                            ),
+                            child: Text(
+                              '$percent%',
+                              style: const TextStyle(
+                                color: SonePalette.foreground,
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                                decoration: TextDecoration.none,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            );
+          },
+        ),
+      ),
     );
   }
 }

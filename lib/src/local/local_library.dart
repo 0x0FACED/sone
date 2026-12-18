@@ -280,6 +280,17 @@ final class _CachedEntry {
 }
 
 /// Persisted configuration for blurred now-playing artwork backdrops.
+const double kMinUiScale = 0.7;
+const double kMaxUiScale = 2.0;
+const double kUiScaleStep = 0.1;
+
+/// Clamps and rounds desktop UI zoom to 10% increments within `[0.7, 2.0]`.
+double normalizeUiScale(double value) {
+  if (!value.isFinite) return 1.0;
+  final clamped = value.clamp(kMinUiScale, kMaxUiScale);
+  return (clamped * 10).round() / 10.0;
+}
+
 final class AmbientArtworkPrefs {
   const AmbientArtworkPrefs({
     this.enabled = true,
@@ -614,6 +625,7 @@ final class LocalLibraryController extends ChangeNotifier
   CrossfadePrefs _crossfadePrefs = const CrossfadePrefs();
   EqualizerPrefs _equalizerPrefs = EqualizerPrefs();
   NetworkProxyPrefs _networkProxyPrefs = const NetworkProxyPrefs();
+  double _uiScale = 1.0;
   String? _error;
   int _generation = 0;
   int _artworkRevision = 0;
@@ -641,6 +653,7 @@ final class LocalLibraryController extends ChangeNotifier
   CrossfadePrefs get crossfadePrefs => _crossfadePrefs;
   EqualizerPrefs get equalizerPrefs => _equalizerPrefs;
   NetworkProxyPrefs get networkProxyPrefs => _networkProxyPrefs;
+  double get uiScale => _uiScale;
   @override
   int get artworkRevision => _artworkRevision;
 
@@ -991,6 +1004,13 @@ final class LocalLibraryController extends ChangeNotifier
         proxyRows.first['value'] as String,
       );
     }
+    final uiScaleRows = _db.select(
+      "SELECT value FROM local_meta WHERE key = 'ui_scale'",
+    );
+    if (uiScaleRows.isNotEmpty) {
+      final parsed = double.tryParse(uiScaleRows.first['value'] as String);
+      if (parsed != null) _uiScale = normalizeUiScale(parsed);
+    }
     _knownEmbeddedArt.clear();
     final embeddedRows = _db.select(
       'SELECT path, has_embedded FROM local_embedded_art',
@@ -1062,6 +1082,17 @@ final class LocalLibraryController extends ChangeNotifier
     _db.execute(
       "INSERT OR REPLACE INTO local_meta (key, value) VALUES ('accent_theme', ?)",
       [prefs.encode()],
+    );
+    notifyListeners();
+  }
+
+  Future<void> setUiScale(double scale) async {
+    final normalized = normalizeUiScale(scale);
+    if (_disposed || _uiScale == normalized) return;
+    _uiScale = normalized;
+    _db.execute(
+      "INSERT OR REPLACE INTO local_meta (key, value) VALUES ('ui_scale', ?)",
+      [normalized.toStringAsFixed(1)],
     );
     notifyListeners();
   }
