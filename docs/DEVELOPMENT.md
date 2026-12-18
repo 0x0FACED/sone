@@ -79,6 +79,26 @@ flutter build linux --release --target lib/linux_spike.dart
 него Play снова запускает выбранный трек. Система сама выбирает, какому
 активному плееру отправить медиаклавишу.
 
+### Отказ запуска yt-dlp на macOS
+
+Проверяй собранный Runner напрямую, не через `flutter run`: обработка
+[`SIGPIPE`](https://github.com/dart-lang/sdk/issues/62679) может отличаться.
+Для проверки подставь в `PATH` файл без права исполнения:
+
+```sh
+flutter build macos --release && (
+  probe=$(mktemp -d "$HOME/Downloads/sone-probe.XXXXXX") || exit 1
+  touch "$probe/yt-dlp" || exit 1
+  PATH="$probe:$PATH" build/macos/Build/Products/Release/sone.app/Contents/MacOS/sone
+  rm "$probe/yt-dlp"
+  rmdir "$probe"
+)
+```
+
+На вкладке «Поиск» отправь запрос. Ожидается ошибка запуска `yt-dlp`
+с кодом ОС, окно должно остаться открытым. Закрой приложение, запусти
+его без подмены `PATH` и проверь поиск с установленным `yt-dlp`.
+
 ## Проверка на реальном аккаунте
 
 1. [Подключи Telegram на Linux](../README.md#music-from-telegram). Для проверки добавь в

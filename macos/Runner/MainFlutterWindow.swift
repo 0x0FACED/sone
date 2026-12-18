@@ -1,8 +1,13 @@
 import Cocoa
+import Darwin
 import FlutterMacOS
 
 class MainFlutterWindow: NSWindow {
   override func awakeFromNib() {
+    // On failed exec, Dart can write to a closed exit pipe. Let it handle
+    // EPIPE instead of terminating Sone (dart-lang/sdk#62679).
+    signal(SIGPIPE, SIG_IGN)
+
     let flutterViewController = FlutterViewController()
     let windowFrame = self.frame
     self.contentViewController = flutterViewController

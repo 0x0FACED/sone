@@ -73,6 +73,42 @@ void main() {
 
   group('ExternalSearchController', () {
     test(
+      'denied yt-dlp launch reports the OS error without exposing arguments',
+      () async {
+        final root = await Directory.systemTemp.createTemp('sone_exec_');
+        addTearDown(() => root.delete(recursive: true));
+        await File('${root.path}/yt-dlp').create();
+        final proxy = ValueNotifier<NetworkProxyPrefs>(
+          const NetworkProxyPrefs(
+            enabled: true,
+            host: '127.0.0.1',
+            username: 'test',
+            password: 'private-proxy-password',
+          ),
+        );
+        addTearDown(proxy.dispose);
+        final controller = ExternalSearchController(
+          client: YtDlpDiscoveryClient(environment: {'PATH': root.path}),
+          proxyPrefs: proxy,
+          onPlayTrack: (_) {},
+        );
+        addTearDown(controller.dispose);
+
+        await controller.search('private-query');
+
+        expect(controller.isSearching, isFalse);
+        expect(controller.searchError, contains('yt-dlp'));
+        expect(controller.searchError, contains('13')); // EACCES
+        expect(
+          controller.searchError,
+          isNot(contains('private-proxy-password')),
+        );
+        expect(controller.searchError, isNot(contains('private-query')));
+      },
+      skip: !Platform.isLinux,
+    );
+
+    test(
       'plays from temp preview without indexing and imports permanent download to library',
       () async {
         final root = Directory.systemTemp.createTempSync(

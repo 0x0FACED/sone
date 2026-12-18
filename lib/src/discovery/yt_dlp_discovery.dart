@@ -432,6 +432,19 @@ final class YtDlpDiscoveryClient implements ExternalDiscoveryClient {
     item.webpageUrl,
   ];
 
+  Future<Process> _startYtDlp(String binary, List<String> args) async {
+    try {
+      final process = await Process.start(binary, args);
+      _activeProcesses.add(process);
+      return process;
+    } on ProcessException catch (error) {
+      // ProcessException.toString() includes the query and proxy credentials.
+      throw ExternalDiscoveryException(
+        'yt-dlp: ${error.message} (${error.errorCode})',
+      );
+    }
+  }
+
   @override
   Future<List<ExternalTrackResult>> search(
     String query, {
@@ -459,8 +472,7 @@ final class YtDlpDiscoveryClient implements ExternalDiscoveryClient {
       proxyUri: proxyUri,
     );
 
-    final process = await Process.start(binary, args);
-    _activeProcesses.add(process);
+    final process = await _startYtDlp(binary, args);
 
     final stdoutBuffer = StringBuffer();
     final stderrBuffer = StringBuffer();
@@ -559,8 +571,7 @@ final class YtDlpDiscoveryClient implements ExternalDiscoveryClient {
       proxyUri: proxyUri,
     );
 
-    final process = await Process.start(binary, args);
-    _activeProcesses.add(process);
+    final process = await _startYtDlp(binary, args);
 
     String? finalPath;
     final stderrLines = <String>[];
