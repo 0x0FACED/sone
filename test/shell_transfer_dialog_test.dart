@@ -634,6 +634,12 @@ void main() {
             ),
           );
           await tester.pumpAndSettle();
+          final syncRow = find.byKey(
+            const ValueKey('settings-sync-and-transfer'),
+          );
+          expect(syncRow, findsOneWidget);
+          await tester.tap(syncRow);
+          await tester.pumpAndSettle();
           expect(
             find.byKey(const ValueKey('settings-transfer-receive')),
             findsOneWidget,

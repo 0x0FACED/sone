@@ -13,6 +13,7 @@ import 'artwork.dart';
 import 'components.dart';
 import 'design.dart';
 import 'duplicates_sheet.dart';
+import 'lan_sync_drop_ui.dart';
 import 'model.dart';
 import 'playlist_view.dart';
 import 'player_view.dart';
@@ -753,9 +754,7 @@ class _LibraryViewState extends State<LibraryView> {
         final gridInset = EdgeInsets.symmetric(horizontal: pageInset);
         final headerInset = pageInset;
         final showFloatingSearch =
-            section == LibrarySection.library &&
-            mode != CollectionMode.playlists &&
-            _floatingSearch;
+            section == LibrarySection.library && _floatingSearch;
         final floatingBottomClearance =
             (compact ? 92.0 : SoneSpace.sm) + (_selectionMode ? 72.0 : 0.0);
         final fadeColor = compact
@@ -869,8 +868,7 @@ class _LibraryViewState extends State<LibraryView> {
                           style: SoneType.metadata,
                         ),
                         ?widget.sourceControls,
-                        if (section == LibrarySection.library &&
-                            mode != CollectionMode.playlists) ...[
+                        if (section == LibrarySection.library) ...[
                           SizedBox(height: short ? SoneSpace.md : SoneSpace.lg),
                           KeyedSubtree(
                             key: _inlineSearchKey,
@@ -1561,23 +1559,72 @@ class _CollectionTabs extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
+    final palette = SonePalette.of(context);
+    final disableAnimations = MediaQuery.disableAnimationsOf(context);
+    final duration = disableAnimations
+        ? Duration.zero
+        : const Duration(milliseconds: 180);
     return SingleChildScrollView(
       scrollDirection: Axis.horizontal,
       child: Row(
-        spacing: compact ? 5 : SoneSpace.sm,
+        spacing: compact ? SoneSpace.xs : SoneSpace.sm,
         children: [
           for (final option in CollectionMode.values)
             if (option != CollectionMode.playlists || showPlaylists)
-              SoneFilterButton(
-                label: switch (option) {
-                  CollectionMode.tracks => l10n.tracks,
-                  CollectionMode.albums => l10n.albums,
-                  CollectionMode.artists => l10n.artists,
-                  CollectionMode.playlists => l10n.playlistsTab,
+              Builder(
+                builder: (context) {
+                  final selected = mode == option;
+                  final label = switch (option) {
+                    CollectionMode.tracks => l10n.tracks,
+                    CollectionMode.albums => l10n.albums,
+                    CollectionMode.artists => l10n.artists,
+                    CollectionMode.playlists => l10n.playlistsTab,
+                  };
+                  return InkWell(
+                    borderRadius: BorderRadius.circular(SoneRadius.control),
+                    onTap: () => onChanged(option),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: SoneSpace.sm,
+                        vertical: SoneSpace.xs + 2,
+                      ),
+                      child: IntrinsicWidth(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Text(
+                              label,
+                              style: Theme.of(context).textTheme.titleSmall
+                                  ?.copyWith(
+                                    color: selected
+                                        ? SonePalette.foreground
+                                        : SonePalette.muted,
+                                    fontWeight: selected
+                                        ? FontWeight.w700
+                                        : FontWeight.w500,
+                                    fontSize: compact ? 14 : 15,
+                                  ),
+                            ),
+                            const SizedBox(height: 5),
+                            AnimatedContainer(
+                              duration: duration,
+                              height: 2,
+                              decoration: BoxDecoration(
+                                color: selected
+                                    ? palette.accent
+                                    : Colors.transparent,
+                                borderRadius: BorderRadius.circular(
+                                  SoneRadius.pill,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  );
                 },
-                selected: mode == option,
-                compact: compact,
-                onPressed: () => onChanged(option),
               ),
         ],
       ),
@@ -1918,7 +1965,8 @@ class _LibraryTrackRowState extends State<LibraryTrackRow> {
           ),
         if (model.canEditTrack(track))
           item(_TrackAction.edit, Icons.edit_outlined, l10n.editTrack),
-        if (model.canShareTrack(track))
+        if (model.canShareTrack(track) ||
+            (model.lanSync != null && track.localPath != null && !model.demo))
           item(_TrackAction.share, Icons.share_outlined, l10n.shareTrack),
       ],
     );
@@ -1940,6 +1988,57 @@ class _LibraryTrackRowState extends State<LibraryTrackRow> {
           model.removeFromPlaylist(playlistId, track);
         }
       case _TrackAction.share:
+        final sync = model.lanSync;
+        final path = track.localPath;
+        final canLanSend = sync != null && path != null && !model.demo;
+        final canSystemShare = model.canShareTrack(track);
+        var doSystemShare = !canLanSend && canSystemShare;
+        if (canLanSend && canSystemShare) {
+          final choice = await showModalBottomSheet<String>(
+            context: context,
+            backgroundColor: SonePalette.surface,
+            showDragHandle: true,
+            builder: (ctx) => SafeArea(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  ListTile(
+                    leading: const Icon(Icons.devices_rounded),
+                    title: Text(l10n.dropSendToDevice),
+                    onTap: () => Navigator.of(ctx).pop('lan'),
+                  ),
+                  ListTile(
+                    leading: const Icon(Icons.share_outlined),
+                    title: Text(l10n.shareTrack),
+                    onTap: () => Navigator.of(ctx).pop('system'),
+                  ),
+                ],
+              ),
+            ),
+          );
+          if (!mounted || choice == null) return;
+          if (choice == 'lan') {
+            await showSendTrackToDeviceDialog(
+              context,
+              controller: sync,
+              filePath: path,
+              title: track.title,
+              artist: track.artist,
+            );
+            return;
+          }
+          doSystemShare = true;
+        } else if (canLanSend) {
+          await showSendTrackToDeviceDialog(
+            context,
+            controller: sync,
+            filePath: path,
+            title: track.title,
+            artist: track.artist,
+          );
+          return;
+        }
+        if (!doSystemShare) return;
         final outcome = await model.shareTrack(track);
         if (!mounted) return;
         final message = !outcome.ok

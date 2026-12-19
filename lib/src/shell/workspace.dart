@@ -16,11 +16,13 @@ import '../local/local_library.dart';
 import '../network_proxy.dart';
 import '../playback.dart';
 import '../session/session.dart';
+import '../transfer/lan_sync_controller.dart';
 import '../update/update_controller.dart';
 import 'artwork.dart';
 import 'components.dart';
 import 'connection_view.dart';
 import 'design.dart';
+import 'lan_sync_drop_ui.dart';
 import 'library_view.dart';
 import 'local_sources_view.dart';
 import 'model.dart';
@@ -39,6 +41,8 @@ final class SoneApp extends StatefulWidget {
     this.localLibrary,
     this.session,
     this.autoStartSession = false,
+    this.lanSync,
+    this.autoStartLanSync = false,
     this.updates,
     this.discoveryClient,
     this.proxyChecker = const SocketNetworkProxyChecker(),
@@ -57,6 +61,8 @@ final class SoneApp extends StatefulWidget {
   final LocalLibraryController? localLibrary;
   final MusicSession? session;
   final bool autoStartSession;
+  final LanSyncController? lanSync;
+  final bool autoStartLanSync;
   final UpdateController? updates;
   final ExternalDiscoveryClient? discoveryClient;
   final NetworkProxyChecker proxyChecker;
@@ -80,6 +86,8 @@ final class SoneApp extends StatefulWidget {
 final class _SoneAppState extends State<SoneApp> {
   late final ShellController? _model;
   late final ExternalSearchController? _externalSearch;
+  late final LanSyncController? _lanSync;
+  late final bool _ownsLanSync;
   late final AppLifecycleListener _lifecycle;
   Future<Future<void> Function()?>? _mediaControls;
   Future<void>? _closing;
@@ -94,11 +102,19 @@ final class _SoneAppState extends State<SoneApp> {
         (_ambientModeEnv.isEmpty
             ? null
             : AmbientBackdropMode.parse(_ambientModeEnv));
+    final localLib = widget.localLibrary;
+    _ownsLanSync = widget.lanSync == null && localLib != null && !widget.demo;
+    _lanSync =
+        widget.lanSync ??
+        (localLib != null && !widget.demo
+            ? LanSyncController(localLibrary: localLib)
+            : null);
     _model = playback == null
         ? null
         : ShellController(
             playback: playback,
             localLibrary: widget.localLibrary,
+            lanSync: _lanSync,
             session: widget.session,
             demo: widget.demo,
             ambientArtworkOverride: overrideMode?.toPrefs(),
@@ -126,6 +142,10 @@ final class _SoneAppState extends State<SoneApp> {
     if (session != null && widget.autoStartSession) {
       unawaited(session.start());
     }
+    final lanSync = _lanSync;
+    if (lanSync != null && widget.autoStartLanSync) {
+      unawaited(lanSync.start());
+    }
     final publish = widget.publishMediaControls;
     if (publish != null) _mediaControls = _publishControls(publish);
   }
@@ -147,6 +167,13 @@ final class _SoneAppState extends State<SoneApp> {
     _release(() async {
       final stopAdvertising = await _mediaControls;
       await stopAdvertising?.call();
+    }),
+    _release(() async {
+      if (_ownsLanSync) {
+        _lanSync?.dispose();
+      } else {
+        await _lanSync?.stop();
+      }
     }),
     _release(() => widget.localLibrary?.close()),
     _release(() => widget.session?.close()),
@@ -243,7 +270,23 @@ final class _SoneAppState extends State<SoneApp> {
                         model: model,
                         child: appChild ?? const SizedBox.shrink(),
                       ),
-                      home: innerChild,
+                      home: widget.localLibrary == null
+                          ? IncomingDropBadgeOverlay(
+                              controller: _lanSync,
+                              child: innerChild!,
+                            )
+                          : ListenableBuilder(
+                              listenable: widget.localLibrary!,
+                              builder: (context, _) => IncomingDropBadgeOverlay(
+                                controller: _lanSync,
+                                onRescan:
+                                    widget.localLibrary!.folders.isNotEmpty
+                                    ? widget.localLibrary!.rescan
+                                    : null,
+                                rescanning: widget.localLibrary!.scanning,
+                                child: innerChild!,
+                              ),
+                            ),
                     ),
                   ),
             );
@@ -874,7 +917,7 @@ final class _WorkspaceState extends State<_Workspace> {
                 children: [
                   const _Wordmark(compact: true),
                   const Spacer(),
-                  if (showLibraryActions && local != null) ...[
+                  if (showLibraryActions && local != null)
                     SoneIconButton(
                       icon: Icons.create_new_folder_outlined,
                       tooltip: l10n.addFolder,
@@ -882,16 +925,6 @@ final class _WorkspaceState extends State<_Workspace> {
                       size: actionSize,
                       iconSize: 20,
                     ),
-                    if (local.folders.isNotEmpty)
-                      SoneIconButton(
-                        icon: Icons.refresh_rounded,
-                        tooltip: l10n.rescanFolders,
-                        onPressed: local.scanning ? null : local.rescan,
-                        spinning: local.scanning,
-                        size: actionSize,
-                        iconSize: 20,
-                      ),
-                  ],
                   if (showLibraryActions &&
                       telegramReady &&
                       selectedChat != null &&
@@ -1111,15 +1144,6 @@ final class _LibraryRefresh extends StatelessWidget {
         return Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            if (showActions && hasLocal)
-              SoneIconButton(
-                icon: Icons.refresh_rounded,
-                tooltip: l10n.rescanFolders,
-                onPressed: local.scanning ? null : local.rescan,
-                spinning: local.scanning,
-                size: size,
-                iconSize: 18,
-              ),
             if (showActions && hasTelegram && !tg.syncFailed)
               SoneIconButton(
                 icon: Icons.sync_rounded,
@@ -1146,30 +1170,7 @@ final class _InlineScanStatus extends StatelessWidget {
   final bool scanning;
 
   @override
-  Widget build(BuildContext context) => AnimatedOpacity(
-    opacity: scanning ? 1 : 0,
-    duration: MediaQuery.disableAnimationsOf(context)
-        ? Duration.zero
-        : const Duration(milliseconds: 180),
-    child: ExcludeSemantics(
-      excluding: !scanning,
-      child: Semantics(
-        liveRegion: true,
-        child: Padding(
-          padding: const EdgeInsetsDirectional.only(start: SoneSpace.xs),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 105),
-            child: Text(
-              AppLocalizations.of(context).scanningFolders,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: SoneType.metadata,
-            ),
-          ),
-        ),
-      ),
-    ),
-  );
+  Widget build(BuildContext context) => const SizedBox.shrink();
 }
 
 final class _SourceControls extends StatelessWidget {
@@ -1209,22 +1210,12 @@ final class _SourceControls extends StatelessWidget {
         !compact && model.section == LibrarySection.source;
 
     final actions = <Widget>[
-      if (showDesktopActions && local != null) ...[
+      if (showDesktopActions && local != null)
         TextButton.icon(
           onPressed: () => showAddLocalFolderDialog(context, local),
           icon: const Icon(Icons.create_new_folder_outlined, size: 18),
           label: Text(l10n.addFolder),
         ),
-        if (local.folders.isNotEmpty)
-          SoneIconButton(
-            icon: Icons.refresh_rounded,
-            tooltip: l10n.rescanFolders,
-            onPressed: local.scanning ? null : local.rescan,
-            spinning: local.scanning,
-            size: 40,
-            iconSize: 20,
-          ),
-      ],
       if (local != null &&
           currentLocalFolder != null &&
           !local.isTransferredFolder(currentLocalFolder.path))

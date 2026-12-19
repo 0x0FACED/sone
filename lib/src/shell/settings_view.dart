@@ -14,6 +14,8 @@ import 'components.dart';
 import 'connection_view.dart';
 import 'design.dart';
 import 'equalizer_sheet.dart';
+import 'hidden_files_sheet.dart';
+import 'lan_sync_section.dart';
 import 'local_sources_view.dart';
 import 'model.dart';
 import 'proxy_dialog.dart';
@@ -159,24 +161,36 @@ final class _SettingsViewState extends State<SettingsView> {
                                     unawaited(local.removeFolder(folder.path)),
                               ),
                       ),
-                  _ActionStrip(
-                    children: [
-                      _ActionChipButton(
-                        icon: Icons.create_new_folder_outlined,
-                        label: l10n.addFolder,
-                        onPressed: () =>
-                            showAddLocalFolderDialog(context, local),
-                      ),
-                      if (local.folders.isNotEmpty)
-                        _ActionChipButton(
-                          icon: Icons.refresh_rounded,
-                          label: local.scanning
-                              ? l10n.scanningFolders
-                              : l10n.rescanFolders,
-                          spinning: local.scanning,
-                          onPressed: local.scanning ? null : local.rescan,
+                  Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: SoneSpace.lg,
+                      vertical: SoneSpace.md,
+                    ),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: _ActionChipButton(
+                            icon: Icons.create_new_folder_outlined,
+                            label: l10n.addFolder,
+                            onPressed: () =>
+                                showAddLocalFolderDialog(context, local),
+                          ),
                         ),
-                    ],
+                        if (local.folders.isNotEmpty) ...[
+                          const SizedBox(width: SoneSpace.sm),
+                          Expanded(
+                            child: _ActionChipButton(
+                              icon: Icons.refresh_rounded,
+                              label: local.scanning
+                                  ? l10n.scanningFolders
+                                  : l10n.rescanFolders,
+                              spinning: local.scanning,
+                              onPressed: local.scanning ? null : local.rescan,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
                   ),
                   if (local.error != null)
                     Padding(
@@ -188,6 +202,16 @@ final class _SettingsViewState extends State<SettingsView> {
                       ),
                       child: LocalScanError(localLibrary: local),
                     ),
+                  _NavigationRow(
+                    key: const ValueKey('settings-hidden-files'),
+                    icon: Icons.cleaning_services_outlined,
+                    title: l10n.hiddenFilesTitle,
+                    subtitle: local.hiddenLocalFilesCount > 0
+                        ? l10n.hiddenFilesRowCount(local.hiddenLocalFilesCount)
+                        : l10n.hiddenFilesRowSubtitle,
+                    onTap: () =>
+                        unawaited(showHiddenFilesSheet(context, local)),
+                  ),
                 ],
               ),
             if (local != null && !model.demo && transferSupported)
@@ -195,32 +219,13 @@ final class _SettingsViewState extends State<SettingsView> {
                 title: l10n.transferSection,
                 children: [
                   _NavigationRow(
-                    key: const ValueKey('settings-transfer-receive'),
-                    icon: Icons.qr_code_rounded,
+                    key: const ValueKey('settings-sync-and-transfer'),
+                    icon: Icons.sync_rounded,
                     accentIcon: true,
-                    title: l10n.transferReceiveTitle,
-                    subtitle: l10n.transferReceiveRowSubtitle,
-                    onTap: () => showLibraryTransferDialog(
-                      context,
-                      receive: true,
-                      exportLibrary: model.exportLocalLibraryDelta,
-                      importLibrary: model.importLocalLibraryDelta,
-                    ),
-                  ),
-                  _NavigationRow(
-                    key: const ValueKey('settings-transfer-send'),
-                    icon: defaultTargetPlatform == TargetPlatform.android
-                        ? Icons.qr_code_scanner_rounded
-                        : Icons.send_rounded,
-                    accentIcon: true,
-                    title: l10n.transferSendTitle,
-                    subtitle: l10n.transferSendRowSubtitle,
-                    onTap: () => showLibraryTransferDialog(
-                      context,
-                      receive: false,
-                      exportLibrary: model.exportLocalLibraryDelta,
-                      importLibrary: model.importLocalLibraryDelta,
-                    ),
+                    title: l10n.syncAndTransferTitle,
+                    subtitle: l10n.syncAndTransferSubtitle,
+                    onTap: () =>
+                        unawaited(_showSyncAndTransferSheet(context, model)),
                   ),
                 ],
               ),
@@ -482,9 +487,7 @@ final class _SettingsGroup extends StatelessWidget {
         DecoratedBox(
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(SoneRadius.panel),
-            border: Border.all(
-              color: SonePalette.border.withValues(alpha: 0.72),
-            ),
+            border: Border.all(color: SonePalette.cardBorder),
           ),
           child: SoneSurface(
             radius: SoneRadius.panel,
@@ -1821,4 +1824,122 @@ final class _AccentSwatchState extends State<_AccentSwatch> {
       ),
     );
   }
+}
+
+Future<void> _showSyncAndTransferSheet(
+  BuildContext context,
+  ShellController model,
+) async {
+  final l10n = AppLocalizations.of(context);
+  final compact = MediaQuery.sizeOf(context).width < 640;
+  final body = SingleChildScrollView(
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: EdgeInsets.fromLTRB(
+            SoneSpace.lg,
+            compact ? SoneSpace.xs : SoneSpace.lg,
+            SoneSpace.sm,
+            SoneSpace.sm,
+          ),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  l10n.syncAndTransferTitle,
+                  style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              if (!compact)
+                IconButton(
+                  onPressed: () => Navigator.of(context).pop(),
+                  icon: const Icon(Icons.close_rounded, size: 20),
+                ),
+            ],
+          ),
+        ),
+        const Divider(height: 1, color: SonePalette.border),
+        if (model.lanSync != null)
+          LanSyncSettingsSection(controller: model.lanSync!),
+        const Divider(height: 1, color: SonePalette.border),
+        Padding(
+          padding: const EdgeInsets.all(SoneSpace.lg),
+          child: Row(
+            children: [
+              Expanded(
+                child: OutlinedButton.icon(
+                  key: const ValueKey('settings-transfer-receive'),
+                  onPressed: () => showLibraryTransferDialog(
+                    context,
+                    receive: true,
+                    exportLibrary: model.exportLocalLibraryDelta,
+                    importLibrary: model.importLocalLibraryDelta,
+                  ),
+                  icon: const Icon(Icons.qr_code_rounded, size: 18),
+                  label: Text(
+                    l10n.transferReceiveTitle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ),
+              const SizedBox(width: SoneSpace.sm),
+              Expanded(
+                child: OutlinedButton.icon(
+                  key: const ValueKey('settings-transfer-send'),
+                  onPressed: () => showLibraryTransferDialog(
+                    context,
+                    receive: false,
+                    exportLibrary: model.exportLocalLibraryDelta,
+                    importLibrary: model.importLocalLibraryDelta,
+                  ),
+                  icon: Icon(
+                    defaultTargetPlatform == TargetPlatform.android
+                        ? Icons.qr_code_scanner_rounded
+                        : Icons.send_rounded,
+                    size: 18,
+                  ),
+                  label: Text(
+                    l10n.transferSendTitle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    ),
+  );
+
+  if (compact) {
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: SonePalette.surface,
+      isScrollControlled: true,
+      useSafeArea: true,
+      showDragHandle: true,
+      builder: (_) => FractionallySizedBox(heightFactor: 0.85, child: body),
+    );
+    return;
+  }
+  await showDialog<void>(
+    context: context,
+    builder: (_) => Dialog(
+      backgroundColor: SonePalette.surface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(SoneRadius.panel),
+        side: BorderSide(color: SonePalette.cardBorder),
+      ),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 540, maxHeight: 680),
+        child: body,
+      ),
+    ),
+  );
 }

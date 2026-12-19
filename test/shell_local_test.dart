@@ -61,8 +61,7 @@ void main() {
         await tester.pump(const Duration(milliseconds: 220));
         expect(tester.getRect(search), searchBefore);
         expect(tester.getRect(title), titleBefore);
-        final notice = find.text('Scanning…');
-        expect(tester.getCenter(notice).dy, tester.getCenter(title).dy);
+        expect(find.text('Scanning…'), findsNothing);
       } finally {
         gate.complete(
           const AudioMetadata(
@@ -138,7 +137,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Connect Telegram'), findsNothing);
       expect(find.text('Add folder'), findsNothing);
-      expect(find.byTooltip('Rescan local folders'), findsNothing);
+      expect(find.byTooltip('Rescan local folders'), findsOneWidget);
 
       // Selecting the local folder source scopes tracks to it.
       await tester.tap(find.text('Downloads'));
@@ -524,8 +523,8 @@ void main() {
       final rescanBtn = find.byTooltip('Rescan local folders');
       expect(rescanBtn, findsOneWidget);
       expect(
-        tester.getCenter(rescanBtn).dy,
-        tester.getCenter(find.text('My Music')).dy,
+        tester.getCenter(rescanBtn).dx,
+        greaterThan(tester.getCenter(find.text('My Music')).dx),
       );
 
       // Scrolling down floats the search field.
@@ -622,7 +621,7 @@ void main() {
         findsWidgets,
       );
       expect(find.byTooltip('Back'), findsNothing);
-      await tester.tap(find.text('Queue'));
+      await tester.tap(find.byTooltip('Queue'));
       await tester.pumpAndSettle();
       await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 40)),
@@ -1341,6 +1340,12 @@ void main() {
         expect(find.byIcon(Icons.share_outlined), findsOneWidget);
         await tester.tap(find.text('Share'));
         await tester.pumpAndSettle();
+        // When both LAN drop and system share are available, pick system share.
+        final systemShare = find.text('Share');
+        if (systemShare.evaluate().isNotEmpty) {
+          await tester.tap(systemShare.last);
+          await tester.pumpAndSettle();
+        }
         expect(desktopSharedPath, songFile.path);
         expect(
           find.text('Copied file “Daft Punk - Instant Crush.mp3” to clipboard'),
@@ -1353,6 +1358,12 @@ void main() {
         await tester.tap(androidMenuButton);
         await tester.pumpAndSettle();
         await tester.tap(find.text('Share'));
+        await tester.pumpAndSettle();
+        final androidSystemShare = find.text('Share');
+        if (androidSystemShare.evaluate().isNotEmpty) {
+          await tester.tap(androidSystemShare.last);
+          await tester.pumpAndSettle();
+        }
         await tester.pumpAndSettle();
         expect(androidSharedPath, songFile.path);
       } finally {
