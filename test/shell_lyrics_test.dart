@@ -352,6 +352,122 @@ void main() {
   );
 
   testWidgets(
+    'phone cube keeps tracking pointer across scroll switch and tab transition has no vertical jump',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final engine = _FakePlaybackEngine();
+      final playback = PlaybackController(engine);
+      const captureKey = ValueKey('cube-swipe-capture');
+      await tester.pumpWidget(
+        wrapSone(captureKey: captureKey, playback: playback, demo: true),
+      );
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.byType(MiniPlayer));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+
+      final stage = find.byKey(const ValueKey('phone-cube-stage'));
+      final slider = find.descendant(
+        of: find.byType(NowPlayingPage),
+        matching: find.byType(Slider),
+      );
+      final coverHeight = tester.getRect(stage).height;
+      final coverTop = tester.getRect(stage).top;
+      final coverSliderY = tester.getCenter(slider).dy;
+
+      // Tab transition must not swap the scroll wrapper or shift the stage.
+      await tester.tap(find.byKey(const ValueKey('phone-lyrics-tab')));
+      await tester.pump();
+      var previousHeight = tester.getRect(stage).height;
+      var previousSliderY = tester.getCenter(slider).dy;
+      for (var i = 0; i < 14; i++) {
+        await tester.pump(const Duration(milliseconds: 30));
+        final rect = tester.getRect(stage);
+        final sliderY = tester.getCenter(slider).dy;
+        expect(
+          (rect.top - coverTop).abs(),
+          lessThan(1.5),
+          reason: 'stage jumped at tab step $i',
+        );
+        expect(
+          rect.height,
+          greaterThanOrEqualTo(previousHeight - 0.01),
+          reason: 'stage height reversed at tab step $i',
+        );
+        expect(
+          rect.height - previousHeight,
+          lessThan(45),
+          reason: 'stage height jumped at tab step $i',
+        );
+        expect(
+          sliderY,
+          greaterThanOrEqualTo(previousSliderY - 0.01),
+          reason: 'seek bar reversed at tab step $i',
+        );
+        expect(
+          sliderY - previousSliderY,
+          lessThan(45),
+          reason: 'seek bar jumped at tab step $i',
+        );
+        previousHeight = rect.height;
+        previousSliderY = sliderY;
+      }
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.byType(LyricsView), findsOneWidget);
+      final lyricsHeight = tester.getRect(stage).height;
+      expect(lyricsHeight, greaterThan(coverHeight + 80));
+      expect(tester.getCenter(slider).dy, greaterThan(coverSliderY + 80));
+
+      // Drag frame by frame from lyrics back to cover. Every move must update
+      // the cube; replacing the scroll subtree mid-gesture freezes the phase.
+      final gesture = await tester.startGesture(tester.getCenter(stage));
+      await gesture.moveBy(const Offset(12, 0));
+      await tester.pump();
+      var lastHeight = tester.getRect(stage).height;
+      var startedDropping = false;
+      for (var i = 0; i < 26; i++) {
+        await gesture.moveBy(const Offset(9, 0));
+        await tester.pump();
+        final rect = tester.getRect(stage);
+        expect(
+          (rect.top - coverTop).abs(),
+          lessThan(1.5),
+          reason: 'stage jumped at drag step $i',
+        );
+        if (rect.height < lastHeight - 0.1) {
+          startedDropping = true;
+        } else if (startedDropping) {
+          fail(
+            'cube froze mid-swipe at step $i: '
+            '${rect.height.toStringAsFixed(1)} after '
+            '${lastHeight.toStringAsFixed(1)}',
+          );
+        }
+        lastHeight = rect.height;
+      }
+      expect(startedDropping, isTrue);
+      expect(lastHeight, lessThan(coverHeight + 80));
+      expect(lastHeight, greaterThan(coverHeight + 10));
+
+      await gesture.up();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.byKey(const ValueKey('phone-eq-button')), findsOneWidget);
+      expect(find.byType(LyricsView), findsNothing);
+      expect(tester.getRect(stage).height, closeTo(coverHeight, 0.5));
+      expect(tester.getCenter(slider).dy, closeTo(coverSliderY, 0.5));
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+    },
+  );
+
+  testWidgets(
     'local library loads plain lyrics from LRCLIB and respects Settings toggle',
     (tester) async {
       tester.binding.platformDispatcher.localeTestValue = const Locale('ru');

@@ -558,6 +558,7 @@ mixin _ArtworkResolutionMixin<T extends StatefulWidget> on State<T> {
   Uint8List? _bytes;
   String? _loadedKey;
   bool _resolving = false;
+  bool _resolvingRemote = false;
   _ArtworkRequest? _request;
   _CancelToken? _remoteToken;
   RemoteArtworkResolver? _resolver;
@@ -622,6 +623,7 @@ mixin _ArtworkResolutionMixin<T extends StatefulWidget> on State<T> {
     _bytes = null;
     _loadedKey = null;
     _resolving = false;
+    _resolvingRemote = false;
     final path = _targetLocalPath;
     if (path != null) {
       final cached = _ArtworkCache.peek(path);
@@ -722,6 +724,7 @@ mixin _ArtworkResolutionMixin<T extends StatefulWidget> on State<T> {
           );
     if (resolver == null || remoteKey == null) {
       _resolving = false;
+      _resolvingRemote = false;
       if (notify) _onArtworkResolved();
       return;
     }
@@ -729,6 +732,7 @@ mixin _ArtworkResolutionMixin<T extends StatefulWidget> on State<T> {
     final cached = _ArtworkCache.peek(fullKey);
     if (cached.hit && cached.bytes != null) {
       _resolving = false;
+      _resolvingRemote = false;
       if (notify) {
         setState(() {
           _bytes = cached.bytes;
@@ -742,8 +746,10 @@ mixin _ArtworkResolutionMixin<T extends StatefulWidget> on State<T> {
       return;
     }
     _resolving = true;
+    _resolvingRemote = true;
     final token = _CancelToken();
     _remoteToken = token;
+    if (notify) _onArtworkResolved();
     unawaited(_awaitRemoteLookup(fullKey, resolver, epoch, token));
   }
 
@@ -762,6 +768,7 @@ mixin _ArtworkResolutionMixin<T extends StatefulWidget> on State<T> {
     );
     if (!mounted || token.cancelled || epoch != _artworkEpoch) return;
     _resolving = false;
+    _resolvingRemote = false;
     if (bytes != null) {
       _ArtworkCache.store(fullKey, bytes);
       setState(() {
@@ -840,14 +847,22 @@ final class _TrackArtworkState extends State<TrackArtwork>
     });
   }
 
+  static Widget _expandingLayoutBuilder(
+    Widget? currentChild,
+    List<Widget> previousChildren,
+  ) => Stack(
+    fit: StackFit.expand,
+    alignment: Alignment.center,
+    children: [...previousChildren, ?currentChild],
+  );
+
   @override
   Widget build(BuildContext context) {
     final animate =
         widget.crossfade && !MediaQuery.disableAnimationsOf(context);
-    final placeholder = CustomPaint(
-      key: animate ? ValueKey(widget.artwork) : null,
-      painter: _CoverPainter(widget.artwork),
-      child: const SizedBox.expand(),
+    final placeholder = SizedBox.expand(
+      key: animate ? ValueKey('placeholder:${widget.artwork}') : null,
+      child: CustomPaint(painter: _CoverPainter(widget.artwork)),
     );
     final bytes = _bytes;
     final cacheKey = _loadedKey;
@@ -858,37 +873,48 @@ final class _TrackArtworkState extends State<TrackArtwork>
       final cacheWidth = edge == null ? 512 : math.max(1, (edge * dpr).round());
       final provider = _ArtworkCache.providerFor(cacheKey, bytes, cacheWidth);
       final fallback = _ArtworkCache.fallbackProviderFor(cacheKey, cacheWidth);
-      visual = Image(
-        key: animate ? ValueKey(provider) : null,
-        image: provider,
-        fit: BoxFit.cover,
-        gaplessPlayback: !widget.crossfade,
-        filterQuality: FilterQuality.medium,
-        frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
-          if (wasSynchronouslyLoaded) return child;
-          final Widget shown;
-          if (frame != null) {
-            shown = child;
-          } else if (fallback != null) {
-            shown = Image(
-              image: fallback,
-              fit: BoxFit.cover,
-              filterQuality: FilterQuality.medium,
-              frameBuilder: (_, innerChild, innerFrame, innerSync) =>
-                  innerSync || innerFrame != null ? innerChild : placeholder,
+      visual = SizedBox.expand(
+        key: animate ? ValueKey('image:$cacheKey:$cacheWidth') : null,
+        child: Image(
+          image: provider,
+          width: double.infinity,
+          height: double.infinity,
+          fit: BoxFit.cover,
+          gaplessPlayback: !widget.crossfade,
+          filterQuality: FilterQuality.medium,
+          frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
+            if (wasSynchronouslyLoaded) return child;
+            final underlay = fallback != null
+                ? Image(
+                    image: fallback,
+                    width: double.infinity,
+                    height: double.infinity,
+                    fit: BoxFit.cover,
+                    filterQuality: FilterQuality.medium,
+                    frameBuilder: (_, innerChild, innerFrame, innerSync) =>
+                        innerSync || innerFrame != null
+                        ? innerChild
+                        : placeholder,
+                    errorBuilder: (context, error, stackTrace) => placeholder,
+                  )
+                : placeholder;
+            if (!animate) {
+              return frame != null ? child : underlay;
+            }
+            return Stack(
+              fit: StackFit.expand,
+              children: [
+                underlay,
+                AnimatedOpacity(
+                  opacity: frame != null ? 1.0 : 0.0,
+                  duration: _crossfadeDuration,
+                  child: child,
+                ),
+              ],
             );
-          } else {
-            shown = placeholder;
-          }
-          if (!animate) return shown;
-          // A slow decode can outlast the cover change. Fade its first frame
-          // in as well, rather than abruptly replacing the preview.
-          return AnimatedSwitcher(
-            duration: _crossfadeDuration,
-            child: KeyedSubtree(key: ValueKey(frame != null), child: shown),
-          );
-        },
-        errorBuilder: (context, error, stackTrace) => placeholder,
+          },
+          errorBuilder: (context, error, stackTrace) => placeholder,
+        ),
       );
     } else {
       visual = placeholder;
@@ -899,7 +925,11 @@ final class _TrackArtworkState extends State<TrackArtwork>
         child: ClipRRect(
           borderRadius: BorderRadius.circular(widget.radius),
           child: animate
-              ? AnimatedSwitcher(duration: _crossfadeDuration, child: visual)
+              ? AnimatedSwitcher(
+                  duration: _crossfadeDuration,
+                  layoutBuilder: _expandingLayoutBuilder,
+                  child: visual,
+                )
               : visual,
         ),
       ),
@@ -1149,7 +1179,10 @@ final class _SoneAmbientBackdropState extends State<SoneAmbientBackdrop>
   bool get _targetPriority => false;
 
   @override
-  void _onArtworkResolved() => _syncTransition();
+  void _onArtworkResolved() {
+    if (!mounted) return;
+    setState(_syncTransition);
+  }
 
   @override
   void didChangeDependencies() {
@@ -1237,7 +1270,7 @@ final class _SoneAmbientBackdropState extends State<SoneAmbientBackdrop>
       );
       return (key: null, image: null, pending: true);
     }
-    if (_resolving) {
+    if (_resolving && !_resolvingRemote) {
       return (key: null, image: null, pending: true);
     }
     if (widget.demo && widget.artwork != null) {
@@ -1313,7 +1346,25 @@ final class _SoneAmbientBackdropState extends State<SoneAmbientBackdrop>
       return;
     }
 
-    if (_progress.isAnimating &&
+    if (key != null && key == _outgoingKey) {
+      // Reverse smoothly from the outgoing layer's current opacity rather than
+      // discarding it (which dips through 0 on A -> null -> A) or pushing the
+      // intermediate layer to full opacity (which flashes B on A -> B -> A).
+      final targetIncomingOpacity = _outgoingOpacity.value.clamp(0.0, 1.0);
+      final prevCurrentKey = _currentKey;
+      final prevCurrentImage = _currentImage;
+      _currentKey = key;
+      _currentImage = image ?? _outgoingImage;
+      if (image != null) _outgoingImage?.dispose();
+      _outgoingKey = prevCurrentKey;
+      _outgoingImage = prevCurrentImage;
+      final resumedFrom = _progressForCurveValue(
+        _incomingOpacity.curve,
+        targetIncomingOpacity,
+      );
+      unawaited(_progress.forward(from: resumedFrom));
+      return;
+    } else if (_progress.isAnimating &&
         _progress.value < 0.5 &&
         _outgoingImage != null) {
       // If interrupted early, keep the dominant outgoing layer rather than
@@ -1332,6 +1383,22 @@ final class _SoneAmbientBackdropState extends State<SoneAmbientBackdrop>
       return;
     }
     unawaited(_progress.forward(from: 0.0));
+  }
+
+  static double _progressForCurveValue(Curve curve, double target) {
+    if (target <= 0.0) return 0.0;
+    if (target >= 1.0) return 1.0;
+    var low = 0.0;
+    var high = 1.0;
+    for (var i = 0; i < 20; i++) {
+      final mid = (low + high) * 0.5;
+      if (curve.transform(mid) < target) {
+        low = mid;
+      } else {
+        high = mid;
+      }
+    }
+    return (low + high) * 0.5;
   }
 
   static Widget _buildLayer(String key, ui.Image image) => KeyedSubtree(

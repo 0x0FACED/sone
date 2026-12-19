@@ -21,6 +21,7 @@ abstract final class SonePalette {
   static final artworkOverlay = background.withValues(alpha: 0.76);
   static final controlFocus = accent.withValues(alpha: 0.20);
   static final pressedRow = foreground.withValues(alpha: 0.08);
+  static final cardBorder = border.withValues(alpha: 0.72);
 
   /// Active accent palette from the ambient theme, falling back to [accent].
   static SoneAccentPalette of(BuildContext context) =>
@@ -113,7 +114,7 @@ abstract final class SoneSpace {
 }
 
 abstract final class SoneRadius {
-  static const double panel = 12, artwork = 6, control = 8;
+  static const double panel = 12, artwork = 6, control = 8, pill = 999;
 }
 
 abstract final class SoneType {

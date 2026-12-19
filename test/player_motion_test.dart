@@ -1,10 +1,13 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sone/l10n/generated/app_localizations.dart';
 import 'package:sone/src/library.dart';
+import 'package:sone/src/local/local_library.dart';
 import 'package:sone/src/playback.dart';
 import 'package:sone/src/shell/artwork.dart';
 import 'package:sone/src/shell/demo_audio.dart';
@@ -791,6 +794,300 @@ void main() {
     unawaited(playback.dispose());
     await tester.pump();
   });
+
+  testWidgets(
+    'SoneAmbientBackdrop fades out immediately and monotonically on async remote miss',
+    (tester) async {
+      _usePhoneSize(tester);
+      final pngBytes = base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAwAAAAMCAIAAADZF8uwAAABmklEQVQY0wXBy47SUBgA4P9cei8gKZcOGY3E0Yw6a5fO3qVb'
+        'X8A3c+UbmGiMGyeROBoGhIIBpnJpej8tnF79PvQlHV8rmuso+s6XFDy9yMJfdrvXfWZeAuTsYLNWSd6+u5pA1J8wq3B0Xqxu'
+        'fopR+ScNGy7jfPYtLImcUf9DEryxt/6oIi/H1voVk6JcTMzF104Na5Mfp1slwO3L5ug2nAvqnkaacY4Fzk+ERAZL1urB1nC'
+        'gLypa3Me8WZ+lQzd1vxdW7tGVJlP5UWkJf6umIZKsjUhlPF+6pXSzKT7hze/yozTfm/Fny7IvMrufH8tTP7olL15f4ya2'
+        'VjGgE35K4HEtOVupltieNUSn4cw8lNHkNF4STO3zXZSXND3CJPV0Ac06g16ww/Oh8KTw0PuHMCLGSCwUsd/dVH4o5FBImp'
+        'SJMTeHQldTzH/0MDB9EZFAj+VAhSsftgCUJcoAMsO+r9oieD3SaZV3P3yuqkoQB8SGRBNhUQLS6+yAmLeMaRQgHT8wqnAF'
+        'tQCgQYsBKoDLcIaAH6nWknCYTP8Dyqje6s5/+nMAAAAASUVORK5CYII=',
+      );
+      final completerB = Completer<Uint8List?>();
+      final resolver = _FakeArtworkResolver((title) {
+        if (title == 'Track A') return Future.value(pngBytes);
+        return completerB.future;
+      });
+
+      final current = ValueNotifier<({String title, int artwork})>((
+        title: 'Track A',
+        artwork: 1,
+      ));
+      addTearDown(current.dispose);
+
+      await tester.pumpWidget(
+        _app(
+          TrackArtworkScope(
+            notifier: resolver,
+            child: ValueListenableBuilder<({String title, int artwork})>(
+              valueListenable: current,
+              builder: (_, item, _) => SizedBox.expand(
+                child: SoneAmbientBackdrop(
+                  placement: AmbientBackdropPlacement.mainScreen,
+                  demo: false,
+                  artwork: item.artwork,
+                  title: item.title,
+                  artist: 'Artist',
+                  album: '',
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+
+      final initialFades = tester.widgetList<FadeTransition>(
+        find.descendant(
+          of: find.byType(SoneAmbientBackdrop),
+          matching: find.byType(FadeTransition),
+        ),
+      );
+      expect(initialFades, hasLength(1));
+      expect(initialFades.single.opacity.value, 1.0);
+
+      // Switch to Track B while remote lookup is still pending.
+      // Old backdrop must start fading out immediately, NOT stay at 1.0.
+      current.value = (title: 'Track B', artwork: 2);
+      await tester.pump();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 120));
+      final midOpacity = tester
+          .widgetList<FadeTransition>(
+            find.descendant(
+              of: find.byType(SoneAmbientBackdrop),
+              matching: find.byType(FadeTransition),
+            ),
+          )
+          .single
+          .opacity
+          .value;
+      expect(midOpacity, lessThan(0.9));
+      expect(midOpacity, greaterThan(0.0));
+
+      // Resolving Track B with null must NOT reverse opacity back up toward 1.0.
+      completerB.complete(null);
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 120));
+      final afterMissFades = tester.widgetList<FadeTransition>(
+        find.descendant(
+          of: find.byType(SoneAmbientBackdrop),
+          matching: find.byType(FadeTransition),
+        ),
+      );
+      if (afterMissFades.isNotEmpty) {
+        expect(afterMissFades.single.opacity.value, lessThan(midOpacity));
+      }
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(
+        find.descendant(
+          of: find.byType(SoneAmbientBackdrop),
+          matching: find.byType(RawImage),
+        ),
+        findsNothing,
+      );
+    },
+  );
+
+  testWidgets(
+    'TrackArtwork fills 300dp slot even when only 40dp thumbnail fallback is cached',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 1280);
+      tester.view.devicePixelRatio = 3.25;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final pngBytes = base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAwAAAAMCAIAAADZF8uwAAABmklEQVQY0wXBy47SUBgA4P9cei8gKZcOGY3E0Yw6a5fO3qVb'
+        'X8A3c+UbmGiMGyeROBoGhIIBpnJpej8tnF79PvQlHV8rmuso+s6XFDy9yMJfdrvXfWZeAuTsYLNWSd6+u5pA1J8wq3B0Xqxu'
+        'fopR+ScNGy7jfPYtLImcUf9DEryxt/6oIi/H1voVk6JcTMzF104Na5Mfp1slwO3L5ug2nAvqnkaacY4Fzk+ERAZL1urB1nC'
+        'gLypa3Me8WZ+lQzd1vxdW7tGVJlP5UWkJf6umIZKsjUhlPF+6pXSzKT7hze/yozTfm/Fny7IvMrufH8tTP7olL15f4ya2'
+        'VjGgE35K4HEtOVupltieNUSn4cw8lNHkNF4STO3zXZSXND3CJPV0Ac06g16ww/Oh8KTw0PuHMCLGSCwUsd/dVH4o5FBImp'
+        'SJMTeHQldTzH/0MDB9EZFAj+VAhSsftgCUJcoAMsO+r9oieD3SaZV3P3yuqkoQB8SGRBNhUQLS6+yAmLeMaRQgHT8wqnAF'
+        'tQCgQYsBKoDLcIaAH6nWknCYTP8Dyqje6s5/+nMAAAAASUVORK5CYII=',
+      );
+      final resolver = _FakeArtworkResolver((_) => Future.value(pngBytes));
+
+      final sizeNotifier = ValueNotifier<double>(40);
+      addTearDown(sizeNotifier.dispose);
+
+      // First render a 40dp list thumbnail so the 130px provider is cached.
+      await tester.pumpWidget(
+        _app(
+          TrackArtworkScope(
+            notifier: resolver,
+            child: ValueListenableBuilder<double>(
+              valueListenable: sizeNotifier,
+              builder: (_, edge, _) => Center(
+                child: TrackArtwork(
+                  artwork: 1,
+                  title: 'Thumb Fill',
+                  artist: 'Artist',
+                  album: 'Album',
+                  size: edge,
+                  crossfade: edge > 40,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      // Now mount a 300dp player cover using the same key while hi-res decodes.
+      sizeNotifier.value = 300;
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      final images = find.descendant(
+        of: find.byType(TrackArtwork),
+        matching: find.byType(Image),
+      );
+      expect(images, findsWidgets);
+      for (final element in images.evaluate()) {
+        final box = element.renderObject as RenderBox;
+        expect(box.size, const Size.square(300));
+      }
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+    },
+  );
+
+  testWidgets(
+    'SoneAmbientBackdrop reverses smoothly without dip or flash on fast A -> null -> A and A -> B -> A',
+    (tester) async {
+      _usePhoneSize(tester);
+      final artwork = ValueNotifier<int?>(1);
+      addTearDown(artwork.dispose);
+
+      await tester.pumpWidget(
+        _app(
+          ValueListenableBuilder<int?>(
+            valueListenable: artwork,
+            builder: (_, art, _) => SizedBox.expand(
+              child: SoneAmbientBackdrop(
+                placement: AmbientBackdropPlacement.mainScreen,
+                demo: true,
+                artwork: art,
+                title: art == null ? 'Blank' : 'Track $art',
+                artist: 'Artist',
+                album: '',
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      List<double> backdropOpacities() => tester
+          .widgetList<FadeTransition>(
+            find.descendant(
+              of: find.byType(SoneAmbientBackdrop),
+              matching: find.byType(FadeTransition),
+            ),
+          )
+          .map((fade) => fade.opacity.value)
+          .toList(growable: false);
+
+      expect(backdropOpacities(), [1.0]);
+
+      // A -> null, advance halfway, then return to A: opacity must not drop to 0.
+      artwork.value = null;
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 120));
+      final fadeOutMid = backdropOpacities().single;
+      expect(fadeOutMid, inExclusiveRange(0.2, 0.99));
+
+      artwork.value = 1;
+      await tester.pump();
+      final immediateReturn = backdropOpacities().single;
+      expect(immediateReturn, closeTo(fadeOutMid, 0.005));
+      await tester.pump(const Duration(milliseconds: 40));
+      expect(backdropOpacities().single, greaterThan(immediateReturn));
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(backdropOpacities(), [1.0]);
+
+      // A -> B, advance halfway, then return to A: outgoing B must not flash to 1.0
+      // and incoming A must not drop to 0.0.
+      artwork.value = 2;
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 120));
+      final crossMid = backdropOpacities();
+      expect(crossMid, hasLength(2));
+      final aBeforeReturn = crossMid[0];
+      final bBeforeReturn = crossMid[1];
+      expect(aBeforeReturn, inExclusiveRange(0.2, 0.99));
+      expect(bBeforeReturn, inExclusiveRange(0.01, 0.8));
+
+      artwork.value = 1;
+      await tester.pump();
+      final afterReturn = backdropOpacities();
+      expect(afterReturn, hasLength(2));
+      // Outgoing is now B, incoming is now A.
+      expect(afterReturn[0], closeTo(bBeforeReturn, 0.005));
+      expect(afterReturn[1], closeTo(aBeforeReturn, 0.005));
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(backdropOpacities(), [1.0]);
+    },
+  );
+}
+
+final class _FakeArtworkResolver extends ChangeNotifier
+    implements RemoteArtworkResolver {
+  _FakeArtworkResolver(this._loader);
+
+  final Future<Uint8List?> Function(String title) _loader;
+
+  @override
+  int get artworkRevision => 0;
+
+  @override
+  bool get remoteArtworkEnabled => true;
+
+  @override
+  bool hasCustomArtwork(String path) => false;
+
+  @override
+  bool isKnownNoEmbedded(String path) => false;
+
+  @override
+  void markEmbeddedResult(String path, {required bool hasEmbedded}) {}
+
+  @override
+  Future<Uint8List?> readCachedRemoteArtwork({
+    required String title,
+    required String artist,
+    required String album,
+  }) async => null;
+
+  @override
+  Future<Uint8List?> readCustomArtwork(String path) async => null;
+
+  @override
+  Future<Uint8List?> resolveRemoteArtwork({
+    required String title,
+    required String artist,
+    required String album,
+    bool priority = false,
+    bool Function()? isCancelled,
+  }) => _loader(title);
 }
 
 void _usePhoneSize(WidgetTester tester) {
