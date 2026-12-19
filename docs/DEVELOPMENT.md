@@ -59,8 +59,10 @@ flutter build linux --release --target lib/linux_spike.dart
 транспорт `MethodChannel` и ждёт публикации состояния. Доставку с
 физической клавиатуры проверяй отдельно в macOS.
 
-Без GTK терминальный сценарий запускается командой `dart run lib/linux_spike.dart`.
-Для проверки аудио без аккаунта выполни `dart run lib/linux_spike.dart --local FIRST SECOND`,
+Без GTK терминальный сценарий запускается из собранного бинарника
+`./build/linux/x64/release/bundle/sone` (после сборки с `--target lib/linux_spike.dart`).
+Для проверки аудио без аккаунта выполни
+`./build/linux/x64/release/bundle/sone --local FIRST SECOND`,
 передав пути к двум локальным аудиофайлам. Не запускай диагностику одновременно
 с плеером в одной сессии D-Bus: они используют одно имя MPRIS `sone`.
 
