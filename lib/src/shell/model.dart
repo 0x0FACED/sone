@@ -13,6 +13,7 @@ import '../lyrics.dart';
 import '../network_proxy.dart';
 import '../playback.dart';
 import '../session/session.dart';
+import '../transfer/lan_sync_controller.dart';
 import 'demo_audio.dart';
 
 export '../playback.dart' show RepeatMode;
@@ -97,6 +98,7 @@ final class ShellController extends ChangeNotifier {
   ShellController({
     required PlaybackController playback,
     LocalLibraryController? localLibrary,
+    LanSyncController? lanSync,
     LyricsResolver? lyricsResolver,
     MusicSession? session,
     this.demo = false,
@@ -115,6 +117,7 @@ final class ShellController extends ChangeNotifier {
     onShareFile,
   }) : _playback = playback,
        _localLibrary = localLibrary,
+       _lanSync = lanSync,
        _lyricsResolver = lyricsResolver ?? localLibrary,
        _session = session,
        _ambientArtworkOverride = ambientArtworkOverride,
@@ -165,12 +168,14 @@ final class ShellController extends ChangeNotifier {
     _readPlayback(playback.state, initial: true);
     _playbackChanges = playback.changes.listen(_readPlayback);
     _localLibrary?.addListener(_onLibraryChanged);
+    _localLibrary?.addFilesDeletedListener(_onLocalFilesDeleted);
     _lyricsResolver?.addListener(_onLyricsConfigChanged);
     _session?.addListener(_onLibraryChanged);
   }
 
   final PlaybackController _playback;
   final LocalLibraryController? _localLibrary;
+  final LanSyncController? _lanSync;
   final LyricsResolver? _lyricsResolver;
   final MusicSession? _session;
   final AmbientArtworkPrefs? _ambientArtworkOverride;
@@ -187,6 +192,7 @@ final class ShellController extends ChangeNotifier {
   })?
   _onShareFile;
   final bool demo;
+  LanSyncController? get lanSync => _lanSync;
   late final StreamSubscription<PlaybackSnapshot> _playbackChanges;
   PlaybackSnapshot _state;
   bool _disposed = false;
@@ -228,6 +234,12 @@ final class ShellController extends ChangeNotifier {
   final accent = ValueNotifier<AccentPrefs>(const AccentPrefs());
   final crossfade = ValueNotifier<CrossfadePrefs>(const CrossfadePrefs());
   final equalizer = ValueNotifier<EqualizerPrefs>(EqualizerPrefs());
+  final sleepTimerRemaining = ValueNotifier<Duration?>(null);
+  final sleepTimerEndOfTrack = ValueNotifier<bool>(false);
+  Timer? _sleepTimer;
+  DateTime? _sleepDeadline;
+  bool get hasSleepTimer =>
+      sleepTimerRemaining.value != null || sleepTimerEndOfTrack.value;
   final networkProxy = ValueNotifier<NetworkProxyPrefs>(
     const NetworkProxyPrefs(),
   );
@@ -1002,6 +1014,60 @@ final class ShellController extends ChangeNotifier {
 
   void togglePlayback() => _run(_playback.toggle());
 
+  void setSleepTimer(Duration duration) {
+    if (_disposed || duration <= Duration.zero) {
+      cancelSleepTimer();
+      return;
+    }
+    _sleepTimer?.cancel();
+    _playback.setStopAfterCurrentTrack(false);
+    sleepTimerEndOfTrack.value = false;
+    _sleepDeadline = DateTime.now().add(duration);
+    sleepTimerRemaining.value = duration;
+    _sleepTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      final deadline = _sleepDeadline;
+      if (_disposed || deadline == null) {
+        cancelSleepTimer();
+        return;
+      }
+      final remaining = deadline.difference(DateTime.now());
+      if (remaining <= Duration.zero) {
+        _triggerSleepPause();
+      } else {
+        sleepTimerRemaining.value = remaining;
+      }
+    });
+    notifyListeners();
+  }
+
+  void setSleepTimerEndOfTrack() {
+    if (_disposed) return;
+    _sleepTimer?.cancel();
+    _sleepTimer = null;
+    _sleepDeadline = null;
+    sleepTimerRemaining.value = null;
+    _playback.setStopAfterCurrentTrack(true);
+    sleepTimerEndOfTrack.value = _playback.stopAfterCurrentTrack;
+    notifyListeners();
+  }
+
+  void cancelSleepTimer() {
+    _sleepTimer?.cancel();
+    _sleepTimer = null;
+    _sleepDeadline = null;
+    sleepTimerRemaining.value = null;
+    _playback.setStopAfterCurrentTrack(false);
+    sleepTimerEndOfTrack.value = false;
+    if (!_disposed) notifyListeners();
+  }
+
+  void _triggerSleepPause() {
+    cancelSleepTimer();
+    if (!_disposed) {
+      _run(_playback.pause());
+    }
+  }
+
   void dismissMiniPlayer() {
     if (!miniPlayerVisible) return;
     _miniPlayerDismissed = true;
@@ -1205,6 +1271,16 @@ final class ShellController extends ChangeNotifier {
     }
   }
 
+  void _onLocalFilesDeleted(Set<String> deletedPaths) {
+    if (_disposed || deletedPaths.isEmpty) return;
+    _run(
+      _playback.removeTracksWhere(
+        (track) =>
+            track.localPath != null && deletedPaths.contains(track.localPath),
+      ),
+    );
+  }
+
   void _onLibraryChanged() => _rebuildLibrary(notify: true);
 
   void _rebuildLibrary({required bool notify}) {
@@ -1406,6 +1482,7 @@ final class ShellController extends ChangeNotifier {
       _selectedId = _current?.id;
       _resolveCurrentLyrics();
     }
+    sleepTimerEndOfTrack.value = state.stopAfterCurrentTrack;
     if (track != null &&
         track.localPath != null &&
         track.duration <= Duration.zero &&
@@ -1428,6 +1505,7 @@ final class ShellController extends ChangeNotifier {
         before.canSeek != state.canSeek ||
         before.canNext != state.canNext ||
         before.canPrevious != state.canPrevious ||
+        before.stopAfterCurrentTrack != state.stopAfterCurrentTrack ||
         before.isLoading != state.isLoading ||
         before.error != state.error) {
       notifyListeners();
@@ -1484,9 +1562,13 @@ final class ShellController extends ChangeNotifier {
       }
     }
     _localLibrary?.removeListener(_onLibraryChanged);
+    _localLibrary?.removeFilesDeletedListener(_onLocalFilesDeleted);
     _lyricsResolver?.removeListener(_onLyricsConfigChanged);
     _session?.removeListener(_onLibraryChanged);
     _playbackChanges.cancel().ignore();
+    _sleepTimer?.cancel();
+    sleepTimerRemaining.dispose();
+    sleepTimerEndOfTrack.dispose();
     position.dispose();
     localeOverride.dispose();
     uiScale.dispose();

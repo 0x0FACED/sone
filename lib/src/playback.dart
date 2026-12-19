@@ -38,6 +38,7 @@ final class PlaybackSnapshot {
     this.canNext = false,
     this.canPrevious = false,
     this.canSeek = false,
+    this.stopAfterCurrentTrack = false,
     this.error,
   });
 
@@ -53,6 +54,7 @@ final class PlaybackSnapshot {
   final bool canNext;
   final bool canPrevious;
   final bool canSeek;
+  final bool stopAfterCurrentTrack;
   final PlaybackException? error;
 
   bool get canPlay => track != null;
@@ -201,6 +203,15 @@ final class PlaybackController {
   static const _minCrossfadeRemaining = Duration(milliseconds: 250);
 
   Duration get crossfadeDuration => _crossfadeDuration;
+  bool get stopAfterCurrentTrack => _state.stopAfterCurrentTrack;
+
+  void setStopAfterCurrentTrack(bool enabled) {
+    if (_disposed || enabled == _state.stopAfterCurrentTrack) return;
+    if (enabled) {
+      _cancelCrossfadePrep(cancelActiveFade: true);
+    }
+    _publish(stopAfterCurrentTrack: enabled);
+  }
 
   void setCrossfade(Duration duration) {
     if (_disposed) return;
@@ -239,6 +250,7 @@ final class PlaybackController {
       queue.isEmpty ? -1 : index,
       play ? PlaybackStatus.playing : PlaybackStatus.paused,
       queueChanged: true,
+      clearStopAfterCurrentTrack: true,
     );
   }
 
@@ -258,7 +270,12 @@ final class PlaybackController {
     if (_disposed) return;
     RangeError.checkValidIndex(index, queue);
     _queue = List.of(queue);
-    final restoring = _select(index, PlaybackStatus.paused, queueChanged: true);
+    final restoring = _select(
+      index,
+      PlaybackStatus.paused,
+      queueChanged: true,
+      clearStopAfterCurrentTrack: true,
+    );
     final session = _session;
     await restoring;
     if (_isCurrent(session) &&
@@ -339,13 +356,18 @@ final class PlaybackController {
         count == 0 ? -1 : 0,
         PlaybackStatus.stopped,
         queueChanged: true,
+        clearStopAfterCurrentTrack: true,
       );
     }
   }
 
   Future<void> playUpcoming(int index) async {
     if (_isUpcoming(index)) {
-      await _select(_index + 1 + index, PlaybackStatus.playing);
+      await _select(
+        _index + 1 + index,
+        PlaybackStatus.playing,
+        clearStopAfterCurrentTrack: true,
+      );
     }
   }
 
@@ -466,10 +488,13 @@ final class PlaybackController {
 
   Future<void> toggle() => _intent == PlaybackStatus.playing ? pause() : play();
 
-  Future<void> stop() => _select(_index, PlaybackStatus.stopped);
+  Future<void> stop() =>
+      _select(_index, PlaybackStatus.stopped, clearStopAfterCurrentTrack: true);
 
   Future<void> next() async {
-    if (state.canNext) await _select(_nextIndex, _intent);
+    if (state.canNext) {
+      await _select(_nextIndex, _intent, clearStopAfterCurrentTrack: true);
+    }
   }
 
   Future<void> previous({bool restartCurrent = false}) async {
@@ -479,7 +504,9 @@ final class PlaybackController {
       await seek(Duration.zero);
       return;
     }
-    if (state.canPrevious) await _select(_index - 1, _intent);
+    if (state.canPrevious) {
+      await _select(_index - 1, _intent, clearStopAfterCurrentTrack: true);
+    }
   }
 
   int get _nextIndex => _index + 1 < _queue.length ? _index + 1 : 0;
@@ -551,6 +578,7 @@ final class PlaybackController {
     int index,
     PlaybackStatus intent, {
     bool queueChanged = false,
+    bool clearStopAfterCurrentTrack = false,
   }) {
     if (_disposed) return Future<void>.value();
     final session = _invalidate();
@@ -569,6 +597,7 @@ final class PlaybackController {
       upcoming: queueChanged ? _upcoming() : null,
       isLoading: loading,
       canSeek: false,
+      stopAfterCurrentTrack: clearStopAfterCurrentTrack ? false : null,
     );
 
     final stopped = _serialize(() async {
@@ -749,6 +778,7 @@ final class PlaybackController {
   }
 
   bool get _canAutoAdvance =>
+      !_state.stopAfterCurrentTrack &&
       (_advanceOnEnd || state.repeat == RepeatMode.all) &&
       state.canNext &&
       state.repeat != RepeatMode.one;
@@ -1004,6 +1034,15 @@ final class PlaybackController {
           clearError: true,
         );
       case AudioEnded():
+        if (_state.stopAfterCurrentTrack) {
+          _finish(
+            position: state.duration > Duration.zero
+                ? state.duration
+                : state.position,
+            clearStopAfterCurrentTrack: true,
+          );
+          return;
+        }
         if (_intent == PlaybackStatus.playing) {
           final repeat = state.repeat;
           if (repeat == RepeatMode.one) {
@@ -1029,6 +1068,7 @@ final class PlaybackController {
     PlaybackException? error,
     Duration? position,
     bool unload = true,
+    bool clearStopAfterCurrentTrack = false,
   }) {
     final session = _invalidate();
     _intent = PlaybackStatus.stopped;
@@ -1037,6 +1077,7 @@ final class PlaybackController {
       position: position ?? Duration.zero,
       isLoading: false,
       canSeek: false,
+      stopAfterCurrentTrack: clearStopAfterCurrentTrack ? false : null,
       error: error,
     );
     if (!unload && !_hasFocus) return;
@@ -1090,6 +1131,7 @@ final class PlaybackController {
     RepeatMode? repeat,
     bool? isLoading,
     bool? canSeek,
+    bool? stopAfterCurrentTrack,
     PlaybackException? error,
     bool clearError = false,
   }) {
@@ -1103,6 +1145,7 @@ final class PlaybackController {
     position = _bound(position ?? previous.position, duration);
     volume ??= previous.volume;
     canSeek ??= previous.canSeek;
+    stopAfterCurrentTrack ??= previous.stopAfterCurrentTrack;
     upcoming ??= previous.upcoming;
     shuffle ??= previous.shuffle;
     repeat ??= previous.repeat;
@@ -1120,6 +1163,7 @@ final class PlaybackController {
         repeat == previous.repeat &&
         isLoading == previous.isLoading &&
         canSeek == previous.canSeek &&
+        stopAfterCurrentTrack == previous.stopAfterCurrentTrack &&
         canNext == previous.canNext &&
         canPrevious == previous.canPrevious &&
         identical(problem, previous.error)) {
@@ -1139,6 +1183,7 @@ final class PlaybackController {
         canNext: canNext,
         canPrevious: canPrevious,
         canSeek: canSeek,
+        stopAfterCurrentTrack: stopAfterCurrentTrack,
         error: problem,
       ),
     );
