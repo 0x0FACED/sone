@@ -29,6 +29,41 @@ abstract final class SonePalette {
       SoneAccentPalette.standard;
 }
 
+/// Desktop UI zoom factor exposed to descendants that need to convert between
+/// layout and window coordinates for overlay positioning.
+final class SoneUiScale extends InheritedWidget {
+  const SoneUiScale({required this.scale, required super.child, super.key});
+
+  final double scale;
+
+  static double of(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<SoneUiScale>()?.scale ?? 1.0;
+
+  @override
+  bool updateShouldNotify(SoneUiScale oldWidget) => scale != oldWidget.scale;
+}
+
+/// Keeps a [Slider] value indicator aligned under the desktop FittedBox zoom.
+///
+/// Flutter positions the indicator using `parentBox.localToGlobal(...)` against
+/// `MediaQuery.size`, so the two must be in the same coordinate space.
+final class SoneScaledSliderHost extends StatelessWidget {
+  const SoneScaledSliderHost({required this.child, super.key});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final scale = SoneUiScale.of(context);
+    if (scale == 1.0) return child;
+    final media = MediaQuery.of(context);
+    return MediaQuery(
+      data: media.copyWith(size: media.size * scale),
+      child: child,
+    );
+  }
+}
+
 /// Resolved accent tokens carried through [ThemeData.extensions].
 @immutable
 final class SoneAccentPalette extends ThemeExtension<SoneAccentPalette> {

@@ -132,7 +132,7 @@ Open [Releases](../../releases) and pick a build from **Assets**:
 | **Linux x64** | Extract `sone-vX.Y.Z-linux-x64.tar.gz` as a whole and run `sone`. Check the [system requirements](docs/DEVELOPMENT.md). |
 | **Android 7.0+** | Open `sone-vX.Y.Z-android.apk` on the phone. Android may ask for permission to install from this source. |
 | **Windows x64** | Extract `sone-vX.Y.Z-windows-x64.zip` and run `sone.exe`. Requires the [Visual C++ Redistributable x64](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist). |
-| **macOS, Apple Silicon and Intel** | Extract `sone-vX.Y.Z-macos-universal.zip` and open `sone.app`. The build is not notarized, so macOS may block the first launch. |
+| **macOS, Apple Silicon and Intel** | Extract `sone-vX.Y.Z-macos-universal.zip` and open `sone.app`. The build is not notarized, so macOS may block the first launch. It runs without App Sandbox so external `yt-dlp`/`ffmpeg` binaries work; existing sandbox-container data is migrated automatically on first launch. |
 
 If **Releases** is empty, no build has been published yet. There are no iOS or
 browser builds.
@@ -182,8 +182,10 @@ local network; Sone has no relay server or cloud account.
 3. Pair the devices. Both must confirm the same 6-digit code. After pairing,
    keep **Sync with this device** enabled for each device you want to sync.
 4. **Sync now** exchanges pending changes immediately; **Send missing audio**
-   pushes missing local files and custom covers. Paired devices that stay online
-   also sync automatically when their libraries differ, and catch up on resume.
+   pushes all missing local files and custom covers (use it for initial catch-up
+   or after re-pairing). New local files and cover changes are sent automatically
+   to paired online peers as targeted updates, including downloads imported from
+   `yt-dlp`.
 
 Sone syncs track metadata edits, favorites, playlists and their members, track
 deletions/restores, audio files and custom covers. Tracks are matched by content
@@ -218,9 +220,8 @@ version is imported separately.
 
 New audio appears under **Transferred music**, in `transferred_music/` next to
 the local database: `~/.local/share/sone/` on Linux, `%LOCALAPPDATA%\sone\` on
-Windows, and
-`~/Library/Containers/dev.sone.sone/Data/Library/Application Support/sone/` on
-macOS. Manage it from the library like other tracks. Transfer includes title and
+Windows, and `~/Library/Application Support/sone/` on macOS. Manage it from the
+library like other tracks. Transfer includes title and
 artist edits, custom covers, playlists and local favorites. A nonempty local
 playback queue is restored paused for the current session. Telegram sessions and
 credentials, device settings, and files outside the indexed local library aren't

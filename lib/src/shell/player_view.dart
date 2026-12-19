@@ -2203,11 +2203,13 @@ final class _SeekBarState extends State<_SeekBar>
         return buildSliderForValue(rawValue);
       },
     );
-    return SliderTheme(
-      data: desktop
-          ? _desktopSliderTheme(context)
-          : _playerSliderTheme(context),
-      child: seek,
+    return SoneScaledSliderHost(
+      child: SliderTheme(
+        data: desktop
+            ? _desktopSliderTheme(context)
+            : _playerSliderTheme(context),
+        child: seek,
+      ),
     );
   }
 }
@@ -2257,32 +2259,34 @@ final class _Volume extends StatelessWidget {
     final l10n = AppLocalizations.of(context);
     final volume = model.volume;
     String percent(double value) => l10n.percent((value * 100).round());
-    return Row(
-      children: [
-        Icon(
-          volume == 0
-              ? Icons.volume_off_rounded
-              : volume < 0.5
-              ? Icons.volume_down_rounded
-              : Icons.volume_up_rounded,
-          size: 18,
-          color: model.current == null ? SonePalette.dim : SonePalette.muted,
-        ),
-        Expanded(
-          child: SliderTheme(
-            data: _desktopSliderTheme(context),
-            child: Semantics(
-              label: l10n.volume,
-              child: Slider(
-                value: volume,
-                label: percent(volume),
-                onChanged: model.current == null ? null : model.setVolume,
-                semanticFormatterCallback: percent,
+    return SoneScaledSliderHost(
+      child: Row(
+        children: [
+          Icon(
+            volume == 0
+                ? Icons.volume_off_rounded
+                : volume < 0.5
+                ? Icons.volume_down_rounded
+                : Icons.volume_up_rounded,
+            size: 18,
+            color: model.current == null ? SonePalette.dim : SonePalette.muted,
+          ),
+          Expanded(
+            child: SliderTheme(
+              data: _desktopSliderTheme(context),
+              child: Semantics(
+                label: l10n.volume,
+                child: Slider(
+                  value: volume,
+                  label: percent(volume),
+                  onChanged: model.current == null ? null : model.setVolume,
+                  semanticFormatterCallback: percent,
+                ),
               ),
             ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 }

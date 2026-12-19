@@ -231,10 +231,35 @@ String? defaultLocalDatabasePath({Map<String, String>? environment}) {
   } else if (Platform.isMacOS) {
     final home = _homeDirectory(env);
     if (home != null) {
-      return _join(
+      final standardDir = _join(
         _join(_join(home, 'Library'), 'Application Support'),
-        'sone/local.sqlite',
+        'sone',
       );
+      final standardPath = _join(standardDir, 'local.sqlite');
+      if (environment == null && !File(standardPath).existsSync()) {
+        migrateLegacyMacSandboxDataIfNeeded(home);
+      }
+      if (File(standardPath).existsSync()) return standardPath;
+      if (environment == null) {
+        final legacyPath = _join(
+          _join(
+            _join(
+              _join(
+                _join(
+                  _join(_join(home, 'Library'), 'Containers'),
+                  'dev.sone.sone',
+                ),
+                'Data',
+              ),
+              'Library',
+            ),
+            'Application Support',
+          ),
+          'sone/local.sqlite',
+        );
+        if (File(legacyPath).existsSync()) return legacyPath;
+      }
+      return standardPath;
     }
   } else {
     final xdg = env['XDG_DATA_HOME'];
@@ -253,6 +278,56 @@ String? _homeDirectory(Map<String, String> env) {
   final home = env['HOME'] ?? env['USERPROFILE'];
   if (home == null || home.isEmpty) return null;
   return home;
+}
+
+/// Copies the library/settings directory from the old macOS App Sandbox
+/// container into the normal Application Support location on first launch of
+/// the unsandboxed build. Existing destination files are never overwritten.
+@visibleForTesting
+void migrateLegacyMacSandboxDataIfNeeded(String home) {
+  if (home.isEmpty) return;
+  String pathOf(List<String> parts) =>
+      parts.fold(home, (current, part) => _join(current, part));
+  final targetDir = Directory(
+    pathOf(['Library', 'Application Support', 'sone']),
+  );
+  final targetDb = File(_join(targetDir.path, 'local.sqlite'));
+  if (targetDb.existsSync()) return;
+  final legacyDir = Directory(
+    pathOf([
+      'Library',
+      'Containers',
+      'dev.sone.sone',
+      'Data',
+      'Library',
+      'Application Support',
+      'sone',
+    ]),
+  );
+  if (!legacyDir.existsSync()) return;
+  try {
+    targetDir.createSync(recursive: true);
+    final legacyPrefixLength = legacyDir.path.length;
+    for (final entity in legacyDir.listSync(
+      recursive: true,
+      followLinks: false,
+    )) {
+      final relative = entity.path.substring(legacyPrefixLength);
+      if (relative.isEmpty) continue;
+      final destinationPath = '${targetDir.path}$relative';
+      if (entity is Directory) {
+        Directory(destinationPath).createSync(recursive: true);
+      } else if (entity is File) {
+        final destination = File(destinationPath);
+        if (destination.existsSync()) continue;
+        destination.parent.createSync(recursive: true);
+        entity.copySync(destinationPath);
+      }
+    }
+  } on FileSystemException {
+    // Fall back to the legacy path in defaultLocalDatabasePath when copying
+    // the database is not possible.
+  }
 }
 
 String _join(String a, String b) {
@@ -581,6 +656,11 @@ final class LocalLibraryController extends ChangeNotifier
     );
     final db = sqlite3.open(resolvedPath);
     try {
+      // Artwork warmup, scans and LAN sync can reach the catalog from separate
+      // async flows and concurrent app instances. Wait for the writer lock and
+      // allow readers to proceed while another connection writes.
+      db.execute('PRAGMA busy_timeout = 10000');
+      db.select('PRAGMA journal_mode = WAL');
       final seed =
           defaultFolders ??
           defaultSuggestedFolders()
@@ -647,6 +727,10 @@ final class LocalLibraryController extends ChangeNotifier
   _trackOverrides = {};
 
   final Set<String> _removedPaths = {};
+  final Map<String, String> _audioSigByPath = {};
+  final Map<String, int> _trackSizeByPath = {};
+  final Map<String, ({int size, int mtimeMs, String digest})>
+  _artworkDigestCache = {};
   Set<String> _autoHiddenPaths = const {};
   Set<String> _favoritePaths = const {};
   final Set<void Function(Set<String>)> _filesDeletedListeners = {};
@@ -706,6 +790,58 @@ final class LocalLibraryController extends ChangeNotifier
   );
   @override
   int get artworkRevision => _artworkRevision;
+
+  /// Stable content digest of the visible local media set: audio signatures
+  /// plus custom-cover content hashes. Paths and tag edits are deliberately
+  /// excluded so devices with the same files in different folders converge.
+  String get libraryMediaDigest {
+    if (_disposed) return '0';
+    final entries = <String>[];
+    for (final track in _tracks) {
+      final path = track.localPath;
+      if (path == null) continue;
+      final audioSig = _audioSigByPath[path] ?? '';
+      final mediaId = audioSig.isNotEmpty
+          ? audioSig
+          : 'size:${_trackSizeByPath[path] ?? 0}';
+      final artworkPath = _trackOverrides[path]?.artworkPath ?? '';
+      final artworkDigest = artworkPath.isEmpty
+          ? ''
+          : _customArtworkMediaDigest(artworkPath);
+      entries.add('$mediaId|$artworkDigest');
+    }
+    if (entries.isEmpty) return '0';
+    entries.sort();
+    final hash = sha256.convert(utf8.encode(entries.join('\n')));
+    return hash.toString().substring(0, 16);
+  }
+
+  String _customArtworkMediaDigest(String path) {
+    try {
+      final file = File(path);
+      final stat = file.statSync();
+      if (stat.type != FileSystemEntityType.file) return '';
+      final mtimeMs = stat.modified.millisecondsSinceEpoch;
+      final cached = _artworkDigestCache[path];
+      if (cached != null &&
+          cached.size == stat.size &&
+          cached.mtimeMs == mtimeMs) {
+        return cached.digest;
+      }
+      final digest = sha256
+          .convert(file.readAsBytesSync())
+          .toString()
+          .substring(0, 16);
+      _artworkDigestCache[path] = (
+        size: stat.size,
+        mtimeMs: mtimeMs,
+        digest: digest,
+      );
+      return digest;
+    } on FileSystemException {
+      return '';
+    }
+  }
 
   Set<String> get favoritePaths => _favoritePaths;
 
@@ -818,6 +954,7 @@ final class LocalLibraryController extends ChangeNotifier
     List<String> queue = const [],
     int? queueIndex,
     int positionMs = 0,
+    Set<String>? trackPaths,
     void Function(LibraryTransferProgress progress)? onProgress,
   }) {
     final exchange = _LibraryTransferStore(this, onProgress: onProgress)
@@ -826,6 +963,7 @@ final class LocalLibraryController extends ChangeNotifier
           queue: queue,
           queueIndex: queueIndex,
           positionMs: positionMs,
+          trackPaths: trackPaths,
         );
     return (
       head: exchange.head,
@@ -1033,6 +1171,9 @@ final class LocalLibraryController extends ChangeNotifier
       _artworkRevision++;
     }
     _reloadFromDb();
+    if (newArtPath != null) {
+      _enqueuePendingSyncMedia([path]);
+    }
     notifyListeners();
   }
 
@@ -1175,18 +1316,22 @@ final class LocalLibraryController extends ChangeNotifier
       final entityId = 'sig:$audioSig';
       final deleteState = syncEngine.stateFor(SyncOpKind.trackDelete, entityId);
       if (deleteState != null && deleteState.payload['deleted'] == true) {
+        final remote = deleteState.originDeviceId != syncEngine.localDeviceId
+            ? 1
+            : 0;
         _db.execute(
           '''
-          INSERT INTO local_removed_track (path, size, mtime_ms, audio_sig, title, artist)
-          SELECT path, size, mtime_ms, audio_sig, title, artist FROM local_track WHERE path = ?
+          INSERT INTO local_removed_track (path, size, mtime_ms, audio_sig, title, artist, origin_remote)
+          SELECT path, size, mtime_ms, audio_sig, title, artist, ? FROM local_track WHERE path = ?
           ON CONFLICT(path) DO UPDATE SET
             size = excluded.size,
             mtime_ms = excluded.mtime_ms,
             audio_sig = excluded.audio_sig,
             title = excluded.title,
-            artist = excluded.artist
+            artist = excluded.artist,
+            origin_remote = excluded.origin_remote
           ''',
-          [path],
+          [remote, path],
         );
         _db.execute('DELETE FROM local_track WHERE path = ?', [path]);
         tombstoned.add(path);
@@ -1595,8 +1740,107 @@ final class LocalLibraryController extends ChangeNotifier
   void removeSyncPeer(String deviceId) {
     if (_disposed) return;
     _db.execute('DELETE FROM sync_peer WHERE device_id = ?', [deviceId]);
+    _db.execute('DELETE FROM sync_pending_media WHERE peer_device_id = ?', [
+      deviceId,
+    ]);
     _reloadSyncPeers();
     notifyListeners();
+  }
+
+  /// Queues [paths] for targeted media push to every enabled paired peer.
+  ///
+  /// Pending paths survive restarts and are cleared per peer only after that
+  /// peer acknowledges a targeted or full media exchange.
+  void _enqueuePendingSyncMedia(Iterable<String> paths) {
+    if (_disposed) return;
+    final unique = {
+      for (final path in paths)
+        if (path.isNotEmpty) path,
+    };
+    if (unique.isEmpty) return;
+    final peerIds = [
+      for (final peer in _syncPeers)
+        if (peer.syncEnabled) peer.deviceId,
+    ];
+    if (peerIds.isEmpty) return;
+    _db.execute('BEGIN');
+    try {
+      final insert = _db.prepare(
+        'INSERT OR IGNORE INTO sync_pending_media (peer_device_id, path) '
+        'VALUES (?, ?)',
+      );
+      try {
+        for (final peerId in peerIds) {
+          for (final path in unique) {
+            insert.execute([peerId, path]);
+          }
+        }
+      } finally {
+        insert.dispose();
+      }
+      _db.execute('COMMIT');
+    } catch (_) {
+      _db.execute('ROLLBACK');
+      rethrow;
+    }
+  }
+
+  /// Paths waiting to be sent to [deviceId] as a targeted media update.
+  List<String> pendingSyncMediaForPeer(String deviceId) {
+    if (_disposed || deviceId.isEmpty) return const [];
+    return [
+      for (final row in _db.select(
+        'SELECT path FROM sync_pending_media WHERE peer_device_id = ? '
+        'ORDER BY path',
+        [deviceId],
+      ))
+        row['path'] as String,
+    ];
+  }
+
+  /// Clears acknowledged pending paths for [deviceId].
+  void clearPendingSyncMediaForPeer(String deviceId, Iterable<String> paths) {
+    if (_disposed || deviceId.isEmpty) return;
+    final unique = {
+      for (final path in paths)
+        if (path.isNotEmpty) path,
+    };
+    if (unique.isEmpty) return;
+    _db.execute('BEGIN');
+    try {
+      final delete = _db.prepare(
+        'DELETE FROM sync_pending_media '
+        'WHERE peer_device_id = ? AND path = ?',
+      );
+      try {
+        for (final path in unique) {
+          delete.execute([deviceId, path]);
+        }
+      } finally {
+        delete.dispose();
+      }
+      _db.execute('COMMIT');
+    } catch (_) {
+      _db.execute('ROLLBACK');
+      rethrow;
+    }
+  }
+
+  void _removePendingSyncMedia(Iterable<String> paths) {
+    if (_disposed) return;
+    final unique = {
+      for (final path in paths)
+        if (path.isNotEmpty) path,
+    };
+    if (unique.isEmpty) return;
+    final delete = _db.prepare('DELETE FROM sync_pending_media WHERE path = ?');
+    try {
+      for (final path in unique) {
+        delete.execute([path]);
+      }
+    } finally {
+      delete.dispose();
+    }
   }
 
   /// Applies winning remote sync operations to the local catalog tables inside
@@ -1649,8 +1893,8 @@ final class LocalLibraryController extends ChangeNotifier
             for (final path in _resolveSyncTrackTargets(op)) {
               _db.execute(
                 '''
-                INSERT INTO local_removed_track (path, size, mtime_ms, audio_sig, title, artist)
-                SELECT path, size, mtime_ms, audio_sig, title, artist FROM local_track WHERE path = ?
+                INSERT INTO local_removed_track (path, size, mtime_ms, audio_sig, title, artist, origin_remote)
+                SELECT path, size, mtime_ms, audio_sig, title, artist, 1 FROM local_track WHERE path = ?
                 ON CONFLICT(path) DO UPDATE SET
                   size = excluded.size,
                   mtime_ms = excluded.mtime_ms,
@@ -1888,7 +2132,8 @@ final class LocalLibraryController extends ChangeNotifier
         updated_at INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS local_removed_track (
-        path TEXT PRIMARY KEY
+        path TEXT PRIMARY KEY,
+        origin_remote INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS user_playlist (
         id TEXT PRIMARY KEY,
@@ -1961,6 +2206,11 @@ final class LocalLibraryController extends ChangeNotifier
         device_id TEXT PRIMARY KEY,
         max_seq INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS sync_pending_media (
+        peer_device_id TEXT NOT NULL,
+        path TEXT NOT NULL,
+        PRIMARY KEY (peer_device_id, path)
+      );
       CREATE INDEX IF NOT EXISTS idx_local_track_folder
         ON local_track(folder_path);
       CREATE INDEX IF NOT EXISTS idx_user_playlist_track_order
@@ -2016,6 +2266,36 @@ final class LocalLibraryController extends ChangeNotifier
       _db.execute(
         "ALTER TABLE local_removed_track ADD COLUMN artist TEXT NOT NULL DEFAULT ''",
       );
+    }
+    if (!removedCols.any((row) => row['name'] == 'origin_remote')) {
+      _db.execute(
+        'ALTER TABLE local_removed_track ADD COLUMN origin_remote INTEGER NOT NULL DEFAULT 0',
+      );
+      final deviceRows = _db.select(
+        "SELECT value FROM local_meta WHERE key = 'sync_device_id'",
+      );
+      final localDeviceId = deviceRows.isEmpty
+          ? ''
+          : deviceRows.first['value'] as String;
+      if (localDeviceId.isNotEmpty) {
+        _db.execute(
+          '''
+          UPDATE local_removed_track SET origin_remote = 1
+          WHERE EXISTS (
+            SELECT 1 FROM sync_lww_state s
+            WHERE s.kind = 'track_delete'
+              AND s.origin_device_id != ?
+              AND s.entity_id = CASE
+                WHEN local_removed_track.audio_sig != ''
+                  THEN 'sig:' || local_removed_track.audio_sig
+                ELSE local_removed_track.path
+              END
+              AND s.payload_json LIKE '%"deleted":true%'
+          )
+          ''',
+          [localDeviceId],
+        );
+      }
     }
     final dupCols = _db.select('PRAGMA table_info(local_duplicate_decision)');
     if (!dupCols.any((row) => row['name'] == 'size')) {
@@ -2087,6 +2367,18 @@ final class LocalLibraryController extends ChangeNotifier
       FROM local_track
       ORDER BY LOWER(artist) ASC, LOWER(album) ASC, LOWER(title) ASC, path ASC
     ''');
+    _audioSigByPath
+      ..clear()
+      ..addEntries([
+        for (final row in trackRows)
+          MapEntry(row['path'] as String, row['audio_sig'] as String),
+      ]);
+    _trackSizeByPath
+      ..clear()
+      ..addEntries([
+        for (final row in trackRows)
+          MapEntry(row['path'] as String, row['size'] as int),
+      ]);
     final decisionRows = _db.select(
       'SELECT path, decision FROM local_duplicate_decision',
     );
@@ -2554,6 +2846,7 @@ final class LocalLibraryController extends ChangeNotifier
         ? meta.duration
         : (fallbackDuration ?? Duration.zero);
 
+    var tombstoned = const <String>{};
     _db.execute('BEGIN');
     try {
       _db.execute(
@@ -2610,7 +2903,7 @@ final class LocalLibraryController extends ChangeNotifier
           _metadataRevision,
         ],
       );
-      final tombstoned = _reconcileSyncLwwForPaths([file.path]);
+      tombstoned = _reconcileSyncLwwForPaths([file.path]);
       _db.execute('COMMIT');
       if (tombstoned.contains(file.path)) {
         _removedPaths.add(file.path);
@@ -2624,6 +2917,9 @@ final class LocalLibraryController extends ChangeNotifier
 
     _generation++;
     _reloadFromDb();
+    if (!isTransferredMedia && !tombstoned.contains(file.path)) {
+      _enqueuePendingSyncMedia([file.path]);
+    }
     notifyListeners();
     return trackForPath(file.path);
   }
@@ -2687,6 +2983,9 @@ final class LocalLibraryController extends ChangeNotifier
       }
     }
     _db.execute('DELETE FROM local_folder WHERE path = ?', [normalized]);
+    _removePendingSyncMedia([
+      for (final row in removedRows) row['path'] as String,
+    ]);
     _generation++;
     _reloadFromDb();
     notifyListeners();
@@ -2903,6 +3202,8 @@ final class LocalLibraryController extends ChangeNotifier
     notifyListeners();
     if (remRows.isNotEmpty) {
       await rescan(restoreRemoved: false);
+      _enqueuePendingSyncMedia([path]);
+      notifyListeners();
     }
   }
 
@@ -3047,6 +3348,7 @@ final class LocalLibraryController extends ChangeNotifier
         rethrow;
       }
       _removedPaths.removeAll(cleaned);
+      _removePendingSyncMedia(cleaned);
       _generation++;
       _reloadFromDb();
       notifyListeners();
@@ -3128,14 +3430,15 @@ final class LocalLibraryController extends ChangeNotifier
       );
       final updateExclusion = restoreOnRescan
           ? _db.prepare('''
-              INSERT INTO local_removed_track (path, size, mtime_ms, audio_sig, title, artist)
-              SELECT path, size, mtime_ms, audio_sig, title, artist FROM local_track WHERE path = ?
+              INSERT INTO local_removed_track (path, size, mtime_ms, audio_sig, title, artist, origin_remote)
+              SELECT path, size, mtime_ms, audio_sig, title, artist, 0 FROM local_track WHERE path = ?
               ON CONFLICT(path) DO UPDATE SET
                 size = excluded.size,
                 mtime_ms = excluded.mtime_ms,
                 audio_sig = excluded.audio_sig,
                 title = excluded.title,
-                artist = excluded.artist
+                artist = excluded.artist,
+                origin_remote = excluded.origin_remote
             ''')
           : _db.prepare('DELETE FROM local_removed_track WHERE path = ?');
       final removeManaged = restoreOnRescan
@@ -3173,6 +3476,7 @@ final class LocalLibraryController extends ChangeNotifier
       rethrow;
     }
     if (removed.isEmpty) return;
+    _removePendingSyncMedia(removed);
     if (restoreOnRescan) {
       _removedPaths.addAll(removed);
     } else {
@@ -3204,24 +3508,32 @@ final class LocalLibraryController extends ChangeNotifier
       return barrier.then((_) => rescan(restoreRemoved: restoreRemoved));
     }
     if (restoreRemoved && _removedPaths.isNotEmpty) {
+      final restoredPaths = <String>{};
       syncEngine.store.runInTransaction(() {
         final remRows = _db.select(
-          "SELECT path, COALESCE(audio_sig, '') AS audio_sig FROM local_removed_track",
+          "SELECT path, COALESCE(audio_sig, '') AS audio_sig, origin_remote FROM local_removed_track",
         );
-        _db.execute('DELETE FROM local_removed_track');
         for (final row in remRows) {
+          // Explicit rescans only restore removals made on this device.
+          // Tombstones replicated from another device stay until the user
+          // explicitly restores the track in Hidden & removed files.
+          if ((row['origin_remote'] as int) != 0) continue;
           final path = row['path'] as String;
           final audioSig = row['audio_sig'] as String;
+          _db.execute('DELETE FROM local_removed_track WHERE path = ?', [path]);
           final entityId = audioSig.isNotEmpty ? 'sig:$audioSig' : path;
           syncEngine.recordLocal(
             kind: SyncOpKind.trackDelete,
             entityId: entityId,
             payload: {'deleted': false, 'path': path, 'audioSig': audioSig},
           );
+          restoredPaths.add(path);
         }
       });
-      _removedPaths.clear();
-      _generation++;
+      if (restoredPaths.isNotEmpty) {
+        _removedPaths.removeAll(restoredPaths);
+        _generation++;
+      }
     }
     final active = _activeScan;
     if (active != null) return active;
@@ -3383,6 +3695,16 @@ final class LocalLibraryController extends ChangeNotifier
       return;
     }
 
+    final changedMediaPaths = isManaged
+        ? const <String>[]
+        : [
+            for (final item in toUpsert)
+              if (!(_audioSigByPath.containsKey(item.path) &&
+                  _audioSigByPath[item.path] == item.audioSig &&
+                  _trackSizeByPath[item.path] == item.size))
+                item.path,
+          ];
+    var tombstoned = const <String>{};
     _db.execute('BEGIN');
     try {
       if (toUpsert.isNotEmpty) {
@@ -3497,7 +3819,6 @@ final class LocalLibraryController extends ChangeNotifier
       } finally {
         resetEmbedded.dispose();
       }
-      var tombstoned = const <String>{};
       if (toUpsert.isNotEmpty || toBackfillSig.isNotEmpty) {
         tombstoned = _reconcileSyncLwwForPaths([
           for (final item in toUpsert) item.path,
@@ -3519,6 +3840,13 @@ final class LocalLibraryController extends ChangeNotifier
       rethrow;
     }
 
+    if (!isManaged && changedMediaPaths.isNotEmpty) {
+      _enqueuePendingSyncMedia([
+        for (final path in changedMediaPaths)
+          if (!tombstoned.contains(path)) path,
+      ]);
+    }
+    if (toDelete.isNotEmpty) _removePendingSyncMedia(toDelete);
     if (!_disposed && generation == _generation) {
       _reloadFromDb();
       notifyListeners();

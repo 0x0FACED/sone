@@ -482,50 +482,53 @@ final class _DesktopZoomHostState extends State<_DesktopZoomHost> {
                     },
                   );
             final percent = (scale * 100).round();
-            return Stack(
-              fit: StackFit.expand,
-              children: [
-                scaled,
-                if (_badgeVisible || !disableAnimations)
-                  Positioned(
-                    top: SoneSpace.lg,
-                    left: 0,
-                    right: 0,
-                    child: IgnorePointer(
-                      child: Center(
-                        child: AnimatedOpacity(
-                          opacity: _badgeVisible ? 1.0 : 0.0,
-                          duration: disableAnimations
-                              ? Duration.zero
-                              : const Duration(milliseconds: 160),
-                          child: Container(
-                            key: const ValueKey('desktop_zoom_badge'),
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: SoneSpace.md,
-                              vertical: SoneSpace.sm,
-                            ),
-                            decoration: BoxDecoration(
-                              color: SonePalette.elevated,
-                              borderRadius: BorderRadius.circular(
-                                SoneRadius.control,
+            return SoneUiScale(
+              scale: scale,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  scaled,
+                  if (_badgeVisible || !disableAnimations)
+                    Positioned(
+                      top: SoneSpace.lg,
+                      left: 0,
+                      right: 0,
+                      child: IgnorePointer(
+                        child: Center(
+                          child: AnimatedOpacity(
+                            opacity: _badgeVisible ? 1.0 : 0.0,
+                            duration: disableAnimations
+                                ? Duration.zero
+                                : const Duration(milliseconds: 160),
+                            child: Container(
+                              key: const ValueKey('desktop_zoom_badge'),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: SoneSpace.md,
+                                vertical: SoneSpace.sm,
                               ),
-                              border: Border.all(color: SonePalette.border),
-                            ),
-                            child: Text(
-                              '$percent%',
-                              style: const TextStyle(
-                                color: SonePalette.foreground,
-                                fontSize: 13,
-                                fontWeight: FontWeight.w600,
-                                decoration: TextDecoration.none,
+                              decoration: BoxDecoration(
+                                color: SonePalette.elevated,
+                                borderRadius: BorderRadius.circular(
+                                  SoneRadius.control,
+                                ),
+                                border: Border.all(color: SonePalette.border),
+                              ),
+                              child: Text(
+                                '$percent%',
+                                style: const TextStyle(
+                                  color: SonePalette.foreground,
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                  decoration: TextDecoration.none,
+                                ),
                               ),
                             ),
                           ),
                         ),
                       ),
                     ),
-                  ),
-              ],
+                ],
+              ),
             );
           },
         ),

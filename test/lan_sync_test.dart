@@ -16,6 +16,7 @@ void main() {
         platform: 'linux',
         port: 41234,
         vectorDigest: 'abc123',
+        mediaDigest: 'media456',
       );
       final encoded = original.encode();
       final decoded = SyncAnnouncement.tryDecode(encoded);
@@ -26,6 +27,7 @@ void main() {
       expect(decoded.port, original.port);
       expect(decoded.protocolVersion, kLanSyncProtocolVersion);
       expect(decoded.vectorDigest, original.vectorDigest);
+      expect(decoded.mediaDigest, original.mediaDigest);
     });
 
     test('rejects invalid payload, wrong version, and bad port', () {
@@ -618,6 +620,135 @@ void main() {
         expect(ctrl.isMediaSyncingPeer(peer.deviceId), isFalse);
         expect(ctrl.error, isNotNull);
         expect(ctrl.lastStatus, isNull);
+      },
+    );
+
+    test(
+      'live sync automatically pushes an externally imported track from a different folder',
+      () async {
+        final dir = await Directory.systemTemp.createTemp('sone_live_media_');
+        addTearDown(() async {
+          if (dir.existsSync()) await dir.delete(recursive: true);
+        });
+        Future<AudioMetadata> readMeta(String path) async => AudioMetadata(
+          title: 'Downloaded Song',
+          artist: 'Downloaded Artist',
+          album: '',
+          duration: const Duration(minutes: 3),
+        );
+        final libA = await LocalLibraryController.open(
+          databasePath: '${dir.path}/a/local.sqlite',
+          defaultFolders: const [],
+          readMetadata: readMeta,
+          remoteArtworkNetwork: false,
+        );
+        final libB = await LocalLibraryController.open(
+          databasePath: '${dir.path}/b/local.sqlite',
+          defaultFolders: const [],
+          readMetadata: readMeta,
+          remoteArtworkNetwork: false,
+        );
+        addTearDown(libA.close);
+        addTearDown(libB.close);
+
+        // Pre-existing library content must not be re-sent by live sync.
+        final existingDir = Directory('${dir.path}/existing')
+          ..createSync(recursive: true);
+        final existing = File('${existingDir.path}/Existing Song.m4a')
+          ..writeAsBytesSync(
+            List<int>.generate(2048, (i) => (i * 13 + 3) % 251),
+          );
+        await libA.importExternalTrack(
+          existing.path,
+          folderPath: existingDir.path,
+          folderLabel: 'Existing',
+          fallbackTitle: 'Existing Song',
+          fallbackArtist: 'Existing Artist',
+        );
+
+        final ctrlA = LanSyncController(
+          localLibrary: libA,
+          discoveryPort: 0,
+          loopbackOnly: true,
+        );
+        final ctrlB = LanSyncController(
+          localLibrary: libB,
+          discoveryPort: 0,
+          loopbackOnly: true,
+        );
+        addTearDown(ctrlA.dispose);
+        addTearDown(ctrlB.dispose);
+        void autoConfirmPairing(LanSyncController controller) {
+          controller.addListener(() {
+            if (controller.pendingPairing != null) {
+              controller.confirmPairing(true);
+            }
+          });
+        }
+
+        autoConfirmPairing(ctrlA);
+        autoConfirmPairing(ctrlB);
+        await ctrlA.start();
+        await ctrlB.start();
+
+        final discovered = await ctrlB.probeEndpoint(
+          '127.0.0.1:${ctrlA.tcpPort}',
+        );
+        await ctrlB.pairWith(discovered);
+
+        Future<void> waitFor(bool Function() condition) async {
+          final deadline = DateTime.now().add(const Duration(seconds: 8));
+          while (!condition()) {
+            if (DateTime.now().isAfter(deadline)) {
+              fail('Timed out waiting for live LAN sync.');
+            }
+            await Future<void>.delayed(const Duration(milliseconds: 25));
+          }
+        }
+
+        await waitFor(
+          () => ctrlA.pairedPeers.isNotEmpty && ctrlB.pairedPeers.isNotEmpty,
+        );
+
+        // Mimic yt-dlp saving into a user-visible folder on device A.
+        final downloadsDir = Directory('${dir.path}/a_music/Sone Downloads')
+          ..createSync(recursive: true);
+        final downloaded =
+            File('${downloadsDir.path}/Downloaded Artist - Downloaded Song.m4a')
+              ..writeAsBytesSync(
+                List<int>.generate(2048, (i) => (i * 7 + 11) % 251),
+              );
+        final imported = await libA.importExternalTrack(
+          downloaded.path,
+          folderPath: downloadsDir.path,
+          folderLabel: 'Sone Downloads',
+          fallbackTitle: 'Downloaded Song',
+          fallbackArtist: 'Downloaded Artist',
+        );
+        expect(imported, isNotNull);
+
+        await waitFor(() => libB.tracks.isNotEmpty);
+        expect(libB.tracks, hasLength(1));
+        expect(libB.tracks.single.title, 'Downloaded Song');
+        expect(libB.tracks.single.artist, 'Downloaded Artist');
+        expect(libB.tracks.single.localPath, isNot(downloaded.path));
+        await waitFor(
+          () =>
+              libA.pendingSyncMediaForPeer(ctrlB.deviceId).isEmpty &&
+              !ctrlA.isMediaSyncingPeer(ctrlB.deviceId),
+        );
+        expect(
+          libB.tracks.map((t) => t.title),
+          isNot(contains('Existing Song')),
+        );
+
+        // Manual full media sync still repairs the older pre-existing file.
+        await ctrlA.pushMediaDelta(ctrlB.deviceId);
+        await waitFor(
+          () =>
+              libB.tracks.length == 2 &&
+              libA.libraryMediaDigest == libB.libraryMediaDigest,
+        );
       },
     );
   });

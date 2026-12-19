@@ -18,6 +18,43 @@ void main() {
   });
 
   testWidgets(
+    'slider value indicators measure against outer window size when zoomed',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(
+        SoneApp(
+          demo: true,
+          playback: PlaybackController(DemoAudioEngine(), advanceOnEnd: true),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final model = tester.widget<LibraryView>(find.byType(LibraryView)).model;
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      for (var i = 0; i < 5; i++) {
+        await tester.sendKeyEvent(LogicalKeyboardKey.equal);
+      }
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pump();
+      expect(model.uiScale.value, 1.5);
+
+      final sliders = find.byType(Slider).evaluate().toList();
+      expect(sliders, isNotEmpty);
+      for (final slider in sliders) {
+        expect(MediaQuery.sizeOf(slider), const Size(1280, 800));
+      }
+
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pumpAndSettle();
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.linux),
+  );
+
+  testWidgets(
     'desktop zoom shortcuts, wheel, bounds, and badge work',
     (tester) async {
       tester.view.physicalSize = const Size(1280, 800);

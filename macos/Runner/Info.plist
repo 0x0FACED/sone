@@ -24,6 +24,16 @@
 	<string>$(MACOSX_DEPLOYMENT_TARGET)</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>$(PRODUCT_COPYRIGHT)</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Sone needs access to music folders you choose on the Desktop.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Sone needs access to music folders you choose in Documents.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>Sone reads music folders and stores downloaded tracks in Downloads.</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>Sone needs access to music folders you choose on removable volumes.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Sone discovers and syncs your library with paired devices on the local network.</string>
 	<key>NSMainNibFile</key>
 	<string>MainMenu</string>
 	<key>NSPrincipalClass</key>

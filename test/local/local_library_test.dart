@@ -22,6 +22,31 @@ void main() {
     addTearDown(() => tempDir.delete(recursive: true));
   });
 
+  test('migrates legacy macOS sandbox data once without overwriting', () {
+    final home = Directory('${tempDir.path}/mac_home')..createSync();
+    final legacy = Directory(
+      '${home.path}/Library/Containers/dev.sone.sone/Data/Library/Application Support/sone',
+    )..createSync(recursive: true);
+    File('${legacy.path}/local.sqlite').writeAsStringSync('db');
+    File('${legacy.path}/local.sqlite-wal').writeAsStringSync('wal');
+    File('${legacy.path}/transferred_music/track.mp3')
+      ..createSync(recursive: true)
+      ..writeAsBytesSync([1, 2, 3]);
+
+    migrateLegacyMacSandboxDataIfNeeded(home.path);
+    final target = Directory('${home.path}/Library/Application Support/sone');
+    expect(File('${target.path}/local.sqlite').readAsStringSync(), 'db');
+    expect(File('${target.path}/local.sqlite-wal').readAsStringSync(), 'wal');
+    expect(
+      File('${target.path}/transferred_music/track.mp3').readAsBytesSync(),
+      [1, 2, 3],
+    );
+
+    File('${legacy.path}/local.sqlite').writeAsStringSync('old');
+    migrateLegacyMacSandboxDataIfNeeded(home.path);
+    expect(File('${target.path}/local.sqlite').readAsStringSync(), 'db');
+  });
+
   test(
     'scans default folders incrementally and persists across reopen',
     () async {

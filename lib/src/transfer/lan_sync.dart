@@ -184,6 +184,7 @@ final class SyncAnnouncement {
     required this.port,
     this.protocolVersion = kLanSyncProtocolVersion,
     this.vectorDigest = '',
+    this.mediaDigest = '',
   });
 
   final String deviceId;
@@ -192,6 +193,7 @@ final class SyncAnnouncement {
   final int port;
   final int protocolVersion;
   final String vectorDigest;
+  final String mediaDigest;
 
   Uint8List encode() {
     final map = <String, Object>{
@@ -204,6 +206,9 @@ final class SyncAnnouncement {
       'vv': vectorDigest.length <= _maxDigestLength
           ? vectorDigest
           : vectorDigest.substring(0, _maxDigestLength),
+      'md': mediaDigest.length <= _maxDigestLength
+          ? mediaDigest
+          : mediaDigest.substring(0, _maxDigestLength),
     };
     final bytes = utf8.encode(jsonEncode(map));
     if (bytes.length > _maxAnnouncementBytes) {
@@ -224,6 +229,7 @@ final class SyncAnnouncement {
       final plat = decoded['plat'];
       final port = decoded['port'];
       final digest = decoded['vv'] ?? '';
+      final mediaDigest = decoded['md'] ?? '';
       if (version is! int || version != kLanSyncProtocolVersion) return null;
       if (id is! String ||
           id.length > _maxDeviceIdLength ||
@@ -238,6 +244,9 @@ final class SyncAnnouncement {
       }
       if (port is! int || port < 1024 || port > 65535) return null;
       if (digest is! String || digest.length > _maxDigestLength) return null;
+      if (mediaDigest is! String || mediaDigest.length > _maxDigestLength) {
+        return null;
+      }
       return SyncAnnouncement(
         deviceId: id,
         displayName: _sanitizeName(name),
@@ -245,6 +254,7 @@ final class SyncAnnouncement {
         port: port,
         protocolVersion: version,
         vectorDigest: digest,
+        mediaDigest: mediaDigest,
       );
     } on FormatException {
       return null;
@@ -262,6 +272,7 @@ final class DiscoveredSyncPeer {
     required this.port,
     required this.protocolVersion,
     required this.vectorDigest,
+    this.mediaDigest = '',
     required this.lastSeenAt,
   });
 
@@ -272,6 +283,7 @@ final class DiscoveredSyncPeer {
   final int port;
   final int protocolVersion;
   final String vectorDigest;
+  final String mediaDigest;
   final int lastSeenAt;
 
   String get endpoint => '$host:$port';
@@ -283,6 +295,7 @@ final class DiscoveredSyncPeer {
     int? port,
     int? protocolVersion,
     String? vectorDigest,
+    String? mediaDigest,
     int? lastSeenAt,
   }) => DiscoveredSyncPeer(
     deviceId: deviceId,
@@ -292,6 +305,7 @@ final class DiscoveredSyncPeer {
     port: port ?? this.port,
     protocolVersion: protocolVersion ?? this.protocolVersion,
     vectorDigest: vectorDigest ?? this.vectorDigest,
+    mediaDigest: mediaDigest ?? this.mediaDigest,
     lastSeenAt: lastSeenAt ?? this.lastSeenAt,
   );
 }
@@ -446,7 +460,7 @@ typedef SyncReceiveDirectoryProvider = Future<Directory> Function();
 
 typedef SyncMediaExport =
     ({Stream<List<int>> head, Stream<List<int>> Function(Uint8List) tail})
-    Function();
+    Function(Set<String>? trackPaths);
 
 /// Continuous LAN discovery, direct-endpoint TCP probing, and one-time pairing
 /// using ephemeral X25519 + HKDF-SHA-256 + 6-digit SAS confirmation.
@@ -460,6 +474,7 @@ final class LanSyncService {
     this.broadcastInterval = _defaultBroadcastInterval,
     this.peerTtl = _defaultPeerTtl,
     this.vectorDigestProvider,
+    this.mediaDigestProvider,
     this.peerLookup,
     this.onIncomingPairing,
     this.onPeerPaired,
@@ -475,6 +490,7 @@ final class LanSyncService {
   final Duration broadcastInterval;
   final Duration peerTtl;
   final String Function()? vectorDigestProvider;
+  final String Function()? mediaDigestProvider;
   SyncReplicationEngine? replicationEngine;
   SyncMediaExport? mediaExporter;
   LanExchangeReceive? mediaImporter;
@@ -640,6 +656,7 @@ final class LanSyncService {
       platform: platform,
       port: port,
       vectorDigest: vectorDigestProvider?.call() ?? '',
+      mediaDigest: mediaDigestProvider?.call() ?? '',
     ).encode();
 
     final targets = <InternetAddress>{InternetAddress('255.255.255.255')};
@@ -671,7 +688,8 @@ final class LanSyncService {
         existing.platform != peer.platform ||
         existing.host != peer.host ||
         existing.port != peer.port ||
-        existing.vectorDigest != peer.vectorDigest;
+        existing.vectorDigest != peer.vectorDigest ||
+        existing.mediaDigest != peer.mediaDigest;
     _discovered[peer.deviceId] = peer;
     onPeerSeen?.call(
       peer.deviceId,
@@ -704,6 +722,7 @@ final class LanSyncService {
           port: announcement.port,
           protocolVersion: announcement.protocolVersion,
           vectorDigest: announcement.vectorDigest,
+          mediaDigest: announcement.mediaDigest,
           lastSeenAt: now,
         ),
       );
@@ -745,6 +764,8 @@ final class LanSyncService {
         'name': _sanitizeName(displayName),
         'plat': platform,
         'port': tcpPort,
+        'vv': vectorDigestProvider?.call() ?? '',
+        'md': mediaDigestProvider?.call() ?? '',
       });
       final response = await channel.readJson(_msgProbeRes);
       final peer = _peerFromMap(response, host: address.address);
@@ -801,6 +822,8 @@ final class LanSyncService {
         'name': _sanitizeName(displayName),
         'plat': platform,
         'port': tcpPort,
+        'vv': vectorDigestProvider?.call() ?? '',
+        'md': mediaDigestProvider?.call() ?? '',
         'pub': base64Url.encode(initPubBytes),
       });
 
@@ -1112,7 +1135,10 @@ final class LanSyncService {
   /// sync-enabled peer over an authenticated ChaCha20-Poly1305 control channel.
   ///
   /// The ephemeral transfer code is sent strictly inside the encrypted channel.
-  Future<void> pushMediaDeltaToPeer(SyncPeer peer) async {
+  Future<void> pushMediaDeltaToPeer(
+    SyncPeer peer, {
+    Set<String>? trackPaths,
+  }) async {
     final exporter = mediaExporter;
     if (exporter == null || !peer.syncEnabled || !peer.hasEndpoint) {
       throw const LanSyncException('Media sync is unavailable for this peer.');
@@ -1182,7 +1208,7 @@ final class LanSyncService {
       }
 
       sender = await LanSender.connect(code, allowLoopback: loopbackOnly);
-      final delta = exporter();
+      final delta = exporter(trackPaths);
       await sender.sendExchange(head: delta.head, tail: delta.tail);
     } on LanSyncException {
       rethrow;
@@ -1512,6 +1538,7 @@ final class LanSyncService {
             'plat': platform,
             'port': tcpPort,
             'vv': vectorDigestProvider?.call() ?? '',
+            'md': mediaDigestProvider?.call() ?? '',
           });
         case _msgPairReq:
           await _handleIncomingPair(channel, remote, first.length);
@@ -1568,6 +1595,8 @@ final class LanSyncService {
         'name': _sanitizeName(displayName),
         'plat': platform,
         'port': tcpPort,
+        'vv': vectorDigestProvider?.call() ?? '',
+        'md': mediaDigestProvider?.call() ?? '',
         'pub': base64Url.encode(respPubBytes),
       });
 
@@ -1786,6 +1815,7 @@ final class LanSyncService {
     final plat = map['plat'];
     final port = map['port'];
     final digest = map['vv'] ?? '';
+    final mediaDigest = map['md'] ?? '';
     if (version is! int || version != kLanSyncProtocolVersion) return null;
     if (id is! String ||
         id.length > _maxDeviceIdLength ||
@@ -1800,6 +1830,9 @@ final class LanSyncService {
     }
     if (port is! int || port < 1024 || port > 65535) return null;
     if (digest is! String || digest.length > _maxDigestLength) return null;
+    if (mediaDigest is! String || mediaDigest.length > _maxDigestLength) {
+      return null;
+    }
     return DiscoveredSyncPeer(
       deviceId: id,
       displayName: _sanitizeName(name),
@@ -1808,6 +1841,7 @@ final class LanSyncService {
       port: port,
       protocolVersion: version,
       vectorDigest: digest,
+      mediaDigest: mediaDigest,
       lastSeenAt: DateTime.now().millisecondsSinceEpoch,
     );
   }

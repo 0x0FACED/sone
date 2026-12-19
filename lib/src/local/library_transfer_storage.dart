@@ -140,8 +140,15 @@ final class _LibraryTransferStore {
     required List<String> queue,
     required int? queueIndex,
     required int positionMs,
+    Set<String>? trackPaths,
   }) {
-    final outgoing = _prepareExport(favorites, queue, queueIndex, positionMs);
+    final outgoing = _prepareExport(
+      favorites,
+      queue,
+      queueIndex,
+      positionMs,
+      trackPaths,
+    );
     final summary = Completer<LibraryTransferSummary>();
     summary.future.ignore();
     Stream<List<int>> head() async* {
@@ -363,6 +370,7 @@ final class _LibraryTransferStore {
     List<String> queue,
     int? queueIndex,
     int positionMs,
+    Set<String>? trackPaths,
   ) async {
     _requireOpen();
     await _library._activeScan?.catchError((Object _) {});
@@ -377,7 +385,7 @@ final class _LibraryTransferStore {
     final device = sha256.convert(secret).toString();
     final ids = Hmac(sha256, secret);
     // These SQLite snapshots don't span any await or depend on the filtered UI.
-    final rows = _db.select(
+    final allRows = _db.select(
       '''
       SELECT t.path, t.folder_path, t.title, t.artist, t.album, t.album_artist,
         t.artists_json, t.duration_us, t.size, t.mtime_ms, t.audio_sig,
@@ -390,23 +398,33 @@ final class _LibraryTransferStore {
     ''',
       [_maxTransferItems + 1],
     );
-    final playlistRows = _db.select(
-      '''
-      SELECT p.*, x.origin_device, x.origin_id FROM user_playlist p
-      LEFT JOIN local_transfer_playlist x ON p.id = x.playlist_id
-      ORDER BY p.created_at, p.id LIMIT ?
-    ''',
-      [_maxTransferItems + 1],
-    );
-    final memberships = _db.select(
-      '''
-      SELECT playlist_id, track_key FROM user_playlist_track
-      ORDER BY playlist_id, position, added_at LIMIT ?
-    ''',
-      [_maxTransferReferences + 1],
-    );
-    if (rows.length > _maxTransferItems ||
-        playlistRows.length > _maxTransferItems ||
+    if (allRows.length > _maxTransferItems) _invalidArchive();
+    final rows = trackPaths == null
+        ? allRows
+        : <Row>[
+            for (final row in allRows)
+              if (trackPaths.contains(row['path'] as String)) row,
+          ];
+    final playlistRows = trackPaths == null
+        ? _db.select(
+            '''
+            SELECT p.*, x.origin_device, x.origin_id FROM user_playlist p
+            LEFT JOIN local_transfer_playlist x ON p.id = x.playlist_id
+            ORDER BY p.created_at, p.id LIMIT ?
+          ''',
+            [_maxTransferItems + 1],
+          )
+        : <Row>[];
+    final memberships = trackPaths == null
+        ? _db.select(
+            '''
+            SELECT playlist_id, track_key FROM user_playlist_track
+            ORDER BY playlist_id, position, added_at LIMIT ?
+          ''',
+            [_maxTransferReferences + 1],
+          )
+        : <Row>[];
+    if (playlistRows.length > _maxTransferItems ||
         memberships.length > _maxTransferReferences) {
       _invalidArchive();
     }
@@ -509,8 +527,12 @@ final class _LibraryTransferStore {
       }
     }
 
-    final favoriteKeys = {..._library.favoritePaths, ...favorites};
-    final queueKeys = List<String>.of(queue);
+    final favoriteKeys = trackPaths != null
+        ? const <String>{}
+        : {..._library.favoritePaths, ...favorites};
+    final queueKeys = trackPaths != null
+        ? const <String>[]
+        : List<String>.of(queue);
     final media = <String, _OutgoingBlob>{};
     final artwork = <String, _OutgoingBlob>{};
     final mediaTracks = <String, ({String title, String? artist})>{};

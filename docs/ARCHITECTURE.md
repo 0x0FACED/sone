@@ -188,8 +188,9 @@ those removals; an explicit rescan clears them and reindexes available files.
 There is no permanent ignore list.
 
 Deleting from the device is a separate confirmed action. Only indexed files
-that still match their scan are candidates. On macOS the sandbox allows writes
-in Downloads; on Android the app can request system approval for MediaStore
+that still match their scan are candidates. On macOS the unsandboxed build uses
+normal user folder permissions (including TCC prompts); on Android the app can
+request system approval for MediaStore
 audio it cannot delete directly. Successful deletion drops the catalog entry
 without excluding a future file at the same path. An active scan cannot
 reinsert a deleted entry.
@@ -243,11 +244,15 @@ Telegram credentials, source state, device settings and caches stay local.
 Queue order, selected track and seek position are session state; they never
 start audio automatically on import.
 
-All targets run the same Dart listener and sender. macOS needs
-`com.apple.security.network.server` and `com.apple.security.network.client` in
-both entitlement files because the app is sandboxed; Windows lets the OS firewall
-prompt on the first bind. Android sending offers both the camera QR scanner and
-manual pairing code entry; desktop sending opens directly in pairing code entry.
+All targets run the same Dart listener and sender. The macOS build intentionally
+omits App Sandbox (`macos/Runner/*.entitlements`) so the user-installed
+`yt-dlp`/`ffmpeg` binaries can execute and access their own caches; folder and
+local-network usage strings are declared in `Info.plist`, and the first launch
+of the unsandboxed build copies legacy container data from
+`~/Library/Containers/dev.sone.sone/Data/Library/Application Support/sone/`.
+Windows lets the OS firewall prompt on the first bind. Android sending offers
+both the camera QR scanner and manual pairing code entry; desktop sending opens
+directly in pairing code entry.
 
 Dependencies: [`cryptography` 2.9.0](https://pub.dev/packages/cryptography/versions/2.9.0)
 (Apache-2.0) provides the cross-platform primitives. [`qr_flutter` 4.1.0](https://pub.dev/packages/qr_flutter/versions/4.1.0)
@@ -292,7 +297,8 @@ implemented in `lib/src/transfer/lan_sync.dart` and
 
 - **Discovery and trust:** Devices announce a minimal public payload over UDP
   broadcast (random persistent `deviceId`, display name, platform, sync TCP
-  port, protocol version, and a short version-vector digest). Because Android
+  port, protocol version, a short version-vector digest, and a content-based
+  media digest of visible audio signatures and custom covers). Because Android
   Wi-Fi stacks frequently drop or throttle UDP broadcasts, paired peers also
   persist their last known endpoint and probe it directly over TCP. Discovery
   alone never grants access: each peer pair completes a one-time pairing
@@ -314,9 +320,16 @@ implemented in `lib/src/transfer/lan_sync.dart` and
 - **Conflict resolution and deletions:** Metadata, favorites, and playlist
   state converge deterministically via Last-Write-Wins (LWW) ordered by
   `(lamportTs, originDeviceId)`. Deletions replicate as versioned tombstones so
-  removed tracks or playlists cannot reappear from an older peer. Audio files
+  removed tracks or playlists cannot reappear from an older peer. Explicit
+  rescans only restore catalog removals made on the local device; tombstones
+  received from another peer stay hidden until explicitly restored. Audio files
   and custom covers are content-addressed and transferred via the existing
   two-phase delta exchange into a dedicated sync folder with atomic staging.
+  Live changes are queued per peer in `sync_pending_media` and pushed as a
+  targeted delta manifest containing only the new or changed track paths (and
+  their covers), including `yt-dlp` imports. Pending paths survive restarts and
+  are cleared per peer after acknowledgement; the manual audio-sync action
+  still performs the full-library delta exchange for catch-up or a new peer.
 - **Platform caveats:** On Android, OS background limits prevent reliable
   always-on sockets without a foreground service; initial behavior targets live
   sync while Sone is open and automatic catch-up on resume.

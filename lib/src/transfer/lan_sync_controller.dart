@@ -24,10 +24,11 @@ final class LanSyncController extends ChangeNotifier {
              discoveryPort: discoveryPort,
              loopbackOnly: loopbackOnly,
              vectorDigestProvider: () => localLibrary.syncEngine.vectorDigest,
+             mediaDigestProvider: () => localLibrary.libraryMediaDigest,
            ) {
     _service.replicationEngine = localLibrary.syncEngine;
-    _service.mediaExporter = () {
-      final delta = localLibrary.exportLibraryDelta();
+    _service.mediaExporter = (trackPaths) {
+      final delta = localLibrary.exportLibraryDelta(trackPaths: trackPaths);
       return (head: delta.head, tail: delta.tail);
     };
     _service.mediaImporter = (head, requestBlobs, isCancelled) async {
@@ -54,6 +55,7 @@ final class LanSyncController extends ChangeNotifier {
     _lastLocalSeq = localLibrary.syncEngine.store.readLocalSeq(
       localLibrary.syncDeviceId,
     );
+    _lastMediaDigest = localLibrary.libraryMediaDigest;
     localLibrary.addListener(_onLibraryChanged);
   }
 
@@ -70,7 +72,9 @@ final class LanSyncController extends ChangeNotifier {
   final Set<String> _inFlightSyncs = {};
   final Set<String> _inFlightMediaSyncs = {};
   final Map<String, DateTime> _lastSyncAttempt = {};
+  final Map<String, DateTime> _lastMediaAttempt = {};
   int _lastLocalSeq = 0;
+  String _lastMediaDigest = '0';
   ({SyncPairingRequest request, Completer<bool> completer})? _pendingPairing;
   final List<({IncomingTrackOffer offer, Completer<bool> completer})>
   _pendingTrackOffers = [];
@@ -398,7 +402,9 @@ final class LanSyncController extends ChangeNotifier {
     _inFlightMediaSyncs.add(deviceId);
     _notifySafely();
     try {
+      final pending = localLibrary.pendingSyncMediaForPeer(deviceId);
       await _service.pushMediaDeltaToPeer(peer);
+      localLibrary.clearPendingSyncMediaForPeer(deviceId, pending);
       _lastStatus = 'Audio sync complete with ${peer.displayName}';
     } on LanSyncException catch (e) {
       _error = e.message;
@@ -480,6 +486,7 @@ final class LanSyncController extends ChangeNotifier {
       port: port,
       lastSeenAt: seenAt,
     );
+    _maybeAutoSync();
   }
 
   void _handleServiceChanged() {
@@ -489,37 +496,70 @@ final class LanSyncController extends ChangeNotifier {
 
   void _maybeAutoSync() {
     if (_disposed || !_service.isRunning) return;
-    final myDigest = localLibrary.syncEngine.vectorDigest;
+    final myVector = localLibrary.syncEngine.vectorDigest;
     final now = DateTime.now();
     for (final discovered in _service.discoveredPeers) {
-      if (discovered.vectorDigest.isEmpty ||
-          discovered.vectorDigest == myDigest) {
-        continue;
-      }
       final paired = localLibrary.syncPeerById(discovered.deviceId);
       if (paired == null || !paired.syncEnabled) continue;
-      if (_inFlightSyncs.contains(paired.deviceId)) continue;
-      final lastAttempt = _lastSyncAttempt[paired.deviceId];
-      if (lastAttempt != null &&
-          now.difference(lastAttempt) < const Duration(seconds: 5)) {
-        continue;
-      }
-      _inFlightSyncs.add(paired.deviceId);
-      _lastSyncAttempt[paired.deviceId] = now;
       final target = paired.copyWith(
         lastHost: discovered.host,
         lastPort: discovered.port,
       );
-      unawaited(
-        _service
-            .syncWithPeer(target)
-            .catchError((_) => (received: 0, sent: 0))
-            .whenComplete(() {
-              _inFlightSyncs.remove(paired.deviceId);
-              _notifySafely();
-            }),
+      final vectorDiffers =
+          discovered.vectorDigest.isNotEmpty &&
+          discovered.vectorDigest != myVector;
+      if (vectorDiffers && !_inFlightSyncs.contains(paired.deviceId)) {
+        final lastAttempt = _lastSyncAttempt[paired.deviceId];
+        if (lastAttempt == null ||
+            now.difference(lastAttempt) >= const Duration(seconds: 5)) {
+          _inFlightSyncs.add(paired.deviceId);
+          _lastSyncAttempt[paired.deviceId] = now;
+          unawaited(
+            _service
+                .syncWithPeer(target)
+                .catchError((_) => (received: 0, sent: 0))
+                .whenComplete(() {
+                  _inFlightSyncs.remove(paired.deviceId);
+                  _notifySafely();
+                }),
+          );
+        }
+      }
+      _maybePushPendingMediaToPeer(
+        peerId: paired.deviceId,
+        target: target,
+        now: now,
       );
     }
+  }
+
+  void _maybePushPendingMediaToPeer({
+    required String peerId,
+    required SyncPeer target,
+    required DateTime now,
+  }) {
+    if (_disposed || !_service.isRunning) return;
+    if (_inFlightMediaSyncs.contains(peerId)) return;
+    final pending = localLibrary.pendingSyncMediaForPeer(peerId);
+    if (pending.isEmpty) return;
+    final lastAttempt = _lastMediaAttempt[peerId];
+    if (lastAttempt != null &&
+        now.difference(lastAttempt) < const Duration(seconds: 5)) {
+      return;
+    }
+    final paths = pending.toSet();
+    _inFlightMediaSyncs.add(peerId);
+    _lastMediaAttempt[peerId] = now;
+    unawaited(
+      _service
+          .pushMediaDeltaToPeer(target, trackPaths: paths)
+          .then((_) => localLibrary.clearPendingSyncMediaForPeer(peerId, paths))
+          .catchError((_) {})
+          .whenComplete(() {
+            _inFlightMediaSyncs.remove(peerId);
+            _notifySafely();
+          }),
+    );
   }
 
   void _onLibraryChanged() {
@@ -528,37 +568,58 @@ final class LanSyncController extends ChangeNotifier {
     final currentSeq = localLibrary.syncEngine.store.readLocalSeq(
       localLibrary.syncDeviceId,
     );
-    if (currentSeq > _lastLocalSeq) {
-      _lastLocalSeq = currentSeq;
-      if (_service.isRunning) {
+    final currentMediaDigest = localLibrary.libraryMediaDigest;
+    final opsChanged = currentSeq > _lastLocalSeq;
+    final mediaChanged = currentMediaDigest != _lastMediaDigest;
+    if (opsChanged) _lastLocalSeq = currentSeq;
+    if (mediaChanged) _lastMediaDigest = currentMediaDigest;
+    if (_service.isRunning) {
+      if (opsChanged || mediaChanged) {
         unawaited(_service.broadcastNow());
-        unawaited(_pushLocalChanges());
       }
+      unawaited(_pushLocalChanges(pushOps: opsChanged));
     }
     _notifySafely();
   }
 
-  Future<void> _pushLocalChanges() async {
+  Future<void> _pushLocalChanges({bool pushOps = true}) async {
     for (final peer in pairedPeers) {
       if (!peer.syncEnabled || !peer.hasEndpoint) continue;
-      if (_inFlightSyncs.contains(peer.deviceId)) continue;
-      _inFlightSyncs.add(peer.deviceId);
-      try {
-        while (!_disposed && _service.isRunning) {
-          final seqBefore = localLibrary.syncEngine.store.readLocalSeq(
-            localLibrary.syncDeviceId,
-          );
-          await _service.syncWithPeer(peer);
-          final seqAfter = localLibrary.syncEngine.store.readLocalSeq(
-            localLibrary.syncDeviceId,
-          );
-          if (seqAfter == seqBefore) break;
+      if (pushOps && !_inFlightSyncs.contains(peer.deviceId)) {
+        _inFlightSyncs.add(peer.deviceId);
+        try {
+          while (!_disposed && _service.isRunning) {
+            final seqBefore = localLibrary.syncEngine.store.readLocalSeq(
+              localLibrary.syncDeviceId,
+            );
+            await _service.syncWithPeer(peer);
+            final seqAfter = localLibrary.syncEngine.store.readLocalSeq(
+              localLibrary.syncDeviceId,
+            );
+            if (seqAfter == seqBefore) break;
+          }
+        } catch (_) {
+          // Offline or unreachable peers catch up on the next discovery/sync.
+        } finally {
+          _inFlightSyncs.remove(peer.deviceId);
         }
-      } catch (_) {
-        // Offline or unreachable peers catch up on the next discovery/sync.
-      } finally {
-        _inFlightSyncs.remove(peer.deviceId);
       }
+      DiscoveredSyncPeer? discovered;
+      for (final candidate in _service.discoveredPeers) {
+        if (candidate.deviceId == peer.deviceId) {
+          discovered = candidate;
+          break;
+        }
+      }
+      if (discovered == null) continue;
+      _maybePushPendingMediaToPeer(
+        peerId: peer.deviceId,
+        target: peer.copyWith(
+          lastHost: discovered.host,
+          lastPort: discovered.port,
+        ),
+        now: DateTime.now(),
+      );
     }
   }
 

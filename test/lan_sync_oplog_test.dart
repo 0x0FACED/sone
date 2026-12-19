@@ -342,7 +342,7 @@ void main() {
                     bobPeerForAlice?.deviceId == id ? bobPeerForAlice : null,
                 onPeerPaired: (peer) => bobPeerForAlice = peer,
               )
-              ..mediaExporter = () => (
+              ..mediaExporter = (trackPaths) => (
                 head: Stream.value(utf8.encode('manifest-v2')),
                 tail: (request) => Stream.value(
                   utf8.encode('blob-for:${utf8.decode(request)}'),
@@ -735,6 +735,78 @@ void main() {
           d.tracks,
           hasLength(1),
         ); // Only wavBytes imported, not deletedBytes!
+      },
+    );
+
+    test(
+      'explicit rescan preserves a remote tombstone but restores a local removal',
+      () async {
+        final dir = await Directory.systemTemp.createTemp(
+          'sone_tombstone_src_',
+        );
+        addTearDown(() async {
+          if (dir.existsSync()) await dir.delete(recursive: true);
+        });
+
+        final folderA = Directory('${dir.path}/a_music')..createSync();
+        final folderB = Directory('${dir.path}/b_music')..createSync();
+        final wavBytes = List<int>.generate(1024, (i) => (i * 31 + 3) % 251);
+        final aTrack = File('${folderA.path}/song.wav')
+          ..writeAsBytesSync(wavBytes);
+        final bTrack = File('${folderB.path}/song.wav')
+          ..writeAsBytesSync(wavBytes);
+
+        Future<LocalLibraryController> openLib(String name, Directory folder) =>
+            LocalLibraryController.open(
+              databasePath: '${dir.path}/$name/local.sqlite',
+              defaultFolders: [
+                LocalFolder(path: folder.path, label: 'Music', addedAtMs: 0),
+              ],
+              readMetadata: (path) async => AudioMetadata(
+                title: path.split('/').last,
+                artist: '',
+                album: '',
+                duration: const Duration(seconds: 30),
+              ),
+              remoteArtworkNetwork: false,
+            );
+
+        final a = await openLib('a', folderA);
+        final b = await openLib('b', folderB);
+        addTearDown(a.close);
+        addTearDown(b.close);
+
+        await a.rescan(restoreRemoved: false);
+        await b.rescan(restoreRemoved: false);
+        expect(a.libraryMediaDigest, b.libraryMediaDigest);
+
+        // A removes the track; B receives the versioned tombstone.
+        a.removeTracks({aTrack.path});
+        b.syncEngine.applyRemoteOps(
+          a.syncEngine.missingOpsFor(b.syncEngine.versionVector),
+        );
+        expect(a.tracks, isEmpty);
+        expect(b.tracks, isEmpty);
+        expect(b.hiddenLocalFilesCount, 1);
+
+        // An explicit rescan on B must not clear a deletion replicated from A
+        // nor emit a competing restore operation.
+        final bSeqBefore = b.syncEngine.store.readLocalSeq(b.syncDeviceId);
+        await b.rescan(restoreRemoved: true);
+        expect(b.tracks, isEmpty);
+        expect(b.hiddenLocalFilesCount, 1);
+        expect(b.syncEngine.store.readLocalSeq(b.syncDeviceId), bSeqBefore);
+
+        // The deletion owner's explicit rescan still restores and propagates.
+        await a.rescan(restoreRemoved: true);
+        expect(a.tracks.single.localPath, aTrack.path);
+        b.syncEngine.applyRemoteOps(
+          a.syncEngine.missingOpsFor(b.syncEngine.versionVector),
+        );
+        await b.rescan(restoreRemoved: false);
+        expect(b.tracks.single.localPath, bTrack.path);
+        expect(b.hiddenLocalFilesCount, 0);
+        expect(a.libraryMediaDigest, b.libraryMediaDigest);
       },
     );
 
