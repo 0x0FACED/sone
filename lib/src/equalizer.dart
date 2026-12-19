@@ -1,9 +1,15 @@
 import 'dart:convert';
 
-import 'package:flutter/foundation.dart';
+bool _listEquals<T>(List<T> a, List<T> b) {
+  if (identical(a, b)) return true;
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
+}
 
 /// Immutable equalizer curve preset (built-in or user-saved).
-@immutable
 final class EqualizerPreset {
   EqualizerPreset({
     required this.id,
@@ -67,7 +73,7 @@ final class EqualizerPreset {
       other.name == name &&
       other.preampDb == preampDb &&
       other.isCustom == isCustom &&
-      listEquals(other.bands, bands);
+      _listEquals(other.bands, bands);
 
   @override
   int get hashCode =>
@@ -75,7 +81,6 @@ final class EqualizerPreset {
 }
 
 /// Persisted equalizer configuration, active curve, and user custom presets.
-@immutable
 final class EqualizerPrefs {
   EqualizerPrefs({
     this.enabled = false,
@@ -408,8 +413,8 @@ final class EqualizerPrefs {
       other.enabled == enabled &&
       other.presetId == presetId &&
       other.preampDb == preampDb &&
-      listEquals(other.bands, bands) &&
-      listEquals(other.customPresets, customPresets);
+      _listEquals(other.bands, bands) &&
+      _listEquals(other.customPresets, customPresets);
 
   @override
   int get hashCode => Object.hash(
