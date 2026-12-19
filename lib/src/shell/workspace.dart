@@ -14,6 +14,7 @@ import '../discovery/external_search_controller.dart';
 import '../discovery/yt_dlp_discovery.dart';
 import '../local/local_library.dart';
 import '../network_proxy.dart';
+import '../platform/linux_window.dart';
 import '../playback.dart';
 import '../session/session.dart';
 import '../transfer/lan_sync_controller.dart';
@@ -39,10 +40,10 @@ final class SoneApp extends StatefulWidget {
   const SoneApp({
     this.playback,
     this.localLibrary,
+    this.linuxWindow,
     this.session,
     this.autoStartSession = false,
     this.lanSync,
-    this.autoStartLanSync = false,
     this.updates,
     this.discoveryClient,
     this.proxyChecker = const SocketNetworkProxyChecker(),
@@ -59,10 +60,10 @@ final class SoneApp extends StatefulWidget {
 
   final PlaybackController? playback;
   final LocalLibraryController? localLibrary;
+  final LinuxWindowController? linuxWindow;
   final MusicSession? session;
   final bool autoStartSession;
   final LanSyncController? lanSync;
-  final bool autoStartLanSync;
   final UpdateController? updates;
   final ExternalDiscoveryClient? discoveryClient;
   final NetworkProxyChecker proxyChecker;
@@ -114,6 +115,7 @@ final class _SoneAppState extends State<SoneApp> {
         : ShellController(
             playback: playback,
             localLibrary: widget.localLibrary,
+            linuxWindow: widget.linuxWindow,
             lanSync: _lanSync,
             session: widget.session,
             demo: widget.demo,
@@ -143,7 +145,7 @@ final class _SoneAppState extends State<SoneApp> {
       unawaited(session.start());
     }
     final lanSync = _lanSync;
-    if (lanSync != null && widget.autoStartLanSync) {
+    if (lanSync != null && lanSync.enabled) {
       unawaited(lanSync.start());
     }
     final publish = widget.publishMediaControls;
@@ -195,6 +197,7 @@ final class _SoneAppState extends State<SoneApp> {
     _lifecycle.dispose();
     _externalSearch?.dispose();
     _model?.dispose();
+    widget.linuxWindow?.dispose();
     unawaited(_close());
     super.dispose();
   }
@@ -763,37 +766,38 @@ final class _WorkspaceState extends State<_Workspace> {
                       ),
               ),
             );
-            if (!showMainAmbient) {
-              return _withSyncOverlay(scaffold, pinned: pinned);
-            }
-            return _withSyncOverlay(
-              ColoredBox(
-                color: SonePalette.background,
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    ListenableBuilder(
-                      listenable: _model,
-                      builder: (context, _) {
-                        final track = _model.current;
-                        return SoneAmbientBackdrop(
-                          placement: fullScreenMain
-                              ? AmbientBackdropPlacement.fullScreen
-                              : AmbientBackdropPlacement.mainScreen,
-                          enabled: showMainAmbient,
-                          demo: _model.demo,
-                          artwork: track?.artwork,
-                          localPath: track?.localPath,
-                          title: track?.title ?? '',
-                          artist: track?.artist ?? '',
-                          album: track?.album ?? '',
-                        );
-                      },
+            final surface = !showMainAmbient
+                ? scaffold
+                : ColoredBox(
+                    color: SonePalette.background,
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        ListenableBuilder(
+                          listenable: _model,
+                          builder: (context, _) {
+                            final track = _model.current;
+                            return SoneAmbientBackdrop(
+                              placement: fullScreenMain
+                                  ? AmbientBackdropPlacement.fullScreen
+                                  : AmbientBackdropPlacement.mainScreen,
+                              enabled: showMainAmbient,
+                              demo: _model.demo,
+                              artwork: track?.artwork,
+                              localPath: track?.localPath,
+                              title: track?.title ?? '',
+                              artist: track?.artist ?? '',
+                              album: track?.album ?? '',
+                            );
+                          },
+                        ),
+                        scaffold,
+                      ],
                     ),
-                    scaffold,
-                  ],
-                ),
-              ),
+                  );
+            return _withSyncOverlay(
+              surface,
+              phoneLibrary: phone ? widget.localLibrary : null,
               pinned: pinned,
             );
           },
@@ -802,18 +806,23 @@ final class _WorkspaceState extends State<_Workspace> {
     );
   }
 
-  Widget _withSyncOverlay(Widget child, {required bool pinned}) {
-    final local = widget.localLibrary;
+  Widget _withSyncOverlay(
+    Widget child, {
+    required bool pinned,
+    required LocalLibraryController? phoneLibrary,
+  }) {
     Widget buildOverlay() => IncomingDropBadgeOverlay(
       controller: widget.lanSync,
-      onRescan: local != null && local.folders.isNotEmpty ? local.rescan : null,
-      rescanning: local?.scanning ?? false,
+      onRescan: phoneLibrary != null && phoneLibrary.folders.isNotEmpty
+          ? phoneLibrary.rescan
+          : null,
+      rescanning: phoneLibrary?.scanning ?? false,
       rightInset: pinned ? 308 + SoneSpace.md * 2 : 0,
       child: child,
     );
-    if (local == null) return buildOverlay();
+    if (phoneLibrary == null) return buildOverlay();
     return ListenableBuilder(
-      listenable: local,
+      listenable: phoneLibrary,
       builder: (context, _) => buildOverlay(),
     );
   }
@@ -840,6 +849,7 @@ final class _WorkspaceState extends State<_Workspace> {
                         listenable: _model,
                         builder: (context, _) => _Sidebar(
                           model: _model,
+                          localLibrary: widget.localLibrary,
                           rail: rail,
                           onNavigate: _switchTo,
                         ),
@@ -1285,12 +1295,53 @@ bool _matches(
 final class _Sidebar extends StatelessWidget {
   const _Sidebar({
     required this.model,
+    required this.localLibrary,
     required this.rail,
     required this.onNavigate,
   });
   final ShellController model;
+  final LocalLibraryController? localLibrary;
   final bool rail;
   final _Navigate onNavigate;
+
+  Widget _header() {
+    final local = localLibrary;
+    if (local == null) return _Wordmark(iconOnly: rail);
+    return ListenableBuilder(
+      listenable: local,
+      builder: (context, _) {
+        if (local.folders.isEmpty) return _Wordmark(iconOnly: rail);
+        final rescan = SoneIconButton(
+          key: const ValueKey('sidebar-rescan-button'),
+          icon: Icons.refresh_rounded,
+          tooltip: AppLocalizations.of(context).rescanFolders,
+          onPressed: local.scanning ? null : local.rescan,
+          spinning: local.scanning,
+          size: 36,
+          iconSize: 20,
+        );
+        if (rail) {
+          return Column(
+            spacing: SoneSpace.sm,
+            children: [const _Wordmark(iconOnly: true), rescan],
+          );
+        }
+        return Row(
+          spacing: SoneSpace.sm,
+          children: [
+            const Expanded(
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerLeft,
+                child: _Wordmark(),
+              ),
+            ),
+            rescan,
+          ],
+        );
+      },
+    );
+  }
 
   @override
   Widget build(BuildContext context) => Column(
@@ -1303,7 +1354,7 @@ final class _Sidebar extends StatelessWidget {
           rail ? SoneSpace.sm : SoneSpace.lg,
           SoneSpace.lg,
         ),
-        child: _Wordmark(iconOnly: rail),
+        child: _header(),
       ),
       Expanded(
         child: ListView(

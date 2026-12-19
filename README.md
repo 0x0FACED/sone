@@ -58,8 +58,9 @@ from Telegram. Local files need no account and play offline.
 - **Edit local metadata.** Change a local track's title, artist and cover art
   without rewriting the source audio file. Original tags stay intact on disk.
 - **Playback and queue.** Play next, reorder or remove queue entries, seek,
-  shuffle and repeat. The queue, volume and playback preferences persist across
-  restarts.
+  shuffle, repeat, and change playback speed from 0.5× to 2× in 0.25× steps
+  from the desktop transport bar or the phone player. Shuffle and repeat start
+  off. Sone remembers both modes and playback speed on this device.
 - **Crossfade and equalizer.** Optional 1–6 second crossfade between tracks and
   an adaptive equalizer: 5 bands on phones and 10 bands on desktop, with a
   preamp, built-in presets and your own saved presets.
@@ -87,15 +88,20 @@ from Telegram. Local files need no account and play offline.
 - **Appearance.** Choose an accent color from presets or match the playing
   track's cover art, and enable an optional blurred ambient cover background on
   the main screen, mini player and full player.
+  On Linux, **Settings → Appearance → Hide window title bar** removes the
+  header and its window buttons. Use your window manager shortcuts to move
+  or close Sone. If the frame does not change immediately, restart Sone.
 - **Desktop interface scaling.** Zoom the interface with `Ctrl +` / `Ctrl -` /
   `Ctrl 0` (using `Cmd` on macOS), or `Ctrl`/`Cmd` + mouse wheel. The chosen
   scale is persisted and shown in a small badge.
 - **System integration.** Use the Android media notification and lock screen
   controls, or system media controls on Linux, macOS and Windows. On Linux Sone
   exposes MPRIS (including artwork URL and window raising, so `playerctl -p sone`
-  and desktop media widgets work). Sone asks for audio focus on Android, pauses
-  when another app takes it or headphones are unplugged, and pauses on Linux
-  when the active audio output disappears.
+  and desktop media widgets work). Sone asks for audio focus on Android, ducks
+  playback for short notification sounds, pauses briefly during transient focus
+  loss and resumes when focus returns, pauses when another app takes focus or
+  headphones are unplugged, and pauses on Linux when the active audio output
+  disappears.
 - **Share tracks.** The track menu can open the Android system share sheet, copy
   the audio file to the desktop clipboard under a readable name, or send a local
   track directly to another Sone device on the local network.
@@ -175,6 +181,10 @@ QR library transfer and direct single-track sends. All of them stay on your
 local network; Sone has no relay server or cloud account.
 
 ### Continuous LAN sync
+
+Local sync starts off. Turn it on to start it automatically whenever Sone
+opens. Scanning or sending a track can start it for the current session
+without changing that preference.
 
 1. Connect both devices to the same Wi-Fi/LAN and open Sone on each.
 2. Open **Settings → Sync & transfer**. Under **Local sync**, give the device a

@@ -19,6 +19,16 @@ Use account + chat ID + message ID as source identity; do not assume Telegram fi
 
 Playback owns queue, current track, repeat/shuffle, position and transport state. Guard against stale downloads on rapid track changes. A cache entry in use must not be evicted. Initial playback strategy: complete download, then play locally; prefetch next tracks under bounded concurrency. Offline playback only for available cached files. True range streaming is deferred.
 
+Shuffle and repeat (`off`, `all`, `one`) default to off. The shell restores
+them from `local_meta` before queue setup and persists changes from the shared
+playback controller, including system media commands. These preferences and
+the existing `network_proxy` setting stay on the device.
+
+Playback speed is normalized to 0.5×–2× in 0.25× steps and persisted in
+`local_meta`. The active media engine applies the rate to the active slot and
+any prepared or crossfading slot; MPRIS exposes it as `Rate` within the same
+bounds, and Android media state carries it as the playback speed while audible.
+
 The controller opens one file at a time by default. Disable libmpv's `gapless-audio`
 for this model: the native EOF event must wait for the output buffer to
 drain before the controller stops or opens another file. Neither catalog
@@ -100,6 +110,13 @@ does not block sign-in or indexing. The GUI surfaces a playback failure;
 unavailable system controls do not block the in-app player. A window close
 requests asynchronous cleanup of the session, media service, and engine.
 
+The Linux runner keeps the same GTK window and Flutter view when toggling
+the title bar. `LinuxWindowController` persists `title_bar_hidden` in
+`local_meta` (default false) and applies it through the desktop window
+channel before the first frame and on changes. For external X11 decorations
+GTK can request a live change but cannot confirm the window manager obeyed
+it, so Settings also explains how to apply the choice on restart.
+
 `MusicSession` is the UI-facing contract. The Linux implementation owns the
 profile lock and keyring, typed auth prompts, Telegram client, and the selected
 chat's cached catalog. It publishes saved pages while sync runs; changing the
@@ -144,8 +161,10 @@ publishes the media session. Both packages are MIT. On Android 15+
 a background media command publishes an intent to play as **buffering** with
 speed zero and waits for the foreground service to acknowledge it before
 requesting focus. Only a granted request can start the engine; paused
-playback does not keep a foreground service active. Focus and output loss
-pause the same controller without automatic resume.
+playback does not keep a foreground service active. `LOSS_TRANSIENT_CAN_DUCK`
+lowers the engine volume without changing the user's volume setting,
+`LOSS_TRANSIENT` pauses while keeping focus and resumes on `GAIN`, and hard
+focus or output loss pauses the same controller without automatic resume.
 
 On Linux, Sone observes the output carrying its mpv stream through `pactl`
 events or a native `pw-dump` monitor. It pauses only when that output or its
@@ -292,6 +311,11 @@ highlighting and auto-scroll directly from `ShellController.position` and seeks
 via `ShellController.seek`.
 
 ### Continuous LAN sync (Stages 1–3 implemented)
+
+The main Local sync switch persists `lan_sync_enabled` in `local_meta`
+(default off). Only an explicit toggle changes startup intent. Scanning,
+pairing and sending can start the service for the current session; stopping
+the service at shutdown leaves the preference and per-peer choices intact.
 
 Stage 1 (persistent `deviceId`, UDP broadcast discovery + direct-endpoint TCP
 probing, one-time X25519 + 6-digit SAS pairing, persisted `sync_peer` records,

@@ -26,8 +26,72 @@ import 'package:sone/src/update/github_release.dart';
 import 'package:sone/src/update/update_controller.dart';
 
 void main() {
+  test(
+    'restores playback modes changed from the shell and media controls',
+    () async {
+      final dir = Directory.systemTemp.createTempSync('sone_modes_');
+      addTearDown(() => dir.deleteSync(recursive: true));
+
+      Future<void> session(
+        bool shuffle,
+        RepeatMode repeat, {
+        void Function(ShellController, PlaybackController)? change,
+        bool immediateExit = false,
+      }) async {
+        final local = LocalLibraryController.openSync(
+          databasePath: '${dir.path}/local.sqlite',
+        );
+        final playback = PlaybackController(_FakeAudioEngine());
+        final model = ShellController(playback: playback, localLibrary: local);
+        try {
+          expect(model.shuffle, shuffle);
+          expect(model.repeat, repeat);
+          expect(playback.state.shuffle, shuffle);
+          expect(playback.state.repeat, repeat);
+          change?.call(model, playback);
+          if (!immediateExit) {
+            await Future<void>.delayed(Duration.zero);
+            expect(local.shuffle, playback.state.shuffle);
+            expect(local.repeat, playback.state.repeat);
+          }
+        } finally {
+          model.dispose();
+          await playback.dispose();
+          await local.close();
+        }
+      }
+
+      await session(
+        false,
+        RepeatMode.off,
+        change: (model, _) {
+          model.setShuffle(true);
+          model.setRepeat(RepeatMode.one);
+        },
+      );
+      await session(
+        true,
+        RepeatMode.one,
+        change: (_, playback) {
+          playback.setRepeat(RepeatMode.all);
+        },
+      );
+      await session(
+        true,
+        RepeatMode.all,
+        immediateExit: true,
+        change: (_, playback) {
+          playback.setShuffle(false);
+          playback.setRepeat(RepeatMode.one);
+          playback.setRepeat(RepeatMode.off);
+        },
+      );
+      await session(false, RepeatMode.off);
+    },
+  );
+
   testWidgets(
-    'pinned right panel keeps rescan button in the main pane corner',
+    'folder rescan stays in navigation and clear of search at desktop widths',
     (tester) async {
       tester.view.physicalSize = const Size(1280, 800);
       tester.view.devicePixelRatio = 1;
@@ -51,13 +115,26 @@ void main() {
       await tester.pumpWidget(SoneApp(playback: playback, localLibrary: local));
       await tester.pumpAndSettle();
 
-      final panel = find.byType(NowPlayingPanel);
-      expect(panel, findsOneWidget);
-      final rescan = find.byKey(const ValueKey('top-right-rescan-button'));
-      expect(rescan, findsOneWidget);
-      final buttonRect = tester.getRect(rescan);
-      final panelRect = tester.getRect(panel);
-      expect(buttonRect.right, lessThan(panelRect.left));
+      await tester.tap(find.text('Search'));
+      await tester.pumpAndSettle();
+      for (final width in [1280.0, 1024.0, 800.0]) {
+        tester.view.physicalSize = Size(width, 800);
+        await tester.pumpAndSettle();
+        final button = tester.getRect(find.byIcon(Icons.refresh_rounded));
+        final search = tester.getRect(find.byType(SearchView));
+        final mark = tester.getRect(find.byType(SoneMark));
+        expect(button.right, lessThanOrEqualTo(search.left));
+        if (width >= 960) {
+          expect(
+            button.left,
+            greaterThan(tester.getRect(find.text('Sone')).right),
+          );
+          expect(button.center.dy, closeTo(mark.center.dy, 1));
+        } else {
+          expect(button.top, greaterThanOrEqualTo(mark.bottom));
+          expect(button.center.dx, closeTo(mark.center.dx, 1));
+        }
+      }
     },
   );
 

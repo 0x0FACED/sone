@@ -162,6 +162,7 @@ final class _SoneAudioHandler extends BaseAudioHandler with SeekHandler {
   bool? _lastCanSeek;
   RepeatMode? _lastRepeat;
   bool? _lastShuffle;
+  double? _lastPlaybackRate;
   Uri? _lastArtUri;
   File? _lastArtFile;
   int _lastArtworkRevision = 0;
@@ -253,7 +254,8 @@ final class _SoneAudioHandler extends BaseAudioHandler with SeekHandler {
         _lastCanPrevious != state.canPrevious ||
         _lastCanSeek != state.canSeek ||
         _lastRepeat != state.repeat ||
-        _lastShuffle != state.shuffle;
+        _lastShuffle != state.shuffle ||
+        _lastPlaybackRate != state.playbackRate;
     if (!stateChanged) return;
 
     _lastPlaying = playing;
@@ -263,6 +265,7 @@ final class _SoneAudioHandler extends BaseAudioHandler with SeekHandler {
     _lastCanSeek = state.canSeek;
     _lastRepeat = state.repeat;
     _lastShuffle = state.shuffle;
+    _lastPlaybackRate = state.playbackRate;
 
     final controls = <MediaControl>[
       if (state.canPrevious || state.canSeek) MediaControl.skipToPrevious,
@@ -293,7 +296,7 @@ final class _SoneAudioHandler extends BaseAudioHandler with SeekHandler {
         playing: playing,
         updatePosition: state.position,
         bufferedPosition: state.position,
-        speed: audible ? 1.0 : 0.0,
+        speed: audible ? state.playbackRate : 0.0,
         repeatMode: switch (state.repeat) {
           RepeatMode.off => AudioServiceRepeatMode.none,
           RepeatMode.one => AudioServiceRepeatMode.one,

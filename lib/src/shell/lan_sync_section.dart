@@ -396,12 +396,11 @@ final class _LanSyncSettingsSectionState extends State<LanSyncSettingsSection> {
                   ),
                   Switch(
                     key: const ValueKey('sync-discovery-switch'),
-                    value: controller.isRunning,
+                    value: controller.enabled || controller.isRunning,
                     onChanged: controller.isStarting
                         ? null
-                        : (enabled) => unawaited(
-                            enabled ? controller.start() : controller.stop(),
-                          ),
+                        : (enabled) =>
+                              unawaited(controller.setEnabled(enabled)),
                   ),
                 ],
               ),

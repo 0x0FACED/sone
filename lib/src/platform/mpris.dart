@@ -8,6 +8,7 @@ import 'package:dbus/dbus.dart';
 import '../library.dart';
 import '../local/audio_metadata.dart';
 import '../playback.dart';
+import '../playback_rate.dart';
 
 const _busName = 'org.mpris.MediaPlayer2.sone';
 const _root = 'org.mpris.MediaPlayer2';
@@ -115,9 +116,8 @@ final class _MprisObject extends DBusObject {
   };
   static const _fixedPlayerProperties = <String, DBusValue>{
     'CanControl': DBusBoolean(true),
-    'Rate': DBusDouble(1.0),
-    'MinimumRate': DBusDouble(1.0),
-    'MaximumRate': DBusDouble(1.0),
+    'MinimumRate': DBusDouble(minPlaybackRate),
+    'MaximumRate': DBusDouble(maxPlaybackRate),
   };
   static const _dynamicPlayerProperties = {
     'PlaybackStatus': 's',
@@ -125,6 +125,7 @@ final class _MprisObject extends DBusObject {
     'Shuffle': 'b',
     'Metadata': 'a{sv}',
     'Volume': 'd',
+    'Rate': 'd',
     'Position': 'x',
     'CanGoNext': 'b',
     'CanGoPrevious': 'b',
@@ -373,15 +374,23 @@ final class _MprisObject extends DBusObject {
             return DBusMethodErrorResponse.invalidArgs();
           }
           _playback.setShuffle(value.value);
-        case 'Volume' || 'Rate':
+        case 'Volume':
           if (value is! DBusDouble || !value.value.isFinite) {
             return DBusMethodErrorResponse.invalidArgs();
           }
-          if (name == 'Volume') {
-            await _playback.setVolume(value.value);
-          } else if (value.value == 0.0 && _playback.state.canPause) {
-            // Normal speed is fixed; MPRIS treats a zero rate as Pause.
-            await _playback.pause();
+          await _playback.setVolume(value.value);
+        case 'Rate':
+          if (value is! DBusDouble || !value.value.isFinite) {
+            return DBusMethodErrorResponse.invalidArgs();
+          }
+          if (value.value == 0.0) {
+            // MPRIS treats a zero rate as Pause.
+            if (_playback.state.canPause) await _playback.pause();
+          } else if (value.value < minPlaybackRate ||
+              value.value > maxPlaybackRate) {
+            return DBusMethodErrorResponse.invalidArgs();
+          } else {
+            await _playback.setPlaybackRate(value.value);
           }
       }
       return DBusMethodSuccessResponse();
@@ -397,6 +406,7 @@ final class _MprisObject extends DBusObject {
         'Shuffle' => DBusBoolean(state.shuffle),
         'Metadata' => _metadata(state, artUrl: _artUrlFor(state.track)),
         'Volume' => DBusDouble(state.volume),
+        'Rate' => DBusDouble(state.playbackRate),
         'Position' => DBusInt64(state.position.inMicroseconds),
         'CanGoNext' => DBusBoolean(state.canNext),
         'CanGoPrevious' => DBusBoolean(state.canPrevious),
@@ -654,6 +664,9 @@ final class _MprisObject extends DBusObject {
       }
       if (before.volume != state.volume) {
         (changed ??= {})['Volume'] = DBusDouble(state.volume);
+      }
+      if (before.playbackRate != state.playbackRate) {
+        (changed ??= {})['Rate'] = DBusDouble(state.playbackRate);
       }
       if (before.canNext != state.canNext) {
         (changed ??= {})['CanGoNext'] = DBusBoolean(state.canNext);

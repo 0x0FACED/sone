@@ -15,6 +15,8 @@ import '../equalizer.dart';
 import '../library.dart';
 import '../lyrics.dart';
 import '../network_proxy.dart';
+import '../playback.dart' show RepeatMode;
+import '../playback_rate.dart';
 import '../transfer/lan_sync.dart';
 import '../transfer/lan_sync_oplog.dart';
 import 'audio_metadata.dart';
@@ -745,8 +747,13 @@ final class LocalLibraryController extends ChangeNotifier
   AccentPrefs _accentPrefs = const AccentPrefs();
   CrossfadePrefs _crossfadePrefs = const CrossfadePrefs();
   EqualizerPrefs _equalizerPrefs = EqualizerPrefs();
+  double _playbackRate = 1.0;
+  bool _shuffle = false;
+  RepeatMode _repeat = RepeatMode.off;
+  bool _lanSyncEnabled = false;
   NetworkProxyPrefs _networkProxyPrefs = const NetworkProxyPrefs();
   double _uiScale = 1.0;
+  bool _titleBarHidden = false;
   String _syncDeviceId = '';
   String _syncDisplayName = '';
   List<SyncPeer> _syncPeers = const [];
@@ -777,8 +784,13 @@ final class LocalLibraryController extends ChangeNotifier
   AccentPrefs get accentPrefs => _accentPrefs;
   CrossfadePrefs get crossfadePrefs => _crossfadePrefs;
   EqualizerPrefs get equalizerPrefs => _equalizerPrefs;
+  double get playbackRate => _playbackRate;
+  bool get shuffle => _shuffle;
+  RepeatMode get repeat => _repeat;
+  bool get lanSyncEnabled => _lanSyncEnabled;
   NetworkProxyPrefs get networkProxyPrefs => _networkProxyPrefs;
   double get uiScale => _uiScale;
+  bool get titleBarHidden => _titleBarHidden;
   String get syncDeviceId => _syncDeviceId;
   String get syncDisplayName => _syncDisplayName;
   List<SyncPeer> get syncPeers => _syncPeers;
@@ -1467,6 +1479,33 @@ final class LocalLibraryController extends ChangeNotifier
     if (eqRows.isNotEmpty) {
       _equalizerPrefs = EqualizerPrefs.decode(eqRows.first['value'] as String);
     }
+    final rateRows = _db.select(
+      "SELECT value FROM local_meta WHERE key = 'playback_rate'",
+    );
+    if (rateRows.isNotEmpty) {
+      final rate = double.tryParse(rateRows.first['value'] as String);
+      if (rate != null) _playbackRate = normalizePlaybackRate(rate);
+    }
+    final modes = _db.select(
+      "SELECT key, value FROM local_meta WHERE key IN "
+      "('shuffle', 'repeat', 'lan_sync_enabled', 'title_bar_hidden')",
+    );
+    for (final row in modes) {
+      final value = row['value'];
+      switch (row['key']) {
+        case 'shuffle':
+          _shuffle = value == '1';
+        case 'repeat':
+          _repeat = RepeatMode.values.firstWhere(
+            (mode) => mode.name == value,
+            orElse: () => RepeatMode.off,
+          );
+        case 'lan_sync_enabled':
+          _lanSyncEnabled = value == '1';
+        case 'title_bar_hidden':
+          _titleBarHidden = value == '1';
+      }
+    }
     final proxyRows = _db.select(
       "SELECT value FROM local_meta WHERE key = 'network_proxy'",
     );
@@ -1580,6 +1619,15 @@ final class LocalLibraryController extends ChangeNotifier
     notifyListeners();
   }
 
+  void setTitleBarHidden(bool hidden) {
+    if (_disposed || _titleBarHidden == hidden) return;
+    _db.execute(
+      "INSERT OR REPLACE INTO local_meta (key, value) VALUES ('title_bar_hidden', ?)",
+      [hidden ? '1' : '0'],
+    );
+    _titleBarHidden = hidden;
+  }
+
   Future<void> setUiScale(double scale) async {
     final normalized = normalizeUiScale(scale);
     if (_disposed || _uiScale == normalized) return;
@@ -1610,6 +1658,40 @@ final class LocalLibraryController extends ChangeNotifier
       [prefs.encode()],
     );
     notifyListeners();
+  }
+
+  Future<void> setPlaybackRate(double rate) async {
+    if (_disposed) return;
+    final normalized = normalizePlaybackRate(rate);
+    if (_playbackRate == normalized) return;
+    _playbackRate = normalized;
+    _db.execute(
+      "INSERT OR REPLACE INTO local_meta (key, value) VALUES ('playback_rate', ?)",
+      [normalized.toStringAsFixed(2)],
+    );
+    notifyListeners();
+  }
+
+  // Playback publishes mode changes itself. Do not trigger a catalog refresh
+  // or LAN replication for device-local transport settings.
+  void setPlaybackModes({required bool shuffle, required RepeatMode repeat}) {
+    if (_disposed || (_shuffle == shuffle && _repeat == repeat)) return;
+    _db.execute(
+      "INSERT OR REPLACE INTO local_meta (key, value) VALUES "
+      "('shuffle', ?), ('repeat', ?)",
+      [shuffle ? '1' : '0', repeat.name],
+    );
+    _shuffle = shuffle;
+    _repeat = repeat;
+  }
+
+  void setLanSyncEnabled(bool enabled) {
+    if (_disposed || _lanSyncEnabled == enabled) return;
+    _db.execute(
+      "INSERT OR REPLACE INTO local_meta (key, value) VALUES ('lan_sync_enabled', ?)",
+      [enabled ? '1' : '0'],
+    );
+    _lanSyncEnabled = enabled;
   }
 
   Future<void> setNetworkProxyPrefs(NetworkProxyPrefs prefs) async {

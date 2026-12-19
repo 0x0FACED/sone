@@ -1090,12 +1090,20 @@ void main() {
       );
       var previousTop = tester.getRect(find.byKey(cardKey)).top;
       expect(previousTop, greaterThan(restingTop + height));
+      final steps = <double>[];
       for (var i = 0; i < 12; i++) {
         await tester.pump(const Duration(milliseconds: 20));
         final top = tester.getRect(find.byKey(cardKey)).top;
         expect(top, lessThanOrEqualTo(previousTop + 0.01));
+        steps.add(previousTop - top);
         previousTop = top;
       }
+      expect(
+        steps.first,
+        lessThan(steps[steps.length ~/ 2]),
+        reason: 'The card should accelerate out of the dock, not jump up',
+      );
+      expect(steps.last, lessThan(steps[steps.length ~/ 2]));
       await tester.pump(const Duration(milliseconds: 300));
       expect(tester.getRect(find.byKey(cardKey)).top, closeTo(restingTop, 0.1));
 

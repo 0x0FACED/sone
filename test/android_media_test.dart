@@ -130,6 +130,11 @@ void main() {
       expect(await started, (playing: true, speed: 1.0));
       expect(audio.playing, isTrue);
       expect(focusRequests, 2);
+      final speedChanged = ready.stream.firstWhere(
+        (state) => state.playing && state.speed == 1.5,
+      );
+      await playback.setPlaybackRate(1.5);
+      expect(await speedChanged, (playing: true, speed: 1.5));
       final paused = ready.stream.firstWhere((state) => !state.playing);
       await mediaCommand('pause');
       expect(await paused, (playing: false, speed: 0.0));

@@ -10,14 +10,26 @@ import 'update_controller.dart';
 
 const _android = MethodChannel('dev.sone.sone/updates');
 
-UpdateController createNativeUpdateController() {
+Future<UpdateController> createNativeUpdateController() async {
   final github = GitHubUpdateClient();
+  String? packageName;
+  String? installedVersion;
+  if (Platform.isAndroid) {
+    final info = await PackageInfo.fromPlatform();
+    packageName = info.packageName;
+    installedVersion = info.version;
+  }
+  final previewBuild =
+      Platform.isAndroid &&
+      packageName != null &&
+      packageName.endsWith('.preview');
   return UpdateController(
-    installedVersion: () async => (await PackageInfo.fromPlatform()).version,
+    installedVersion: () async =>
+        installedVersion ?? (await PackageInfo.fromPlatform()).version,
     latestRelease: github.latest,
     openReleasePage: (page) =>
         launchUrl(page, mode: LaunchMode.externalApplication),
-    android: Platform.isAndroid
+    android: Platform.isAndroid && !previewBuild
         ? (
             download: (asset, onProgress) async {
               final path = await _android.invokeMethod<String>(
@@ -32,6 +44,7 @@ UpdateController createNativeUpdateController() {
           )
         : null,
     close: github.close,
+    previewBuild: previewBuild,
   );
 }
 

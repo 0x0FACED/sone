@@ -3,7 +3,7 @@ import 'dart:async';
 import '../playback.dart';
 
 /// Silent transport used by the explicitly enabled design fixture only.
-final class DemoAudioEngine implements AudioEngine {
+final class DemoAudioEngine implements PlaybackRateAudioEngine {
   static String pathFor(Duration duration) =>
       duration.inMicroseconds.toString();
 
@@ -13,6 +13,7 @@ final class DemoAudioEngine implements AudioEngine {
   int? _session;
   Duration _duration = Duration.zero;
   Duration _anchor = Duration.zero;
+  double _rate = 1.0;
 
   @override
   Stream<AudioEvent> get events => _events.stream;
@@ -26,7 +27,7 @@ final class DemoAudioEngine implements AudioEngine {
   }
 
   Duration get _position {
-    final elapsed = _anchor + _clock.elapsed;
+    final elapsed = _anchor + _clock.elapsed * _rate;
     return elapsed < _duration ? elapsed : _duration;
   }
 
@@ -87,6 +88,15 @@ final class DemoAudioEngine implements AudioEngine {
   // The fixture has no sound; volume is still exposed by PlaybackController.
   @override
   Future<void> setVolume(double volume) async {}
+
+  @override
+  Future<void> setRate(double rate) async {
+    if (_session != null) {
+      _anchor = _position;
+      _clock.reset();
+    }
+    _rate = rate;
+  }
 
   @override
   Future<void> dispose() async {

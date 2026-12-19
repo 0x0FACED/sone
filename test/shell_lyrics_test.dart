@@ -256,10 +256,13 @@ void main() {
             ),
           )
           .dy;
+      final coverCardsBottom = tester
+          .getRect(find.byKey(const ValueKey('phone-eq-button')))
+          .bottom;
       await saveCapture(tester, captureKey, 'lyrics-phone-cover.png');
 
       // Interactive horizontal swipe halfway across the cover stage shows 3D cube turn
-      // and smoothly slides controls down while collapsing bottom cards.
+      // and smoothly slides controls down while keeping bottom cards visible.
       final stageCenter = tester.getCenter(
         find.byKey(const ValueKey('phone-cube-stage')),
       );
@@ -268,6 +271,7 @@ void main() {
       await swipe.moveBy(const Offset(-150, 0));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 50));
+      final lyricsViewport = tester.getSize(find.byType(LyricsView));
       await saveCapture(tester, captureKey, 'lyrics-phone-cube-mid.png');
 
       // Finish swipe left -> snaps to Lyrics face cleanly.
@@ -278,10 +282,19 @@ void main() {
 
       expect(find.byType(LyricsView), findsOneWidget);
       expect(
+        tester.getSize(find.byType(LyricsView)),
+        lyricsViewport,
+        reason: 'Turning the cube must not resize and recenter karaoke lines',
+      );
+      expect(
         find.text('Low tide settles under timber and brass'),
         findsOneWidget,
       );
-      expect(find.byKey(const ValueKey('phone-eq-button')), findsNothing);
+      expect(find.byKey(const ValueKey('phone-eq-button')), findsOneWidget);
+      expect(
+        tester.getRect(find.byKey(const ValueKey('phone-eq-button'))).bottom,
+        closeTo(coverCardsBottom, 0.5),
+      );
 
       final lyricsSliderY = tester
           .getCenter(
@@ -324,7 +337,7 @@ void main() {
       );
 
       // Continuing to swipe left from Lyrics loops smoothly back to Cover (1 -> 2)
-      // and slides controls back up with Queue/EQ cards.
+      // while keeping the bottom control cards visible.
       await tester.drag(
         find.byKey(const ValueKey('phone-cube-stage')),
         const Offset(-240, 0),
@@ -342,7 +355,7 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 450));
       expect(find.byType(LyricsView), findsOneWidget);
-      expect(find.byKey(const ValueKey('phone-eq-button')), findsNothing);
+      expect(find.byKey(const ValueKey('phone-eq-button')), findsOneWidget);
 
       // Swiping right once more returns to Cover cleanly.
       await tester.drag(

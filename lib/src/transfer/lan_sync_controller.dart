@@ -80,6 +80,7 @@ final class LanSyncController extends ChangeNotifier {
   _pendingTrackOffers = [];
 
   bool get isRunning => _service.isRunning;
+  bool get enabled => localLibrary.lanSyncEnabled;
   bool get isStarting => _starting;
   bool get isScanning => _scanning;
   bool get broadcastAvailable => _service.broadcastAvailable;
@@ -161,6 +162,18 @@ final class LanSyncController extends ChangeNotifier {
       if (peer.deviceId == deviceId) return true;
     }
     return false;
+  }
+
+  /// Only the settings switch changes startup intent. Discovery and direct
+  /// sends can start the service temporarily, and shutdown always stops it.
+  Future<void> setEnabled(bool value) async {
+    if (_disposed) return;
+    localLibrary.setLanSyncEnabled(value);
+    if (value) {
+      await start();
+    } else {
+      await stop();
+    }
   }
 
   Future<void> start() async {

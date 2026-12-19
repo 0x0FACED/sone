@@ -8,6 +8,40 @@ import 'package:sone/src/transfer/lan_sync.dart';
 import 'package:sone/src/transfer/lan_sync_controller.dart';
 
 void main() {
+  test('only explicit LAN sync choices survive service restarts', () async {
+    final dir = Directory.systemTemp.createTempSync('sone_sync_setting_');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    Future<void> session(
+      bool enabled, [
+      Future<void> Function(LanSyncController)? action,
+    ]) async {
+      final local = LocalLibraryController.openSync(
+        databasePath: '${dir.path}/local.sqlite',
+      );
+      final sync = LanSyncController(
+        localLibrary: local,
+        discoveryPort: 0,
+        loopbackOnly: true,
+      );
+      try {
+        expect(sync.enabled, enabled);
+        await action?.call(sync);
+      } finally {
+        await sync.stop();
+        sync.dispose();
+        await local.close();
+      }
+    }
+
+    await session(false, (sync) => sync.setEnabled(true));
+    await session(true, (sync) async {
+      await sync.setEnabled(false);
+      await sync.refreshDiscovery();
+      expect(sync.isRunning, isTrue);
+    });
+    await session(false);
+  });
+
   group('SyncAnnouncement', () {
     test('round-trips valid announcement payload', () {
       const original = SyncAnnouncement(

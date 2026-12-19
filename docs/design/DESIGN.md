@@ -10,6 +10,8 @@ bar (76–88 px). The prototype pins Now Playing at 1200 px and above, moves it
 to a drawer below 1200 px, and uses a navigation rail below 960 px. Below
 640 px, use a phone library, bottom navigation, a mini-player and a separate
 full-screen Now Playing route instead of desktop columns.
+Place folder rescan beside the Sone wordmark in the desktop sidebar and
+below the mark in the narrow rail, clear of the active page's controls.
 
 ## Visual system
 Initial tokens (adjust after reviewing the reference screenshots): background #121316, surface #191B1F, elevated #22252A, border #303339, foreground #F2F3F5, muted #A2A6AF, accent #A8D5BA. Validate contrast, including text over accent. Use one restrained accent for active states, not every button. Artwork provides color. No gratuitous gradients, glassmorphism, giant hero text, pills everywhere or dashboard cards around every section.
@@ -34,12 +36,16 @@ the heading row. Reserve that space so the filter and tracks don't move.
 Reduced motion keeps the icon static and switches the status immediately.
 
 ## Player
-Bottom bar: artwork/title/artist left; previous, play/pause, next, shuffle/repeat and seek centrally; queue and volume right. Seek preview and keyboard controls; no position jumps from stale updates. Right panel shows artwork and queue; allow queue reorder and removal. Use meaningful buffering/download status rather than pretending audio is playing.
+Bottom bar: artwork/title/artist left; previous, play/pause, next, shuffle/repeat and a narrower centered seek block (about 38% of the bar width); speed, equalizer/sleep/lyrics, queue and volume right. Phone Now Playing keeps the bottom cards (sleep timer, equalizer, speed and queue) pinned at the bottom on both Cover and Lyrics, with compact top padding for the header, tabs and track block. Support 0.5×–2× in 0.25× steps and persist the chosen speed. Seek preview and keyboard controls; no position jumps from stale updates. Right panel shows artwork and queue; allow queue reorder and removal. Use meaningful buffering/download status rather than pretending audio is playing.
 
 The mini and full player keep artist text visible while preparing audio;
 the play control communicates loading. Long titles and artist names use the
 same single-line scroll and fade reset. Player covers crossfade inside a
 fixed square; reduced motion uses static labels and an immediate cover swap.
+Phone Cover and Lyrics rotate as fixed-size faces. Animate the space above
+the transport controls without resizing the karaoke viewport during a turn.
+Ease the mini-player up from rest, without a fade, in both the library and
+detail sheets.
 On phones, album and artist detail sheets slide below the stationary wordmark
 and dismiss with the same downward gesture as playlists.
 On narrow screens the mini-player follows a downward drag. Dismissing it

@@ -76,7 +76,7 @@ void main() {
         DBusSignature('ox'),
       );
       expect(player.signals.single.signature, DBusSignature('x'));
-      for (final name in ['Volume', 'LoopStatus', 'Shuffle']) {
+      for (final name in ['Volume', 'Rate', 'LoopStatus', 'Shuffle']) {
         expect(
           player.properties.singleWhere((p) => p.name == name).access,
           DBusPropertyAccess.readwrite,
@@ -100,6 +100,9 @@ void main() {
       expect(initial['CanPause'], const DBusBoolean(false));
       expect(initial['CanSeek'], const DBusBoolean(false));
       expect(initial['CanControl'], const DBusBoolean(true));
+      expect(initial['Rate'], const DBusDouble(1));
+      expect(initial['MinimumRate'], const DBusDouble(0.5));
+      expect(initial['MaximumRate'], const DBusDouble(2));
       expect(initial['Metadata']!.asStringVariantDict(), isEmpty);
 
       for (final name in ['Raise', 'Quit']) {
@@ -208,9 +211,16 @@ void main() {
       expect(properties['CanGoNext'], const DBusBoolean(false));
       await command('Play');
       expect(playback.state.status, PlaybackStatus.playing);
+      await expectLater(
+        remote.setProperty(_player, 'Rate', const DBusDouble(2.5)),
+        throwsA(isA<DBusInvalidArgsException>()),
+      );
+      await remote.setProperty(_player, 'Rate', const DBusDouble(1.5));
+      expect(playback.state.playbackRate, 1.5);
+      expect(await remote.getProperty(_player, 'Rate'), const DBusDouble(1.5));
       await remote.setProperty(_player, 'Rate', const DBusDouble(0));
       expect(playback.state.status, PlaybackStatus.paused);
-      expect(await remote.getProperty(_player, 'Rate'), const DBusDouble(1));
+      expect(await remote.getProperty(_player, 'Rate'), const DBusDouble(1.5));
       await command('Stop');
       await command('Previous');
       expect(playback.state.status, PlaybackStatus.stopped);

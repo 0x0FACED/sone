@@ -603,17 +603,18 @@ final class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
 
         return SoneSwipeDismissSheet(
           scrollController: _scrollController,
-          overlay: hasCurrent
-              ? Positioned(
-                  left: SoneSpace.md,
-                  right: SoneSpace.md,
-                  bottom: SoneSpace.sm,
-                  child: MiniPlayer(
-                    model: model,
-                    onOpen: () => openNowPlayingSheet(context, model),
-                  ),
-                )
-              : null,
+          overlay: Positioned(
+            left: SoneSpace.md,
+            right: SoneSpace.md,
+            bottom: SoneSpace.sm,
+            child: MiniPlayerReveal(
+              visible: hasCurrent,
+              child: MiniPlayer(
+                model: model,
+                onOpen: () => openNowPlayingSheet(context, model),
+              ),
+            ),
+          ),
           child: CustomScrollView(
             controller: _scrollController,
             physics: const ClampingScrollPhysics(),

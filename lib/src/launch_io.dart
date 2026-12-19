@@ -14,6 +14,7 @@ import 'platform/android_storage.dart';
 import 'platform/audio_service_media.dart';
 import 'platform/desktop_share.dart';
 import 'platform/linux_audio_route.dart';
+import 'platform/linux_window.dart';
 import 'platform/mpris.dart';
 import 'platform/windows_media.dart';
 import 'playback.dart';
@@ -22,7 +23,6 @@ import 'shell/workspace.dart';
 import 'update/update_io.dart';
 
 const _androidStorageChannel = MethodChannel('dev.sone.sone/android_storage');
-const _desktopWindowChannel = MethodChannel('dev.sone.sone/desktop_window');
 
 Future<bool> launchNativeApp() async {
   final supported =
@@ -51,14 +51,17 @@ Future<bool> launchNativeApp() async {
 
   final linux = Platform.isLinux;
   final android = Platform.isAndroid;
+  final window = linux ? LinuxWindowController(localLibrary) : null;
+  await window?.restore();
   final audioRoute = linux ? LinuxAudioRouteMonitor.start(playback) : null;
   runApp(
     SoneApp(
       playback: playback,
       localLibrary: localLibrary,
+      linuxWindow: window,
       session: linux ? LinuxMusicSession() : null,
       autoStartSession: linux && _hasSavedTelegramSession(),
-      updates: createNativeUpdateController(),
+      updates: await createNativeUpdateController(),
       discoveryClient: Platform.isAndroid
           ? YoutubeExplodeDiscoveryClient()
           : Platform.isLinux || Platform.isMacOS || Platform.isWindows
@@ -76,13 +79,11 @@ Future<bool> launchNativeApp() async {
                   forceCleanCopy: forceCleanCopy,
                 ),
       closeAudioRouteMonitor: audioRoute?.close,
-      publishMediaControls: linux
+      publishMediaControls: window != null
           ? () async {
               final mpris = await MprisService.start(
                 playback,
-                onRaise: () async {
-                  await _desktopWindowChannel.invokeMethod<bool>('raiseWindow');
-                },
+                onRaise: window.raise,
                 resolveArtwork: (track) =>
                     localLibrary.resolveTrackArtwork(track, priority: true),
               );

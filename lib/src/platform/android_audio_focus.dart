@@ -6,7 +6,7 @@ import '../playback.dart';
 
 final class AndroidAudioFocus implements PlaybackFocus {
   final _manager = session.AndroidAudioManager();
-  final _losses = StreamController<void>.broadcast(sync: true);
+  final _events = StreamController<PlaybackFocusEvent>.broadcast(sync: true);
   bool _needsAbandon = false;
   ({Future<void> Function() promote, void Function() release})? _foreground;
 
@@ -20,14 +20,17 @@ final class AndroidAudioFocus implements PlaybackFocus {
   void unbindForeground() => _foreground = null;
 
   @override
-  Stream<void> get interruptions => Stream<void>.multi((events) {
-    final loss = _losses.stream.listen(events.addSync);
-    final noisy = _manager.becomingNoisyEventStream.listen(events.addSync);
-    events.onCancel = () async {
-      await loss.cancel();
-      await noisy.cancel();
-    };
-  });
+  Stream<PlaybackFocusEvent> get interruptions =>
+      Stream<PlaybackFocusEvent>.multi((events) {
+        final changes = _events.stream.listen(events.addSync);
+        final noisy = _manager.becomingNoisyEventStream.listen(
+          (_) => events.addSync(PlaybackFocusEvent.pause),
+        );
+        events.onCancel = () async {
+          await changes.cancel();
+          await noisy.cancel();
+        };
+      });
 
   @override
   Future<bool> request(bool Function() canStart) async {
@@ -45,9 +48,18 @@ final class AndroidAudioFocus implements PlaybackFocus {
             usage: session.AndroidAudioUsage.media,
             contentType: session.AndroidAudioContentType.music,
           ),
-          willPauseWhenDucked: true,
+          // Let Android deliver LOSS_TRANSIENT_CAN_DUCK instead of treating
+          // notification sounds as a full transient loss.
+          willPauseWhenDucked: false,
           onAudioFocusChanged: (focus) {
-            if (focus != session.AndroidAudioFocus.gain) _losses.add(null);
+            _events.add(switch (focus) {
+              session.AndroidAudioFocus.gain => PlaybackFocusEvent.restore,
+              session.AndroidAudioFocus.lossTransientCanDuck =>
+                PlaybackFocusEvent.duck,
+              session.AndroidAudioFocus.lossTransient =>
+                PlaybackFocusEvent.transientPause,
+              _ => PlaybackFocusEvent.pause,
+            });
           },
         ),
       );

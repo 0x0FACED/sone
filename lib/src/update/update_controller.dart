@@ -28,6 +28,7 @@ final class UpdateController extends ChangeNotifier {
     required Future<bool> Function(Uri) openReleasePage,
     AndroidUpdates? android,
     VoidCallback? close,
+    this.previewBuild = false,
   }) : _readInstalledVersion = installedVersion,
        _latestRelease = latestRelease,
        _openReleasePage = openReleasePage,
@@ -39,6 +40,10 @@ final class UpdateController extends ChangeNotifier {
   final Future<bool> Function(Uri) _openReleasePage;
   final AndroidUpdates? _android;
   final VoidCallback? _close;
+
+  /// Side-by-side preview builds use a different application ID/signature and
+  /// cannot install the production APK in-app.
+  final bool previewBuild;
   String? _installedVersion;
   GitHubRelease? _release;
   String? _apkPath;

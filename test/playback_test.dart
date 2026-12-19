@@ -3,8 +3,16 @@ import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sone/src/library.dart';
 import 'package:sone/src/playback.dart';
+import 'package:sone/src/playback_rate.dart';
 
 void main() {
+  Future<void> waitFor(bool Function() condition) async {
+    for (var i = 0; i < 200 && !condition(); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 2));
+    }
+    expect(condition(), isTrue);
+  }
+
   late _FakeAudio engine;
   late PlaybackController playback;
 
@@ -322,6 +330,71 @@ void main() {
       },
     );
 
+    test(
+      'ducking lowers engine volume and restore keeps the user volume',
+      () async {
+        await playback.setVolume(0.8);
+        await playback.setQueue([_firstFile]);
+        expect(playback.state.status, PlaybackStatus.playing);
+        expect(engine.volume, closeTo(0.8, 1e-9));
+
+        focus.duck();
+        await waitFor(() => (engine.volume - 0.16).abs() < 1e-9);
+        expect(playback.state.volume, closeTo(0.8, 1e-9));
+        expect(playback.state.status, PlaybackStatus.playing);
+
+        await playback.setVolume(0.5);
+        expect(playback.state.volume, closeTo(0.5, 1e-9));
+        expect(engine.volume, closeTo(0.1, 1e-9));
+
+        focus.restore();
+        await waitFor(() => (engine.volume - 0.5).abs() < 1e-9);
+        expect(playback.state.volume, closeTo(0.5, 1e-9));
+        expect(playback.state.status, PlaybackStatus.playing);
+      },
+    );
+
+    test(
+      'transient focus loss pauses without releasing focus and resumes on gain',
+      () async {
+        await playback.setQueue([_firstFile]);
+        expect(focus.requests, 1);
+        expect(engine.playing, isTrue);
+
+        focus.transientInterrupt();
+        await waitFor(
+          () =>
+              !engine.playing && playback.state.status == PlaybackStatus.paused,
+        );
+        expect(focus.releases, 0);
+
+        focus.restore();
+        await waitFor(
+          () =>
+              engine.playing && playback.state.status == PlaybackStatus.playing,
+        );
+        expect(focus.releases, 0);
+        expect(engine.playCount, 2);
+      },
+    );
+
+    test(
+      'explicit pause during a transient interruption cancels automatic resume',
+      () async {
+        await playback.setQueue([_firstFile]);
+        focus.transientInterrupt();
+        await waitFor(() => !engine.playing);
+
+        await playback.pause();
+        expect(focus.releases, 1);
+        focus.restore();
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        expect(engine.playing, isFalse);
+        expect(playback.state.status, PlaybackStatus.paused);
+        expect(engine.playCount, 1);
+      },
+    );
+
     test('route loss cancels auto-advance while the next file loads', () async {
       final started = Completer<void>();
       final download = Completer<String>();
@@ -582,6 +655,43 @@ void main() {
     expect(engine.volume, 1);
   });
 
+  test('playback rate supports the 0.25 step range and stays set', () async {
+    for (final rate in playbackRateOptions) {
+      await playback.setPlaybackRate(rate);
+      expect(playback.state.playbackRate, rate);
+      expect(engine.rate, rate);
+      expect(formatPlaybackRate(rate), isNotEmpty);
+    }
+
+    await playback.setPlaybackRate(0.6);
+    expect(playback.state.playbackRate, 0.5);
+    expect(engine.rate, 0.5);
+
+    await playback.setPlaybackRate(1.37);
+    expect(playback.state.playbackRate, 1.25);
+    expect(engine.rate, 1.25);
+
+    await playback.setPlaybackRate(4);
+    expect(playback.state.playbackRate, 2.0);
+    expect(engine.rate, 2.0);
+
+    await playback.setPlaybackRate(-1);
+    expect(playback.state.playbackRate, 0.5);
+    expect(engine.rate, 0.5);
+
+    await playback.setPlaybackRate(1.5);
+    await playback.setQueue([_firstFile, _secondFile]);
+    await playback.next();
+    expect(playback.state.playbackRate, 1.5);
+    expect(engine.rate, 1.5);
+
+    await expectLater(
+      playback.setPlaybackRate(double.nan),
+      throwsA(isA<PlaybackException>()),
+    );
+    expect(playback.state.playbackRate, 1.5);
+  });
+
   test('disposal does not wait for or play a pending download', () async {
     final started = Completer<void>();
     final download = Completer<String>();
@@ -676,7 +786,9 @@ final _thirdFile = PlayableTrack(_third, () async => '/third');
 final _otherChatFile = PlayableTrack(_otherChat, () async => '/other-chat');
 
 final class _FakeFocus implements PlaybackFocus {
-  final _interruptions = StreamController<void>.broadcast(sync: true);
+  final _interruptions = StreamController<PlaybackFocusEvent>.broadcast(
+    sync: true,
+  );
   bool granted = true;
   int requests = 0;
   int releases = 0;
@@ -685,7 +797,7 @@ final class _FakeFocus implements PlaybackFocus {
   Completer<void>? released;
 
   @override
-  Stream<void> get interruptions => _interruptions.stream;
+  Stream<PlaybackFocusEvent> get interruptions => _interruptions.stream;
 
   @override
   Future<bool> request(bool Function() canStart) async {
@@ -705,12 +817,19 @@ final class _FakeFocus implements PlaybackFocus {
     released = null;
   }
 
-  void interrupt() => _interruptions.add(null);
+  void interrupt() => _interruptions.add(PlaybackFocusEvent.pause);
+
+  void transientInterrupt() =>
+      _interruptions.add(PlaybackFocusEvent.transientPause);
+
+  void duck() => _interruptions.add(PlaybackFocusEvent.duck);
+
+  void restore() => _interruptions.add(PlaybackFocusEvent.restore);
 
   Future<void> close() => _interruptions.close();
 }
 
-final class _FakeAudio implements AudioEngine {
+final class _FakeAudio implements PlaybackRateAudioEngine {
   Duration duration = const Duration(seconds: 10);
   final _events = StreamController<AudioEvent>.broadcast(sync: true);
   String? loadedPath;
@@ -720,6 +839,7 @@ final class _FakeAudio implements AudioEngine {
   int playCount = 0;
   bool disposed = false;
   double volume = 1;
+  double rate = 1;
   Duration seekCorrection = Duration.zero;
   Completer<void>? seekStarted;
   Completer<Duration?>? _pendingSeek;
@@ -773,6 +893,11 @@ final class _FakeAudio implements AudioEngine {
   @override
   Future<void> setVolume(double value) async {
     volume = value;
+  }
+
+  @override
+  Future<void> setRate(double value) async {
+    rate = value;
   }
 
   void send(Duration position, int session) {

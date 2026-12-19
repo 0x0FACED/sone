@@ -8,7 +8,10 @@ import '../equalizer.dart';
 import '../playback.dart';
 
 final class MediaKitAudioEngine
-    implements CrossfadeAudioEngine, EqualizerAudioEngine {
+    implements
+        CrossfadeAudioEngine,
+        EqualizerAudioEngine,
+        PlaybackRateAudioEngine {
   MediaKitAudioEngine({bool deferInitialization = false}) {
     _primary = _createSlot();
     _active = _primary;
@@ -32,6 +35,7 @@ final class MediaKitAudioEngine
   String? _preparedPath;
   _FadeSession? _fade;
   double _volume = 1;
+  double _rate = 1;
   EqualizerPrefs _equalizer = EqualizerPrefs();
   EqualizerPrefs _appliedEqualizer = EqualizerPrefs();
   Timer? _eqCooldown;
@@ -76,6 +80,7 @@ final class MediaKitAudioEngine
 
   _PlayerSlot _createSlot() => _PlayerSlot(
     initialEqualizer: _equalizer,
+    initialRate: _rate,
     onProgress: _onSlotProgress,
     onEnded: _onSlotEnded,
     onFailed: _onSlotFailed,
@@ -402,6 +407,16 @@ final class MediaKitAudioEngine
   }
 
   @override
+  Future<void> setRate(double rate) async {
+    if (_disposed) return;
+    _rate = rate;
+    await Future.wait([
+      _primary.setRate(rate),
+      if (_secondary != null) _secondary!.setRate(rate),
+    ]);
+  }
+
+  @override
   Future<void> setEqualizer(EqualizerPrefs prefs) async {
     if (_disposed) return;
     _equalizer = prefs;
@@ -470,10 +485,12 @@ final class _FadeSession {
 final class _PlayerSlot {
   _PlayerSlot({
     required EqualizerPrefs initialEqualizer,
+    required double initialRate,
     required this.onProgress,
     required this.onEnded,
     required this.onFailed,
-  }) : _equalizer = initialEqualizer;
+  }) : _equalizer = initialEqualizer,
+       _rate = initialRate;
 
   final void Function(
     _PlayerSlot slot,
@@ -497,6 +514,7 @@ final class _PlayerSlot {
   bool _supportsVolumeGain = false;
   double _gain = 1.0;
   double _masterVolume = 1.0;
+  double _rate;
   EqualizerPrefs _equalizer;
   String _lastSetAfSpec = '';
   bool _filterMounted = false;
@@ -694,6 +712,8 @@ final class _PlayerSlot {
       if (!identical(_opening, request)) return null;
       await _applyVolumeAndGain();
       if (!identical(_opening, request)) return null;
+      await _applyRate();
+      if (!identical(_opening, request)) return null;
       if (_lastSetAfSpec != _equalizer.buildMpvFilter()) {
         await _mountFilter();
         if (!identical(_opening, request)) return null;
@@ -829,6 +849,17 @@ final class _PlayerSlot {
   Future<void> setMasterVolume(double masterVolume) async {
     _masterVolume = masterVolume;
     await _applyMasterVolume();
+  }
+
+  Future<void> setRate(double rate) async {
+    _rate = rate;
+    await _applyRate();
+  }
+
+  Future<void> _applyRate() async {
+    final native = _native;
+    if (native == null) return;
+    await native.setRate(_rate);
   }
 
   Future<void> setGain(double gain) async {

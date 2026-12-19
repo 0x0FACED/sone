@@ -76,6 +76,7 @@ final class _SettingsViewState extends State<SettingsView> {
       model.crossfade,
       model.equalizer,
       model.networkProxy,
+      ?model.linuxWindow,
       ?widget.localLibrary,
       ?widget.session,
     ];
@@ -281,6 +282,18 @@ final class _SettingsViewState extends State<SettingsView> {
                   value: accentPrefs.followArtwork,
                   onChanged: (value) => model.setAccent(followArtwork: value),
                 ),
+                if (model.linuxWindow case final window?)
+                  _SwitchRow(
+                    icon: Icons.web_asset_outlined,
+                    title: l10n.hideTitleBar,
+                    subtitle: window.showRestartHint
+                        ? l10n.titleBarRestartHint
+                        : l10n.hideTitleBarHint,
+                    switchKey: const ValueKey('hide-title-bar-switch'),
+                    value: window.titleBarHidden,
+                    onChanged: (hidden) =>
+                        unawaited(window.setTitleBarHidden(hidden)),
+                  ),
               ],
             ),
             _SettingsGroup(
@@ -1364,7 +1377,12 @@ final class _AboutSectionBody extends StatelessWidget {
                   ),
                 if (status == UpdateStatus.available)
                   if (!updates.supportsAndroidInstall)
-                    Text(l10n.updatePortableHint, style: SoneType.caption)
+                    Text(
+                      updates.previewBuild
+                          ? l10n.updatePreviewHint
+                          : l10n.updatePortableHint,
+                      style: SoneType.caption,
+                    )
                   else if (release?.androidApk == null)
                     Text(l10n.updateNoVerifiedApk, style: SoneType.caption),
               ],

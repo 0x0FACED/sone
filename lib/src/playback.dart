@@ -3,6 +3,7 @@ import 'dart:math';
 
 import 'equalizer.dart';
 import 'library.dart';
+import 'playback_rate.dart';
 
 enum PlaybackStatus { stopped, paused, playing }
 
@@ -31,6 +32,7 @@ final class PlaybackSnapshot {
     this.position = Duration.zero,
     this.duration = Duration.zero,
     this.volume = 1,
+    this.playbackRate = 1,
     this.upcoming = const [],
     this.shuffle = false,
     this.repeat = RepeatMode.off,
@@ -47,6 +49,7 @@ final class PlaybackSnapshot {
   final Duration position;
   final Duration duration;
   final double volume;
+  final double playbackRate;
   final List<Track> upcoming;
   final bool shuffle;
   final RepeatMode repeat;
@@ -144,10 +147,31 @@ abstract interface class EqualizerAudioEngine implements AudioEngine {
   Future<void> setEqualizer(EqualizerPrefs prefs);
 }
 
-/// System audio focus, when required by the platform. Interruption events only
-/// pause playback; a new play command is always required to resume.
+/// Optional audio engine capability for changing playback speed.
+abstract interface class PlaybackRateAudioEngine implements AudioEngine {
+  Future<void> setRate(double rate);
+}
+
+/// Changes to platform audio focus.
+enum PlaybackFocusEvent {
+  /// Hard focus loss (or output route loss): pause and release focus.
+  pause,
+
+  /// Short interruption (call, navigation, transient focus request): pause,
+  /// keep the focus request, and resume on [restore].
+  transientPause,
+
+  /// Another app is playing a short duckable sound (e.g. a notification):
+  /// lower playback volume without changing the user's volume setting.
+  duck,
+
+  /// Audio focus is available again: restore ducked volume and resume after
+  /// a [transientPause].
+  restore,
+}
+
 abstract interface class PlaybackFocus {
-  Stream<void> get interruptions;
+  Stream<PlaybackFocusEvent> get interruptions;
   Future<bool> request(bool Function() canStart);
   Future<void> abandon();
 }
@@ -161,7 +185,7 @@ final class PlaybackController {
   }) : _advanceOnEnd = advanceOnEnd,
        _focus = focus {
     _events = _engine.events.listen(_onAudioEvent);
-    _interruptions = focus?.interruptions.listen((_) => pause().ignore());
+    _interruptions = focus?.interruptions.listen(_onFocusEvent);
   }
 
   final AudioEngine _engine;
@@ -186,6 +210,8 @@ final class PlaybackController {
   bool _opened = false;
   bool _disposed = false;
   bool _hasFocus = false;
+  bool _ducked = false;
+  bool _resumeAfterFocusGain = false;
   int _pauseGeneration = 0;
   PlaybackStatus _intent = PlaybackStatus.stopped;
   Duration _crossfadeDuration = Duration.zero;
@@ -201,6 +227,88 @@ final class PlaybackController {
   static const _maxCrossfade = Duration(seconds: 6);
   static const _prepareLead = Duration(seconds: 4);
   static const _minCrossfadeRemaining = Duration(milliseconds: 250);
+  static const double _duckVolumeFactor = 0.2;
+
+  double get _effectiveVolume =>
+      state.volume * (_ducked ? _duckVolumeFactor : 1.0);
+
+  void _onFocusEvent(PlaybackFocusEvent event) {
+    switch (event) {
+      case PlaybackFocusEvent.pause:
+        _resumeAfterFocusGain = false;
+        unawaited(_pauseFromFocus(releaseFocus: true, resumeOnGain: false));
+      case PlaybackFocusEvent.transientPause:
+        unawaited(_pauseFromFocus(releaseFocus: false, resumeOnGain: true));
+      case PlaybackFocusEvent.duck:
+        unawaited(_setDucked(true));
+      case PlaybackFocusEvent.restore:
+        unawaited(_handleFocusRestore());
+    }
+  }
+
+  Future<void> _pauseFromFocus({
+    required bool releaseFocus,
+    required bool resumeOnGain,
+  }) async {
+    if (_disposed) return;
+    _resumeAfterFocusGain = resumeOnGain;
+    if (_intent != PlaybackStatus.playing) {
+      if (releaseFocus && _hasFocus) {
+        await _serialize(_releaseFocus);
+      }
+      return;
+    }
+    _intent = PlaybackStatus.paused;
+    _pauseGeneration++;
+    final session = _session;
+    await _serialize(() async {
+      try {
+        if (_isCurrent(session) &&
+            _opened &&
+            state.status == PlaybackStatus.playing) {
+          await _engine.pause();
+          if (_isCurrent(session)) {
+            _publish(status: PlaybackStatus.paused);
+          }
+        }
+      } catch (_) {
+        if (!_isCurrent(session)) return;
+        _finish(
+          error: const PlaybackException('Could not control audio playback.'),
+        );
+      } finally {
+        if (releaseFocus) await _releaseFocus();
+      }
+    });
+  }
+
+  Future<void> _setDucked(bool ducked) async {
+    if (_disposed || _ducked == ducked) return;
+    _ducked = ducked;
+    final volume = _effectiveVolume;
+    await _serialize(() async {
+      if (_disposed || _ducked != ducked) return;
+      try {
+        await _engine.setVolume(volume);
+      } catch (_) {
+        // Focus ducking is best-effort; retain playback state.
+      }
+    });
+  }
+
+  Future<void> _handleFocusRestore() async {
+    if (_disposed) return;
+    if (_ducked) await _setDucked(false);
+    if (_disposed) return;
+    final shouldResume = _resumeAfterFocusGain;
+    _resumeAfterFocusGain = false;
+    if (shouldResume &&
+        _intent == PlaybackStatus.paused &&
+        _index != -1 &&
+        _hasFocus) {
+      await play();
+    }
+  }
 
   Duration get crossfadeDuration => _crossfadeDuration;
   bool get stopAfterCurrentTrack => _state.stopAfterCurrentTrack;
@@ -441,6 +549,7 @@ final class PlaybackController {
 
   Future<void> play() async {
     if (_disposed || _index == -1) return;
+    _resumeAfterFocusGain = false;
     if (!_opened) {
       _intent = PlaybackStatus.playing;
       await (_loading ?? _select(_index, _intent));
@@ -463,7 +572,12 @@ final class PlaybackController {
   }
 
   Future<void> pause() async {
-    if (_disposed || _intent != PlaybackStatus.playing) return;
+    if (_disposed) return;
+    _resumeAfterFocusGain = false;
+    if (_intent != PlaybackStatus.playing) {
+      if (_hasFocus) await _serialize(_releaseFocus);
+      return;
+    }
     _intent = PlaybackStatus.paused;
     _pauseGeneration++;
     final session = _session;
@@ -522,13 +636,35 @@ final class PlaybackController {
     await _serialize(() async {
       if (_disposed || value == state.volume) return;
       try {
-        await _engine.setVolume(value);
+        await _engine.setVolume(value * (_ducked ? _duckVolumeFactor : 1.0));
       } catch (_) {
         if (!_disposed) {
           throw const PlaybackException('Could not change playback volume.');
         }
       }
       if (!_disposed) _publish(volume: value);
+    });
+  }
+
+  Future<void> setPlaybackRate(double rate) async {
+    if (_disposed) return;
+    if (!rate.isFinite) {
+      throw const PlaybackException('Invalid playback speed.');
+    }
+    final value = normalizePlaybackRate(rate);
+    await _serialize(() async {
+      if (_disposed || value == state.playbackRate) return;
+      final engine = _engine;
+      if (engine is PlaybackRateAudioEngine) {
+        try {
+          await engine.setRate(value);
+        } catch (_) {
+          if (!_disposed) {
+            throw const PlaybackException('Could not change playback speed.');
+          }
+        }
+      }
+      if (!_disposed) _publish(playbackRate: value);
     });
   }
 
@@ -581,6 +717,7 @@ final class PlaybackController {
     bool clearStopAfterCurrentTrack = false,
   }) {
     if (_disposed) return Future<void>.value();
+    _resumeAfterFocusGain = false;
     final session = _invalidate();
     queueChanged = queueChanged || index != _index;
     _index = index;
@@ -721,6 +858,14 @@ final class PlaybackController {
   }
 
   Future<void> _releaseFocus() async {
+    if (_ducked) {
+      _ducked = false;
+      try {
+        await _engine.setVolume(state.volume);
+      } catch (_) {
+        // Ignore volume restoration failure while releasing focus.
+      }
+    }
     if (!_hasFocus) return;
     _hasFocus = false;
     try {
@@ -1071,6 +1216,7 @@ final class PlaybackController {
     bool clearStopAfterCurrentTrack = false,
   }) {
     final session = _invalidate();
+    _resumeAfterFocusGain = false;
     _intent = PlaybackStatus.stopped;
     _publish(
       status: PlaybackStatus.stopped,
@@ -1126,6 +1272,7 @@ final class PlaybackController {
     Duration? position,
     Duration? duration,
     double? volume,
+    double? playbackRate,
     List<Track>? upcoming,
     bool? shuffle,
     RepeatMode? repeat,
@@ -1144,6 +1291,7 @@ final class PlaybackController {
     duration ??= previous.duration;
     position = _bound(position ?? previous.position, duration);
     volume ??= previous.volume;
+    playbackRate ??= previous.playbackRate;
     canSeek ??= previous.canSeek;
     stopAfterCurrentTrack ??= previous.stopAfterCurrentTrack;
     upcoming ??= previous.upcoming;
@@ -1158,6 +1306,7 @@ final class PlaybackController {
         position == previous.position &&
         duration == previous.duration &&
         volume == previous.volume &&
+        playbackRate == previous.playbackRate &&
         identical(upcoming, previous.upcoming) &&
         shuffle == previous.shuffle &&
         repeat == previous.repeat &&
@@ -1176,6 +1325,7 @@ final class PlaybackController {
         position: position,
         duration: duration,
         volume: volume,
+        playbackRate: playbackRate,
         upcoming: upcoming,
         shuffle: shuffle,
         repeat: repeat,

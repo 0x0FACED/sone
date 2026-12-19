@@ -11,7 +11,9 @@ import '../local/local_library.dart';
 import '../local/remote_lyrics.dart';
 import '../lyrics.dart';
 import '../network_proxy.dart';
+import '../platform/linux_window.dart';
 import '../playback.dart';
+import '../playback_rate.dart';
 import '../session/session.dart';
 import '../transfer/lan_sync_controller.dart';
 import 'demo_audio.dart';
@@ -98,6 +100,7 @@ final class ShellController extends ChangeNotifier {
   ShellController({
     required PlaybackController playback,
     LocalLibraryController? localLibrary,
+    this.linuxWindow,
     LanSyncController? lanSync,
     LyricsResolver? lyricsResolver,
     MusicSession? session,
@@ -144,6 +147,14 @@ final class ShellController extends ChangeNotifier {
     equalizer.value =
         equalizerOverride ?? localLibrary?.equalizerPrefs ?? EqualizerPrefs();
     _playback.setEqualizer(equalizer.value);
+    if (localLibrary != null) {
+      _playback.setShuffle(localLibrary.shuffle);
+      _playback.setRepeat(localLibrary.repeat);
+      final rate = normalizePlaybackRate(localLibrary.playbackRate);
+      if (rate != playback.state.playbackRate) {
+        _run(_playback.setPlaybackRate(rate));
+      }
+    }
     networkProxy.value =
         networkProxyOverride ??
         localLibrary?.networkProxyPrefs ??
@@ -175,6 +186,7 @@ final class ShellController extends ChangeNotifier {
 
   final PlaybackController _playback;
   final LocalLibraryController? _localLibrary;
+  final LinuxWindowController? linuxWindow;
   final LanSyncController? _lanSync;
   final LyricsResolver? _lyricsResolver;
   final MusicSession? _session;
@@ -256,6 +268,7 @@ final class ShellController extends ChangeNotifier {
   bool get shuffle => _state.shuffle;
   RepeatMode get repeat => _state.repeat;
   double get volume => _state.volume;
+  double get playbackRate => _state.playbackRate;
   ShellTrack? get current => _current;
   bool get miniPlayerVisible => _current != null && !_miniPlayerDismissed;
   bool get canPrevious => _state.canPrevious || _state.canSeek;
@@ -1202,6 +1215,13 @@ final class ShellController extends ChangeNotifier {
 
   void setVolume(double volume) => _run(_playback.setVolume(volume));
 
+  void setPlaybackRate(double rate) {
+    if (_disposed) return;
+    final normalized = normalizePlaybackRate(rate);
+    if (normalized == _state.playbackRate) return;
+    _run(_playback.setPlaybackRate(normalized));
+  }
+
   void toggleShuffle() {
     final state = _playback.state;
     if (state.track != null) _playback.setShuffle(!state.shuffle);
@@ -1304,6 +1324,9 @@ final class ShellController extends ChangeNotifier {
         crossfade.value != local.crossfadePrefs) {
       crossfade.value = local.crossfadePrefs;
       _playback.setCrossfade(crossfade.value.duration);
+    }
+    if (local != null && playbackRate != local.playbackRate) {
+      _run(_playback.setPlaybackRate(local.playbackRate));
     }
     if (local != null && uiScale.value != local.uiScale) {
       uiScale.value = normalizeUiScale(local.uiScale);
@@ -1458,6 +1481,14 @@ final class ShellController extends ChangeNotifier {
     );
   }
 
+  void _savePlaybackModes() {
+    final current = _playback.state;
+    _localLibrary?.setPlaybackModes(
+      shuffle: current.shuffle,
+      repeat: current.repeat,
+    );
+  }
+
   void _readPlayback(PlaybackSnapshot state, {bool initial = false}) {
     if (!initial &&
         _session != null &&
@@ -1467,6 +1498,15 @@ final class ShellController extends ChangeNotifier {
     }
     final before = _state;
     _state = state;
+    if (before.shuffle != state.shuffle || before.repeat != state.repeat) {
+      _savePlaybackModes();
+    }
+    if (before.playbackRate != state.playbackRate) {
+      final local = _localLibrary;
+      if (local != null && local.playbackRate != state.playbackRate) {
+        unawaited(local.setPlaybackRate(state.playbackRate));
+      }
+    }
     final track = state.track;
     final trackChanged = !identical(track, _current?._track);
     final revealMiniPlayer =
@@ -1500,6 +1540,7 @@ final class ShellController extends ChangeNotifier {
         before.status != state.status ||
         before.duration != state.duration ||
         before.volume != state.volume ||
+        before.playbackRate != state.playbackRate ||
         before.shuffle != state.shuffle ||
         before.repeat != state.repeat ||
         before.canSeek != state.canSeek ||
@@ -1554,6 +1595,8 @@ final class ShellController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    // The final media command may still be queued on the snapshot stream.
+    _savePlaybackModes();
     if (_eqSaveTimer != null) {
       _eqSaveTimer!.cancel();
       _eqSaveTimer = null;

@@ -7,10 +7,12 @@ import 'package:flutter/material.dart';
 import '../../l10n/generated/app_localizations.dart';
 import '../equalizer.dart';
 import '../playback.dart' as playback show RepeatMode;
+import '../playback_rate.dart';
 import 'artwork.dart';
 import 'components.dart';
 import 'design.dart';
 import 'equalizer_sheet.dart';
+import 'playback_speed_sheet.dart';
 import 'sleep_timer_sheet.dart';
 import 'lyrics_view.dart';
 import 'model.dart';
@@ -50,8 +52,8 @@ final class DesktopPlayerBar extends StatelessWidget {
           child: LayoutBuilder(
             builder: (context, constraints) {
               final wide = constraints.maxWidth >= 740;
-              final centerWidth = (constraints.maxWidth * 0.48)
-                  .clamp(240.0, 520.0)
+              final centerWidth = (constraints.maxWidth * 0.38)
+                  .clamp(240.0, 416.0)
                   .toDouble();
               return Row(
                 spacing: SoneSpace.md,
@@ -94,7 +96,8 @@ final class DesktopPlayerBar extends StatelessWidget {
                       mainAxisAlignment: MainAxisAlignment.end,
                       spacing: SoneSpace.xs,
                       children: [
-                        if (constraints.maxWidth >= 860) ...[
+                        if (constraints.maxWidth >= 920) ...[
+                          _PlaybackSpeedMenuButton(model: model),
                           ValueListenableBuilder<EqualizerPrefs>(
                             valueListenable: model.equalizer,
                             builder: (context, eq, _) => SoneIconButton(
@@ -153,7 +156,8 @@ final class DesktopPlayerBar extends StatelessWidget {
                               size: 20,
                               color:
                                   model.equalizer.value.enabled ||
-                                      model.hasSleepTimer
+                                      model.hasSleepTimer ||
+                                      (model.playbackRate - 1.0).abs() > 1e-9
                                   ? SonePalette.of(context).accent
                                   : SonePalette.muted,
                             ),
@@ -168,7 +172,11 @@ final class DesktopPlayerBar extends StatelessWidget {
                               side: BorderSide(color: SonePalette.cardBorder),
                             ),
                             onSelected: (value) {
-                              if (value == 'eq') {
+                              if (value == 'speed') {
+                                unawaited(
+                                  showPlaybackSpeedSheet(context, model),
+                                );
+                              } else if (value == 'eq') {
                                 unawaited(showEqualizerSheet(context, model));
                               } else if (value == 'sleep') {
                                 unawaited(showSleepTimerSheet(context, model));
@@ -177,6 +185,21 @@ final class DesktopPlayerBar extends StatelessWidget {
                               }
                             },
                             itemBuilder: (context) => [
+                              PopupMenuItem(
+                                value: 'speed',
+                                child: ListTile(
+                                  dense: true,
+                                  contentPadding: EdgeInsets.zero,
+                                  leading: const Icon(
+                                    Icons.speed_rounded,
+                                    size: 18,
+                                  ),
+                                  title: Text(
+                                    '${l10n.playbackSpeed} · '
+                                    '${formatPlaybackRate(model.playbackRate)}',
+                                  ),
+                                ),
+                              ),
                               PopupMenuItem(
                                 value: 'eq',
                                 child: ListTile(
@@ -436,7 +459,7 @@ final class MiniPlayerReveal extends StatelessWidget {
       ignoring: !visible,
       child: AnimatedSwitcher(
         duration: duration,
-        switchInCurve: reduceMotion ? Curves.linear : Curves.easeOutCubic,
+        switchInCurve: reduceMotion ? Curves.linear : Curves.easeInOutSine,
         switchOutCurve: reduceMotion ? Curves.linear : Curves.easeInCubic,
         layoutBuilder: (currentChild, previousChildren) => Stack(
           alignment: Alignment.bottomCenter,
@@ -447,7 +470,7 @@ final class MiniPlayerReveal extends StatelessWidget {
             begin: const Offset(0, 1.15),
             end: Offset.zero,
           ).animate(animation),
-          child: widget,
+          child: RepaintBoundary(child: widget),
         ),
         child: visible ? child : const SizedBox.shrink(),
       ),
@@ -683,7 +706,6 @@ final class NowPlayingPage extends StatefulWidget {
 final class _NowPlayingPageState extends State<NowPlayingPage>
     with SingleTickerProviderStateMixin {
   final _scrollController = ScrollController();
-  final _lyricsViewKey = GlobalKey();
   late final AnimationController _cubeController;
   double _dragStartValue = 0;
   bool _dragging = false;
@@ -710,17 +732,18 @@ final class _NowPlayingPageState extends State<NowPlayingPage>
     }
   }
 
-  void _animateToPhase(double target) {
+  void _animateToPhase(double target, {bool fromDrag = false}) {
     if (MediaQuery.disableAnimationsOf(context)) {
       _cubeController.value = target;
       _normalizePhaseIfIdle();
       return;
     }
+    final distance = (target - _cubeController.value).abs();
     _cubeController
         .animateTo(
           target,
-          duration: const Duration(milliseconds: 380),
-          curve: Curves.easeOutCubic,
+          duration: Duration(milliseconds: (380 * distance).round()),
+          curve: fromDrag ? Curves.easeOutSine : Curves.easeInOutSine,
         )
         .whenCompleteOrCancel(_normalizePhaseIfIdle);
   }
@@ -762,12 +785,13 @@ final class _NowPlayingPageState extends State<NowPlayingPage>
     } else {
       target = value.roundToDouble();
     }
-    _animateToPhase(target.clamp(_dragStartValue - 1.0, _dragStartValue + 1.0));
+    final start = _dragStartValue.roundToDouble();
+    _animateToPhase(target.clamp(start - 1, start + 1), fromDrag: true);
   }
 
   void _onHorizontalDragCancel() {
     _dragging = false;
-    _animateToPhase(_cubeController.value.roundToDouble());
+    _animateToPhase(_cubeController.value.roundToDouble(), fromDrag: true);
   }
 
   void _showQueue(BuildContext context) {
@@ -815,7 +839,7 @@ final class _NowPlayingPageState extends State<NowPlayingPage>
       48.0,
       titleHeight + SoneSpace.xs + subtitleHeight,
     );
-    return SoneSpace.sm + SoneSpace.md + labelsHeight + 2.0;
+    return SoneSpace.sm + labelsHeight;
   }
 
   Widget _buildCoverFace(
@@ -892,7 +916,7 @@ final class _NowPlayingPageState extends State<NowPlayingPage>
                 ),
               ),
             ),
-            const SizedBox(height: SoneSpace.md),
+            const SizedBox(height: SoneSpace.sm),
             Row(
               children: [
                 Expanded(
@@ -925,13 +949,7 @@ final class _NowPlayingPageState extends State<NowPlayingPage>
             child: content,
           );
         }
-        return Align(
-          alignment: Alignment.topCenter,
-          child: Padding(
-            padding: const EdgeInsets.only(top: SoneSpace.sm),
-            child: content,
-          ),
-        );
+        return Align(alignment: Alignment.topCenter, child: content);
       },
     );
   }
@@ -943,7 +961,7 @@ final class _NowPlayingPageState extends State<NowPlayingPage>
       children: [
         if (track != null)
           Padding(
-            padding: const EdgeInsets.symmetric(vertical: SoneSpace.xs),
+            padding: const EdgeInsets.only(bottom: SoneSpace.xs),
             child: Row(
               spacing: SoneSpace.sm,
               children: [
@@ -974,7 +992,6 @@ final class _NowPlayingPageState extends State<NowPlayingPage>
           ),
         Expanded(
           child: LyricsView(
-            key: _lyricsViewKey,
             state: model.lyrics,
             position: model.position,
             canSeek: model.canSeek,
@@ -988,11 +1005,7 @@ final class _NowPlayingPageState extends State<NowPlayingPage>
     );
   }
 
-  Widget _buildBottomCards(
-    BuildContext context,
-    ShellTrack? upcoming, {
-    bool compact = false,
-  }) {
+  Widget _buildBottomCards(BuildContext context, {bool compact = false}) {
     final l10n = AppLocalizations.of(context);
     final model = widget.model;
     final palette = SonePalette.of(context);
@@ -1082,6 +1095,14 @@ final class _NowPlayingPageState extends State<NowPlayingPage>
             ),
           ),
           buildIcon(
+            key: const ValueKey('phone-speed-button'),
+            icon: Icons.speed_rounded,
+            tooltip: l10n.playbackSpeed,
+            active: (model.playbackRate - 1.0).abs() > 1e-9,
+            badgeText: formatPlaybackRate(model.playbackRate),
+            onTap: () => unawaited(showPlaybackSpeedSheet(context, model)),
+          ),
+          buildIcon(
             icon: Icons.queue_music_rounded,
             tooltip: l10n.queue,
             active: false,
@@ -1089,6 +1110,114 @@ final class _NowPlayingPageState extends State<NowPlayingPage>
           ),
         ],
       ),
+    );
+  }
+
+  Widget _buildPlayerBody(BuildContext context, BoxConstraints constraints) {
+    final model = widget.model;
+    final textScaler = MediaQuery.textScalerOf(context);
+    final stageWidth = math.max(1.0, constraints.maxWidth);
+    return ListenableBuilder(
+      listenable: model,
+      builder: (context, _) {
+        final track = model.current;
+        final shortWindow = constraints.maxHeight < 340;
+        final labelsReserve = _coverLabelsReserve(context);
+        final badgeHeight = math.max(
+          shortWindow ? 10.0 : 14.0,
+          textScaler.scale(10.5) * 1.25,
+        );
+        final cardsHeight =
+            (shortWindow ? 0.0 : SoneSpace.xs) +
+            (shortWindow ? SoneSpace.xs : SoneSpace.sm) * 2 +
+            (shortWindow ? 20.0 : 22.0) +
+            badgeHeight;
+        final fixedControlsHeight =
+            (shortWindow ? SoneSpace.xs : SoneSpace.sm) +
+            math.max(shortWindow ? 18.0 : 36.0, textScaler.scale(12.0) * 1.25) +
+            (shortWindow ? SoneSpace.xs : SoneSpace.md) +
+            (shortWindow ? 46.0 : 64.0);
+        final controlsHeight = fixedControlsHeight + cardsHeight;
+        final bottomReserve = controlsHeight + 8.0;
+        final coverMaxEdge = math.max(
+          96.0,
+          math.min(
+            constraints.maxWidth,
+            constraints.maxHeight - labelsReserve - bottomReserve,
+          ),
+        );
+        final compactCoverHeight = math.max(
+          60.0,
+          textScaler.scale(17) * 1.18 +
+              SoneSpace.xs +
+              textScaler.scale(12) * 1.18 +
+              8.0,
+        );
+        final coverHeight = shortWindow
+            ? compactCoverHeight
+            : coverMaxEdge + labelsReserve;
+        final lyricsHeight = math.max(
+          120.0,
+          constraints.maxHeight - controlsHeight - 8.0,
+        );
+        final cover = RepaintBoundary(
+          child: _buildCoverFace(context, track, compact: shortWindow),
+        );
+        final lyrics = RepaintBoundary(child: _buildLyricsFace(context, track));
+        final controls = <Widget>[
+          SizedBox(height: shortWindow ? SoneSpace.xs : SoneSpace.sm),
+          _SeekBar(model: model, compact: shortWindow),
+          SizedBox(height: shortWindow ? SoneSpace.xs : SoneSpace.md),
+          _Transport(model: model, compact: shortWindow),
+          const Spacer(),
+          _buildBottomCards(context, compact: shortWindow),
+        ];
+        return SingleChildScrollView(
+          physics: const ClampingScrollPhysics(),
+          child: AnimatedBuilder(
+            animation: _cubeController,
+            builder: (context, _) {
+              final phase = _cubeController.value;
+              final fraction = phase - phase.floor();
+              final blend = phase.floor().isEven ? fraction : 1 - fraction;
+              final stageHeight =
+                  coverHeight + (lyricsHeight - coverHeight) * blend;
+              return SizedBox(
+                height: math.max(
+                  constraints.maxHeight,
+                  stageHeight + controlsHeight,
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    SizedBox(
+                      height: stageHeight,
+                      child: GestureDetector(
+                        key: const ValueKey('phone-cube-stage'),
+                        behavior: HitTestBehavior.opaque,
+                        onHorizontalDragStart: _onHorizontalDragStart,
+                        onHorizontalDragUpdate: (details) =>
+                            _onHorizontalDragUpdate(details, stageWidth),
+                        onHorizontalDragEnd: _onHorizontalDragEnd,
+                        onHorizontalDragCancel: _onHorizontalDragCancel,
+                        child: _CubeTransitionStage(
+                          phase: phase,
+                          width: stageWidth,
+                          cover: cover,
+                          coverHeight: coverHeight,
+                          lyrics: lyrics,
+                          lyricsHeight: lyricsHeight,
+                        ),
+                      ),
+                    ),
+                    ...controls,
+                  ],
+                ),
+              );
+            },
+          ),
+        );
+      },
     );
   }
 
@@ -1102,17 +1231,39 @@ final class _NowPlayingPageState extends State<NowPlayingPage>
     final safeTop = MediaQuery.paddingOf(context).top;
     final textScaler = MediaQuery.textScalerOf(context);
     final headerHeight =
-        SoneSpace.sm +
+        SoneSpace.xs +
         4.0 +
-        SoneSpace.sm +
+        SoneSpace.xs +
         textScaler.scale(15) * 1.35 +
-        (model.demo ? textScaler.scale(11) * 1.35 : 0.0) +
-        SoneSpace.xs;
+        (model.demo ? textScaler.scale(11) * 1.35 : 0.0);
+
+    Widget tabs(bool showLyrics) => SoneTextTabs<bool>(
+      compact: false,
+      expanded: true,
+      prominent: true,
+      options: [
+        (
+          value: false,
+          label: l10n.lyricsTabCover,
+          key: const ValueKey('phone-cover-tab'),
+        ),
+        (
+          value: true,
+          label: l10n.lyricsTabLyrics,
+          key: const ValueKey('phone-lyrics-tab'),
+        ),
+      ],
+      selected: showLyrics,
+      onSelect: _animateCubeTo,
+    );
+    final coverTabs = tabs(false);
+    final lyricsTabs = tabs(true);
 
     return SoneSwipeDismissSheet(
       scrollController: _scrollController,
       title: l10n.nowPlaying,
       subtitle: model.demo ? l10n.demoSilent : null,
+      compactHeader: true,
       backdrop: !showPlayerAmbient
           ? null
           : LayoutBuilder(
@@ -1122,267 +1273,77 @@ final class _NowPlayingPageState extends State<NowPlayingPage>
                   math.max(0.0, constraints.maxWidth - 2 * SoneSpace.xl),
                 );
                 final glowSize = artworkEdge * 2.1;
-                return AnimatedBuilder(
-                  animation: _cubeController,
-                  builder: (context, child) {
-                    final centerY =
-                        safeTop +
-                        headerHeight +
-                        SoneSpace.xl +
-                        artworkEdge * 0.48;
-                    return Stack(
-                      fit: StackFit.expand,
-                      children: [
-                        Positioned(
-                          left: (constraints.maxWidth - glowSize) / 2,
-                          top: centerY - glowSize / 2,
-                          width: glowSize,
-                          height: glowSize,
-                          child: child!,
-                        ),
-                      ],
-                    );
-                  },
-                  child: ListenableBuilder(
-                    listenable: model,
-                    builder: (context, _) {
-                      final track = model.current;
-                      return SoneAmbientBackdrop(
-                        placement: AmbientBackdropPlacement.playerCentered,
-                        enabled: showPlayerAmbient,
-                        demo: model.demo,
-                        artwork: track?.artwork,
-                        localPath: track?.localPath,
-                        title: track?.title ?? '',
-                        artist: track?.artist ?? '',
-                        album: track?.album ?? '',
-                      );
-                    },
-                  ),
-                );
-              },
-            ),
-      child: AnimatedBuilder(
-        animation: _cubeController,
-        builder: (context, _) {
-          final phase = _cubeController.value;
-          final base = phase.floor();
-          final frac = phase - base;
-          final lyricsBlend = base.isEven ? frac : (1.0 - frac);
-          final showLyrics = lyricsBlend >= 0.5;
-          final cardsFactor =
-              (1.0 - Curves.easeInOutCubic.transform(lyricsBlend)).clamp(
-                0.0,
-                1.0,
-              );
-          final cardsOpacity = (1.0 - lyricsBlend * 1.75).clamp(0.0, 1.0);
-          return Column(
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(
-                  SoneSpace.xl,
-                  SoneSpace.xs,
-                  SoneSpace.xl,
-                  SoneSpace.xs,
-                ),
-                child: Center(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 280),
-                    child: SoneTextTabs<bool>(
-                      compact: false,
-                      expanded: true,
-                      prominent: true,
-                      options: [
-                        (
-                          value: false,
-                          label: l10n.lyricsTabCover,
-                          key: const ValueKey('phone-cover-tab'),
-                        ),
-                        (
-                          value: true,
-                          label: l10n.lyricsTabLyrics,
-                          key: const ValueKey('phone-lyrics-tab'),
-                        ),
-                      ],
-                      selected: showLyrics,
-                      onSelect: _animateCubeTo,
-                    ),
-                  ),
-                ),
-              ),
-              Expanded(
-                child: Padding(
-                  padding: EdgeInsets.fromLTRB(
-                    SoneSpace.xl,
-                    SoneSpace.xs,
-                    SoneSpace.xl,
-                    MediaQuery.sizeOf(context).height < 480
-                        ? SoneSpace.sm
-                        : SoneSpace.lg,
-                  ),
-                  child: Center(
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 420),
-                      child: LayoutBuilder(
-                        builder: (context, constraints) {
-                          final stageWidth = math.max(
-                            1.0,
-                            constraints.maxWidth,
-                          );
-                          return ListenableBuilder(
-                            listenable: model,
-                            builder: (context, _) {
-                              final track = model.current;
-                              final upcoming = model.upcoming.firstOrNull;
-                              final shortWindow = constraints.maxHeight < 340;
-                              final labelsReserve = _coverLabelsReserve(
-                                context,
-                              );
-                              final badgeHeight = math.max(
-                                shortWindow ? 10.0 : 14.0,
-                                textScaler.scale(10.5) * 1.25,
-                              );
-                              final cardsHeight =
-                                  (shortWindow ? 0.0 : SoneSpace.xs) +
-                                  (shortWindow ? SoneSpace.xs : SoneSpace.sm) *
-                                      2 +
-                                  (shortWindow ? 20.0 : 22.0) +
-                                  badgeHeight;
-                              final fixedControlsHeight =
-                                  (shortWindow ? SoneSpace.xs : SoneSpace.sm) +
-                                  math.max(
-                                    shortWindow ? 18.0 : 36.0,
-                                    textScaler.scale(12.0) * 1.25,
-                                  ) +
-                                  (shortWindow ? SoneSpace.xs : SoneSpace.md) +
-                                  (shortWindow ? 46.0 : 64.0);
-                              final controlsHeight =
-                                  fixedControlsHeight + cardsHeight;
-                              final bottomReserve = controlsHeight + 8.0;
-                              final coverMaxEdge = math.max(
-                                96.0,
-                                math.min(
-                                  constraints.maxWidth,
-                                  constraints.maxHeight -
-                                      labelsReserve -
-                                      bottomReserve,
-                                ),
-                              );
-                              final compactCoverHeight = math.max(
-                                60.0,
-                                textScaler.scale(17) * 1.18 +
-                                    SoneSpace.xs +
-                                    textScaler.scale(12) * 1.18 +
-                                    8.0,
-                              );
-                              final coverHeight = shortWindow
-                                  ? compactCoverHeight
-                                  : coverMaxEdge + labelsReserve;
-                              final lyricsHeight = math.max(
-                                120.0,
-                                constraints.maxHeight -
-                                    (shortWindow ? 120.0 : 160.0),
-                              );
-                              final stageHeight =
-                                  coverHeight +
-                                  (lyricsHeight - coverHeight) * lyricsBlend;
-                              final cardsVisible = cardsFactor > 0.001;
-                              final contentHeight =
-                                  stageHeight +
-                                  fixedControlsHeight +
-                                  (cardsVisible
-                                      ? cardsHeight * cardsFactor
-                                      : 0.0);
-                              final frameHeight = math.max(
-                                constraints.maxHeight,
-                                contentHeight,
-                              );
-                              final bodyChildren = <Widget>[
-                                SizedBox(
-                                  height: stageHeight,
-                                  child: GestureDetector(
-                                    key: const ValueKey('phone-cube-stage'),
-                                    behavior: HitTestBehavior.opaque,
-                                    onHorizontalDragStart:
-                                        _onHorizontalDragStart,
-                                    onHorizontalDragUpdate: (details) =>
-                                        _onHorizontalDragUpdate(
-                                          details,
-                                          stageWidth,
-                                        ),
-                                    onHorizontalDragEnd: _onHorizontalDragEnd,
-                                    onHorizontalDragCancel:
-                                        _onHorizontalDragCancel,
-                                    child: _CubeTransitionStage(
-                                      phase: phase,
-                                      width: stageWidth,
-                                      cover: _buildCoverFace(
-                                        context,
-                                        track,
-                                        compact: shortWindow,
-                                      ),
-                                      lyrics: _buildLyricsFace(context, track),
-                                    ),
-                                  ),
-                                ),
-                                SizedBox(
-                                  height: shortWindow
-                                      ? SoneSpace.xs
-                                      : SoneSpace.sm,
-                                ),
-                                _SeekBar(model: model, compact: shortWindow),
-                                SizedBox(
-                                  height: shortWindow
-                                      ? SoneSpace.xs
-                                      : SoneSpace.md,
-                                ),
-                                _Transport(model: model, compact: shortWindow),
-                                if (cardsVisible) ...[
-                                  const Spacer(),
-                                  ClipRect(
-                                    child: Align(
-                                      alignment: Alignment.topCenter,
-                                      heightFactor: cardsFactor,
-                                      child: ExcludeSemantics(
-                                        excluding: showLyrics,
-                                        child: IgnorePointer(
-                                          ignoring: lyricsBlend > 0.1,
-                                          child: Opacity(
-                                            opacity: cardsOpacity,
-                                            child: _buildBottomCards(
-                                              context,
-                                              upcoming,
-                                              compact: shortWindow,
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ];
-                              return SingleChildScrollView(
-                                physics: const ClampingScrollPhysics(),
-                                child: SizedBox(
-                                  height: frameHeight,
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.stretch,
-                                    children: bodyChildren,
-                                  ),
-                                ),
-                              );
-                            },
+                final centerY =
+                    safeTop + headerHeight + SoneSpace.xl + artworkEdge * 0.48;
+                return Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    Positioned(
+                      left: (constraints.maxWidth - glowSize) / 2,
+                      top: centerY - glowSize / 2,
+                      width: glowSize,
+                      height: glowSize,
+                      child: ListenableBuilder(
+                        listenable: model,
+                        builder: (context, _) {
+                          final track = model.current;
+                          return SoneAmbientBackdrop(
+                            placement: AmbientBackdropPlacement.playerCentered,
+                            enabled: showPlayerAmbient,
+                            demo: model.demo,
+                            artwork: track?.artwork,
+                            localPath: track?.localPath,
+                            title: track?.title ?? '',
+                            artist: track?.artist ?? '',
+                            album: track?.album ?? '',
                           );
                         },
                       ),
                     ),
-                  ),
+                  ],
+                );
+              },
+            ),
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(
+              SoneSpace.xl,
+              0,
+              SoneSpace.xl,
+              SoneSpace.xs,
+            ),
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 280),
+                child: AnimatedBuilder(
+                  animation: _cubeController,
+                  builder: (context, _) => _cubeController.value.round().isOdd
+                      ? lyricsTabs
+                      : coverTabs,
                 ),
               ),
-            ],
-          );
-        },
+            ),
+          ),
+          Expanded(
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(
+                SoneSpace.xl,
+                0,
+                SoneSpace.xl,
+                MediaQuery.sizeOf(context).height < 480
+                    ? SoneSpace.sm
+                    : SoneSpace.lg,
+              ),
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 420),
+                  child: LayoutBuilder(builder: _buildPlayerBody),
+                ),
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -1393,79 +1354,60 @@ final class _CubeTransitionStage extends StatelessWidget {
     required this.phase,
     required this.width,
     required this.cover,
+    required this.coverHeight,
+    required this.lyricsHeight,
     required this.lyrics,
   });
 
   final double phase;
   final double width;
   final Widget cover;
+  final double coverHeight;
+  final double lyricsHeight;
   final Widget lyrics;
 
   @override
   Widget build(BuildContext context) {
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
     final base = phase.floor();
-    final frac = phase - base;
-    final leftWidget = base.isEven ? cover : lyrics;
-    final rightWidget = base.isEven ? lyrics : cover;
-
-    if (frac <= 0.001) return leftWidget;
-    if (frac >= 0.999) return rightWidget;
-    if (reduceMotion) {
-      return frac < 0.5 ? leftWidget : rightWidget;
-    }
-
-    final leftFace = _buildFace(
-      child: leftWidget,
-      translateX: -frac * width,
-      angle: -frac * (math.pi / 2),
-      alignment: Alignment.centerRight,
-      shadeAlpha: (frac * 0.42).clamp(0.0, 0.42),
-    );
-    final rightFace = _buildFace(
-      child: rightWidget,
-      translateX: (1 - frac) * width,
-      angle: (1 - frac) * (math.pi / 2),
-      alignment: Alignment.centerLeft,
-      shadeAlpha: ((1 - frac) * 0.42).clamp(0.0, 0.42),
-    );
-
+    final frac = reduceMotion ? phase.roundToDouble() - base : phase - base;
+    // Keep each face at its resting size. Only the visible viewport changes
+    // height, so karaoke doesn't keep recentering during the turn.
     return Stack(
-      clipBehavior: Clip.none,
       fit: StackFit.expand,
-      children: frac < 0.5 ? [rightFace, leftFace] : [leftFace, rightFace],
+      clipBehavior: Clip.none,
+      children: [
+        if (frac < 1) _buildFace(lyricsSide: base.isOdd, turn: -frac),
+        if (frac > 0) _buildFace(lyricsSide: base.isEven, turn: 1 - frac),
+      ],
     );
   }
 
-  Widget _buildFace({
-    required Widget child,
-    required double translateX,
-    required double angle,
-    required Alignment alignment,
-    required double shadeAlpha,
-  }) {
+  Widget _buildFace({required bool lyricsSide, required double turn}) {
     final matrix = Matrix4.identity()
       ..setEntry(3, 2, -0.0011)
-      ..rotateY(angle);
+      ..rotateY(turn * (math.pi / 2));
+    final height = lyricsSide ? lyricsHeight : coverHeight;
     return Transform.translate(
-      offset: Offset(translateX, 0),
+      key: ValueKey(lyricsSide),
+      offset: Offset(turn * width, 0),
       child: Transform(
-        alignment: alignment,
+        alignment: turn > 0 ? Alignment.centerLeft : Alignment.centerRight,
         transform: matrix,
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            child,
-            if (shadeAlpha > 0.005)
-              IgnorePointer(
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: shadeAlpha),
-                    borderRadius: BorderRadius.circular(SoneRadius.panel),
-                  ),
-                ),
-              ),
-          ],
+        child: DecoratedBox(
+          position: DecorationPosition.foreground,
+          decoration: BoxDecoration(
+            color: Colors.black.withValues(alpha: turn.abs() * 0.42),
+            borderRadius: BorderRadius.circular(SoneRadius.panel),
+          ),
+          child: ClipRect(
+            child: OverflowBox(
+              alignment: Alignment.topCenter,
+              minHeight: height,
+              maxHeight: height,
+              child: lyricsSide ? lyrics : cover,
+            ),
+          ),
         ),
       ),
     );
@@ -2438,6 +2380,95 @@ final class _Transport extends StatelessWidget {
         Expanded(child: Center(child: next)),
         Expanded(child: Center(child: repeatButton)),
       ],
+    );
+  }
+}
+
+final class _PlaybackSpeedMenuButton extends StatelessWidget {
+  const _PlaybackSpeedMenuButton({required this.model});
+
+  final ShellController model;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final palette = SonePalette.of(context);
+    final current = model.playbackRate;
+    final active = (current - 1.0).abs() > 1e-9;
+    final label = formatPlaybackRate(current);
+    return PopupMenuButton<double>(
+      key: const ValueKey('desktop-speed-button'),
+      tooltip: '${l10n.playbackSpeed}: $label',
+      initialValue: current,
+      padding: EdgeInsets.zero,
+      color: SonePalette.elevated,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(SoneRadius.panel),
+        side: BorderSide(color: SonePalette.cardBorder),
+      ),
+      onSelected: model.setPlaybackRate,
+      itemBuilder: (context) => [
+        for (final rate in playbackRateOptions)
+          PopupMenuItem<double>(
+            key: playbackRateOptionKey(rate),
+            value: rate,
+            height: 36,
+            child: Row(
+              spacing: SoneSpace.sm,
+              children: [
+                SizedBox(
+                  width: 18,
+                  child: rate == current
+                      ? Icon(
+                          Icons.check_rounded,
+                          size: 16,
+                          color: palette.accent,
+                        )
+                      : null,
+                ),
+                Text(
+                  formatPlaybackRate(rate),
+                  style: SoneType.body.copyWith(
+                    color: rate == current
+                        ? palette.accent
+                        : SonePalette.foreground,
+                    fontWeight: rate == current
+                        ? FontWeight.w600
+                        : FontWeight.w500,
+                    fontFeatures: tabularFigures,
+                  ),
+                ),
+              ],
+            ),
+          ),
+      ],
+      child: Container(
+        height: 36,
+        padding: const EdgeInsets.symmetric(horizontal: 6),
+        decoration: BoxDecoration(
+          color: active ? palette.selected : Colors.transparent,
+          borderRadius: BorderRadius.circular(SoneRadius.control),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          spacing: SoneSpace.xs,
+          children: [
+            Icon(
+              Icons.speed_rounded,
+              size: 18,
+              color: active ? palette.accent : SonePalette.muted,
+            ),
+            Text(
+              label,
+              style: SoneType.caption.copyWith(
+                color: active ? palette.accent : SonePalette.muted,
+                fontWeight: FontWeight.w600,
+                fontFeatures: tabularFigures,
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

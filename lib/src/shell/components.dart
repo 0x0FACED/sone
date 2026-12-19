@@ -822,6 +822,7 @@ final class SoneSwipeDismissSheet extends StatefulWidget {
     this.subtitle,
     this.overlay,
     this.backdrop,
+    this.compactHeader = false,
     super.key,
   });
 
@@ -831,6 +832,7 @@ final class SoneSwipeDismissSheet extends StatefulWidget {
   final String? subtitle;
   final Widget? overlay;
   final Widget? backdrop;
+  final bool compactHeader;
 
   @override
   State<SoneSwipeDismissSheet> createState() => _SoneSwipeDismissSheetState();
@@ -955,9 +957,13 @@ final class _SoneSwipeDismissSheetState extends State<SoneSwipeDismissSheet>
                       child: Padding(
                         padding: EdgeInsets.fromLTRB(
                           SoneSpace.lg,
-                          SoneSpace.sm,
+                          widget.compactHeader ? SoneSpace.xs : SoneSpace.sm,
                           SoneSpace.lg,
-                          widget.title != null ? SoneSpace.xs : SoneSpace.sm,
+                          widget.compactHeader
+                              ? 0
+                              : widget.title != null
+                              ? SoneSpace.xs
+                              : SoneSpace.sm,
                         ),
                         child: Column(
                           children: [
@@ -970,7 +976,11 @@ final class _SoneSwipeDismissSheetState extends State<SoneSwipeDismissSheet>
                               ),
                             ),
                             if (widget.title != null) ...[
-                              const SizedBox(height: SoneSpace.sm),
+                              SizedBox(
+                                height: widget.compactHeader
+                                    ? SoneSpace.xs
+                                    : SoneSpace.sm,
+                              ),
                               Text(
                                 widget.title!,
                                 textAlign: TextAlign.center,

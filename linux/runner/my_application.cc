@@ -105,11 +105,33 @@ void desktop_window_method_call_cb(FlMethodChannel* /*channel*/,
                                    FlMethodCall* method_call,
                                    gpointer user_data) {
   const gchar* method = fl_method_call_get_name(method_call);
+  auto* window = GTK_WINDOW(user_data);
+  if (std::strcmp(method, "setTitleBarHidden") == 0) {
+    FlValue* args = fl_method_call_get_args(method_call);
+    if (fl_value_get_type(args) != FL_VALUE_TYPE_BOOL) {
+      fl_method_call_respond_error(method_call, "invalid-argument",
+                                   "Expected a boolean", nullptr, nullptr);
+      return;
+    }
+    const gboolean visible = !fl_value_get_bool(args);
+    // Keep the existing header and FlView attached when switching live.
+    // Replacing a realized window's titlebar can unmap the whole window.
+    GtkWidget* header = gtk_window_get_titlebar(window);
+    gtk_window_set_decorated(window, visible);
+    if (header != nullptr) {
+      gtk_widget_set_visible(header, visible);
+    }
+    // An external X11 window manager can ignore decoration hints after map.
+    const gboolean confirmed =
+        header != nullptr || !gtk_widget_get_mapped(GTK_WIDGET(window));
+    g_autoptr(FlValue) result = fl_value_new_bool(confirmed);
+    fl_method_call_respond_success(method_call, result, nullptr);
+    return;
+  }
   if (std::strcmp(method, "raiseWindow") != 0) {
     fl_method_call_respond_not_implemented(method_call, nullptr);
     return;
   }
-  auto* window = GTK_WINDOW(user_data);
   if (window != nullptr) {
     gtk_window_deiconify(window);
     gtk_window_present(window);
