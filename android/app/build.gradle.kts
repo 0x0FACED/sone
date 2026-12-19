@@ -1,3 +1,4 @@
+import java.util.Base64
 import java.util.Properties
 
 plugins {
@@ -17,6 +18,19 @@ val keystoreProperties = Properties().apply {
     }
 }
 val hasReleaseSigning = keystorePropertiesFile.exists()
+
+// Opt-in side-by-side preview build (`--dart-define=SONE_PREVIEW=true` or
+// `-PsonePreview=true`). Installs as `dev.sone.sone.preview` ("Sone Preview")
+// so it never collides with the GitHub release app (`dev.sone.sone`).
+val dartDefines = (project.findProperty("dart-defines") as? String)
+    ?.split(',')
+    ?.mapNotNull { entry ->
+        runCatching { String(Base64.getDecoder().decode(entry), Charsets.UTF_8) }.getOrNull()
+    }
+    ?: emptyList()
+val isPreviewBuild =
+    (project.findProperty("sonePreview")?.toString()?.equals("true", ignoreCase = true) == true) ||
+        dartDefines.any { it.equals("SONE_PREVIEW=true", ignoreCase = true) }
 
 android {
     namespace = "dev.sone.sone"
@@ -46,6 +60,10 @@ android {
     defaultConfig {
         // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
         applicationId = "dev.sone.sone"
+        if (isPreviewBuild) {
+            applicationIdSuffix = ".preview"
+        }
+        manifestPlaceholders["appName"] = if (isPreviewBuild) "Sone Preview" else "sone"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
         minSdk = maxOf(flutter.minSdkVersion, 24)
@@ -57,7 +75,7 @@ android {
     buildTypes {
         release {
             signingConfig = signingConfigs.getByName(
-                if (hasReleaseSigning) "release" else "debug",
+                if (hasReleaseSigning && !isPreviewBuild) "release" else "debug",
             )
         }
     }
