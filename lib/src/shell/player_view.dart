@@ -414,6 +414,47 @@ final class NowPlayingPanel extends StatelessWidget {
   }
 }
 
+/// Slides the floating mini player up from below the bottom edge without an
+/// opacity layer, keeping the card's shadow and artwork cheap to composite.
+final class MiniPlayerReveal extends StatelessWidget {
+  const MiniPlayerReveal({
+    required this.visible,
+    required this.child,
+    super.key,
+  });
+
+  final bool visible;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final reduceMotion = MediaQuery.disableAnimationsOf(context);
+    final duration = reduceMotion
+        ? Duration.zero
+        : const Duration(milliseconds: 240);
+    return IgnorePointer(
+      ignoring: !visible,
+      child: AnimatedSwitcher(
+        duration: duration,
+        switchInCurve: reduceMotion ? Curves.linear : Curves.easeOutCubic,
+        switchOutCurve: reduceMotion ? Curves.linear : Curves.easeInCubic,
+        layoutBuilder: (currentChild, previousChildren) => Stack(
+          alignment: Alignment.bottomCenter,
+          children: [...previousChildren, ?currentChild],
+        ),
+        transitionBuilder: (widget, animation) => SlideTransition(
+          position: Tween<Offset>(
+            begin: const Offset(0, 1.15),
+            end: Offset.zero,
+          ).animate(animation),
+          child: widget,
+        ),
+        child: visible ? child : const SizedBox.shrink(),
+      ),
+    );
+  }
+}
+
 final class MiniPlayer extends StatefulWidget {
   const MiniPlayer({required this.model, required this.onOpen, super.key});
 
@@ -1146,8 +1187,11 @@ final class _NowPlayingPageState extends State<NowPlayingPage>
                 ),
                 child: Center(
                   child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 420),
-                    child: SoneSegmentedTabs<bool>(
+                    constraints: const BoxConstraints(maxWidth: 280),
+                    child: SoneTextTabs<bool>(
+                      compact: false,
+                      expanded: true,
+                      prominent: true,
                       options: [
                         (
                           value: false,

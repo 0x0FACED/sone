@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:sone/l10n/generated/app_localizations.dart';
 import 'package:sone/src/library.dart';
 import 'package:sone/src/playback.dart';
+import 'package:sone/src/shell/components.dart';
 import 'package:sone/src/shell/design.dart';
 import 'package:sone/src/shell/model.dart';
 import 'package:sone/src/shell/sleep_timer_sheet.dart';
@@ -268,8 +269,37 @@ void main() {
       await tester.tap(find.text('open'));
       await tester.pumpAndSettle();
 
-      // Tap input field and simulate digital keyboard (height 300 on 568 -> top y=268).
-      await tester.tap(find.byKey(const ValueKey('sleep-timer-custom-input')));
+      final hoursInput = find.byKey(const ValueKey('sleep-timer-hours-input'));
+      final minutesInput = find.byKey(
+        const ValueKey('sleep-timer-minutes-input'),
+      );
+      final startButton = find.byKey(
+        const ValueKey('sleep-timer-custom-start'),
+      );
+      String fieldText(Finder field) =>
+          tester.widget<TextField>(field).controller!.text;
+
+      // Defaults to 30 minutes; step buttons adjust by five minutes.
+      expect(fieldText(hoursInput), '0');
+      expect(fieldText(minutesInput), '30');
+      await tester.tap(find.byIcon(Icons.remove_rounded));
+      await tester.pump();
+      expect(fieldText(minutesInput), '25');
+      await tester.tap(find.byIcon(Icons.add_rounded));
+      await tester.tap(find.byIcon(Icons.add_rounded));
+      await tester.pump();
+      expect(fieldText(minutesInput), '35');
+
+      // Tapping a field selects its value, so typing replaces it immediately.
+      await tester.tap(hoursInput);
+      await tester.enterText(hoursInput, '1');
+      await tester.enterText(minutesInput, '5');
+      await tester.pump();
+      expect(fieldText(hoursInput), '1');
+      expect(fieldText(minutesInput), '5');
+
+      // Simulate digital keyboard (height 300 on 568 -> top y=268).
+      await tester.tap(minutesInput);
       await tester.pump();
       tester.view.viewInsets = const FakeViewPadding(bottom: 300);
       tester.view.padding = FakeViewPadding.zero;
@@ -277,40 +307,48 @@ void main() {
       await tester.pump(const Duration(milliseconds: 250));
       expect(tester.takeException(), isNull);
 
-      final fieldRect = tester.getRect(
-        find.byKey(const ValueKey('sleep-timer-custom-input')),
-      );
-      final startRect = tester.getRect(
-        find.byKey(const ValueKey('sleep-timer-custom-start')),
-      );
+      final fieldRect = tester.getRect(hoursInput);
+      final startRect = tester.getRect(startButton);
       expect(fieldRect.bottom, lessThanOrEqualTo(268));
       expect(startRect.bottom, lessThanOrEqualTo(268));
 
-      // Out-of-range values show validation message; valid bounds apply.
-      await tester.enterText(
-        find.byKey(const ValueKey('sleep-timer-custom-input')),
-        '0',
-      );
-      await tester.tap(find.byKey(const ValueKey('sleep-timer-custom-start')));
+      // 0 h 0 m is rejected; decrement clamps at zero and disables Start.
+      await tester.enterText(hoursInput, '0');
+      await tester.enterText(minutesInput, '0');
       await tester.pump();
-      expect(find.text('Enter between 1 and 480 minutes'), findsOneWidget);
-
-      await tester.enterText(
-        find.byKey(const ValueKey('sleep-timer-custom-input')),
-        '481',
+      expect(find.text('Time must be greater than 0 H 0 M'), findsOneWidget);
+      expect(tester.widget<FilledButton>(startButton).onPressed, isNull);
+      expect(
+        tester
+            .widget<SoneIconButton>(
+              find.byKey(const ValueKey('sleep-timer-decrease')),
+            )
+            .onPressed,
+        isNull,
       );
-      await tester.tap(find.byKey(const ValueKey('sleep-timer-custom-start')));
+
+      // Out-of-range field values show validation and disable Start.
+      await tester.enterText(minutesInput, '60');
       await tester.pump();
-      expect(find.text('Enter between 1 and 480 minutes'), findsOneWidget);
+      expect(find.text('Minutes: 0–59'), findsOneWidget);
+      expect(tester.widget<FilledButton>(startButton).onPressed, isNull);
+      await tester.enterText(hoursInput, '24');
+      await tester.enterText(minutesInput, '00');
+      await tester.pump();
+      expect(find.text('Hours: 0–23'), findsOneWidget);
 
-      await tester.enterText(
-        find.byKey(const ValueKey('sleep-timer-custom-input')),
-        '480',
-      );
-      await tester.tap(find.byKey(const ValueKey('sleep-timer-custom-start')));
+      // Valid values apply through Start.
+      await tester.enterText(hoursInput, '1');
+      await tester.enterText(minutesInput, '5');
+      await tester.pump();
+      expect(tester.widget<FilledButton>(startButton).onPressed, isNotNull);
+      await tester.tap(startButton);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
-      expect(model.sleepTimerRemaining.value, isNotNull);
+      expect(
+        model.sleepTimerRemaining.value,
+        const Duration(hours: 1, minutes: 5),
+      );
       model.cancelSleepTimer();
     },
   );

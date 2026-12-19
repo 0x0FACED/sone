@@ -978,32 +978,12 @@ final class _WorkspaceState extends State<_Workspace> {
                     id: _PhoneBodySlot.player,
                     child: ListenableBuilder(
                       listenable: _model,
-                      builder: (context, _) => IgnorePointer(
-                        ignoring: !_model.miniPlayerVisible,
-                        child: AnimatedSwitcher(
-                          duration: MediaQuery.disableAnimationsOf(context)
-                              ? Duration.zero
-                              : const Duration(milliseconds: 220),
-                          switchInCurve: Curves.easeOutCubic,
-                          switchOutCurve: Curves.easeInCubic,
-                          transitionBuilder: (child, animation) =>
-                              SlideTransition(
-                                position: Tween<Offset>(
-                                  begin: const Offset(0, 0.35),
-                                  end: Offset.zero,
-                                ).animate(animation),
-                                child: FadeTransition(
-                                  opacity: animation,
-                                  child: child,
-                                ),
-                              ),
-                          child: _model.miniPlayerVisible
-                              ? MiniPlayer(
-                                  key: const ValueKey('floating-mini-player'),
-                                  model: _model,
-                                  onOpen: _openNowPlaying,
-                                )
-                              : const SizedBox.shrink(),
+                      builder: (context, _) => MiniPlayerReveal(
+                        visible: _model.miniPlayerVisible,
+                        child: MiniPlayer(
+                          key: const ValueKey('floating-mini-player'),
+                          model: _model,
+                          onOpen: _openNowPlaying,
                         ),
                       ),
                     ),

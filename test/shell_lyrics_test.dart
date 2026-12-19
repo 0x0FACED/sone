@@ -239,6 +239,14 @@ void main() {
       expect(find.byKey(const ValueKey('phone-cover-tab')), findsOneWidget);
       expect(find.byKey(const ValueKey('phone-lyrics-tab')), findsOneWidget);
       expect(find.byKey(const ValueKey('phone-cube-stage')), findsOneWidget);
+      final coverTabSize = tester.getSize(
+        find.byKey(const ValueKey('phone-cover-tab')),
+      );
+      final lyricsTabSize = tester.getSize(
+        find.byKey(const ValueKey('phone-lyrics-tab')),
+      );
+      expect(coverTabSize, lyricsTabSize);
+      expect(coverTabSize.height, greaterThanOrEqualTo(44));
 
       final coverSliderY = tester
           .getCenter(

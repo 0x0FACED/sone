@@ -112,7 +112,9 @@ void main() {
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull, reason: 'width=$width');
 
-        await tester.tap(find.byKey(const ValueKey('sleep-timer-preset-15')));
+        await tester.tap(
+          find.byKey(const ValueKey('sleep-timer-custom-start')),
+        );
         await tester.pumpAndSettle();
         expect(model.sleepTimerRemaining.value, isNotNull);
         model.cancelSleepTimer();

@@ -1047,6 +1047,72 @@ void main() {
       expect(backdropOpacities(), [1.0]);
     },
   );
+
+  testWidgets(
+    'MiniPlayerReveal slides from below without fade and settles cleanly',
+    (tester) async {
+      _usePhoneSize(tester);
+      final visible = ValueNotifier(false);
+      addTearDown(visible.dispose);
+      const cardKey = ValueKey('reveal-card');
+      const height = 80.0;
+      final restingTop = tester.view.physicalSize.height - height;
+
+      await tester.pumpWidget(
+        _app(
+          Align(
+            alignment: Alignment.bottomCenter,
+            child: ValueListenableBuilder<bool>(
+              valueListenable: visible,
+              builder: (context, isVisible, _) => SizedBox(
+                width: 300,
+                child: MiniPlayerReveal(
+                  visible: isVisible,
+                  child: const SizedBox(key: cardKey, height: height),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.byKey(cardKey), findsNothing);
+
+      visible.value = true;
+      await tester.pump();
+      expect(find.byKey(cardKey), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(MiniPlayerReveal),
+          matching: find.byType(FadeTransition),
+        ),
+        findsNothing,
+      );
+      var previousTop = tester.getRect(find.byKey(cardKey)).top;
+      expect(previousTop, greaterThan(restingTop + height));
+      for (var i = 0; i < 12; i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+        final top = tester.getRect(find.byKey(cardKey)).top;
+        expect(top, lessThanOrEqualTo(previousTop + 0.01));
+        previousTop = top;
+      }
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(tester.getRect(find.byKey(cardKey)).top, closeTo(restingTop, 0.1));
+
+      visible.value = false;
+      await tester.pump();
+      expect(find.byKey(cardKey), findsOneWidget);
+      var exitTop = tester.getRect(find.byKey(cardKey)).top;
+      for (var i = 0; i < 12; i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+        final top = tester.getRect(find.byKey(cardKey)).top;
+        expect(top, greaterThanOrEqualTo(exitTop - 0.01));
+        exitTop = top;
+      }
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.byKey(cardKey), findsNothing);
+    },
+  );
 }
 
 final class _FakeArtworkResolver extends ChangeNotifier

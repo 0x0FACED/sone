@@ -612,18 +612,18 @@ class _LibraryViewState extends State<LibraryView> {
           ? content
           : SoneSwipeDismissSheet(
               scrollController: scrollController,
-              overlay: !widget.model.miniPlayerVisible
-                  ? null
-                  : Positioned(
-                      left: SoneSpace.md,
-                      right: SoneSpace.md,
-                      bottom: SoneSpace.sm,
-                      child: MiniPlayer(
-                        model: widget.model,
-                        onOpen: () =>
-                            openNowPlayingSheet(context, widget.model),
-                      ),
-                    ),
+              overlay: Positioned(
+                left: SoneSpace.md,
+                right: SoneSpace.md,
+                bottom: SoneSpace.sm,
+                child: MiniPlayerReveal(
+                  visible: widget.model.miniPlayerVisible,
+                  child: MiniPlayer(
+                    model: widget.model,
+                    onOpen: () => openNowPlayingSheet(context, widget.model),
+                  ),
+                ),
+              ),
               child: content,
             ),
     );
@@ -1559,75 +1559,24 @@ class _CollectionTabs extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
-    final palette = SonePalette.of(context);
-    final disableAnimations = MediaQuery.disableAnimationsOf(context);
-    final duration = disableAnimations
-        ? Duration.zero
-        : const Duration(milliseconds: 180);
-    return SingleChildScrollView(
-      scrollDirection: Axis.horizontal,
-      child: Row(
-        spacing: compact ? SoneSpace.xs : SoneSpace.sm,
-        children: [
-          for (final option in CollectionMode.values)
-            if (option != CollectionMode.playlists || showPlaylists)
-              Builder(
-                builder: (context) {
-                  final selected = mode == option;
-                  final label = switch (option) {
-                    CollectionMode.tracks => l10n.tracks,
-                    CollectionMode.albums => l10n.albums,
-                    CollectionMode.artists => l10n.artists,
-                    CollectionMode.playlists => l10n.playlistsTab,
-                  };
-                  return InkWell(
-                    borderRadius: BorderRadius.circular(SoneRadius.control),
-                    onTap: () => onChanged(option),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: SoneSpace.sm,
-                        vertical: SoneSpace.xs + 2,
-                      ),
-                      child: IntrinsicWidth(
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            Text(
-                              label,
-                              style: Theme.of(context).textTheme.titleSmall
-                                  ?.copyWith(
-                                    color: selected
-                                        ? SonePalette.foreground
-                                        : SonePalette.muted,
-                                    fontWeight: selected
-                                        ? FontWeight.w700
-                                        : FontWeight.w500,
-                                    fontSize: compact ? 14 : 15,
-                                  ),
-                            ),
-                            const SizedBox(height: 5),
-                            AnimatedContainer(
-                              duration: duration,
-                              height: 2,
-                              decoration: BoxDecoration(
-                                color: selected
-                                    ? palette.accent
-                                    : Colors.transparent,
-                                borderRadius: BorderRadius.circular(
-                                  SoneRadius.pill,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  );
-                },
-              ),
-        ],
-      ),
+    return SoneTextTabs<CollectionMode>(
+      compact: compact,
+      selected: mode,
+      onSelect: onChanged,
+      options: [
+        for (final option in CollectionMode.values)
+          if (option != CollectionMode.playlists || showPlaylists)
+            (
+              value: option,
+              label: switch (option) {
+                CollectionMode.tracks => l10n.tracks,
+                CollectionMode.albums => l10n.albums,
+                CollectionMode.artists => l10n.artists,
+                CollectionMode.playlists => l10n.playlistsTab,
+              },
+              key: null,
+            ),
+      ],
     );
   }
 }

@@ -147,6 +147,99 @@ final class SoneSurface extends StatelessWidget {
   }
 }
 
+/// Underline tab strip used by library sections and the mobile player.
+final class SoneTextTabs<T> extends StatelessWidget {
+  const SoneTextTabs({
+    required this.options,
+    required this.selected,
+    required this.onSelect,
+    this.compact = false,
+    this.expanded = false,
+    this.prominent = false,
+    super.key,
+  });
+
+  final List<({T value, String label, Key? key})> options;
+  final T selected;
+  final ValueChanged<T> onSelect;
+  final bool compact;
+
+  /// Splits the available width evenly between tabs.
+  final bool expanded;
+
+  /// Uses a larger label and touch target for primary two-tab switches.
+  final bool prominent;
+
+  Widget _option(
+    BuildContext context,
+    ({T value, String label, Key? key}) option,
+  ) {
+    final isSelected = selected == option.value;
+    final palette = SonePalette.of(context);
+    final disableAnimations = MediaQuery.disableAnimationsOf(context);
+    final content = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(
+          option.label,
+          textAlign: TextAlign.center,
+          style: Theme.of(context).textTheme.titleSmall?.copyWith(
+            color: isSelected ? SonePalette.foreground : SonePalette.muted,
+            fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
+            fontSize: prominent ? 16 : (compact ? 14 : 15),
+          ),
+        ),
+        const SizedBox(height: 5),
+        AnimatedContainer(
+          duration: disableAnimations
+              ? Duration.zero
+              : const Duration(milliseconds: 180),
+          height: 2,
+          decoration: BoxDecoration(
+            color: isSelected ? palette.accent : Colors.transparent,
+            borderRadius: BorderRadius.circular(SoneRadius.pill),
+          ),
+        ),
+      ],
+    );
+    return Semantics(
+      button: true,
+      selected: isSelected,
+      child: InkWell(
+        key: option.key,
+        borderRadius: BorderRadius.circular(SoneRadius.control),
+        onTap: () => onSelect(option.value),
+        child: Padding(
+          padding: EdgeInsets.symmetric(
+            horizontal: SoneSpace.sm,
+            vertical: prominent ? SoneSpace.sm : SoneSpace.xs + 2,
+          ),
+          child: expanded ? content : IntrinsicWidth(child: content),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final items = [for (final option in options) _option(context, option)];
+    if (expanded) {
+      return Row(
+        spacing: compact ? SoneSpace.xs : SoneSpace.sm,
+        children: [for (final item in items) Expanded(child: item)],
+      );
+    }
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      child: Row(
+        spacing: compact ? SoneSpace.xs : SoneSpace.sm,
+        children: items,
+      ),
+    );
+  }
+}
+
 final class SoneIconButton extends StatefulWidget {
   const SoneIconButton({
     required this.icon,
