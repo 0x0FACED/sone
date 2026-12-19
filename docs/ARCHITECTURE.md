@@ -273,10 +273,22 @@ when `remote_lyrics_enabled` is enabled in Settings. `LyricsView` drives karaoke
 highlighting and auto-scroll directly from `ShellController.position` and seeks
 via `ShellController.seek`.
 
-### Continuous LAN sync (planned)
+### Continuous LAN sync (Stages 1–3 implemented)
 
-Not implemented yet; planned as an opt-in extension of the existing one-shot
-`sone-transfer:2:` transport and deduplication layer.
+Stage 1 (persistent `deviceId`, UDP broadcast discovery + direct-endpoint TCP
+probing, one-time X25519 + 6-digit SAS pairing, persisted `sync_peer` records,
+and Settings UI with per-device sync toggle) is implemented in
+`lib/src/transfer/lan_sync.dart`, `lib/src/transfer/lan_sync_controller.dart`,
+and `lib/src/shell/lan_sync_section.dart`. Stage 2 (`op_log`, contiguous
+version vector, Lamport clock, deterministic LWW + tombstones, SQLite
+persistence, live mutation emission, auto-sync on `vectorDigest` mismatch, and
+authenticated ChaCha20-Poly1305 delta op exchange) is implemented in
+`lib/src/transfer/lan_sync_oplog.dart`, `lib/src/transfer/lan_sync.dart`, and
+`lib/src/local/local_library.dart`. Stage 3 (encrypted brokering of ephemeral
+`sone-transfer:2:` sessions for delta media and custom-cover transfer) is
+implemented in `lib/src/transfer/lan_sync.dart` and
+`lib/src/transfer/lan_sync_controller.dart`, reusing
+`exportLibraryDelta` / `importLibraryDelta`.
 
 - **Discovery and trust:** Devices announce a minimal public payload over UDP
   broadcast (random persistent `deviceId`, display name, platform, sync TCP

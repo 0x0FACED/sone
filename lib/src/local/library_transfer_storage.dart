@@ -57,15 +57,32 @@ final class _LibraryTransferStore {
     this._library, {
     bool Function()? isCancelled,
     void Function(LibraryTransferProgress progress)? onProgress,
+    this.preserveSyncState = false,
   }) : _isCancelled = isCancelled,
        _progress = _ProgressEmitter(onProgress);
 
   final LocalLibraryController _library;
   final bool Function()? _isCancelled;
   final _ProgressEmitter _progress;
+  final bool preserveSyncState;
   bool _cancelled = false;
   _TransferReader? _reader;
   Completer<void>? _publishing;
+
+  bool _isAudioSigTombstoned(String audioSig) {
+    if (!preserveSyncState || audioSig.isEmpty) return false;
+    final state = _library.syncEngine.stateFor(
+      SyncOpKind.trackDelete,
+      'sig:$audioSig',
+    );
+    return state?.payload['deleted'] == true;
+  }
+
+  bool _isPlaylistTombstoned(String syncId) {
+    if (!preserveSyncState || syncId.isEmpty) return false;
+    final state = _library.syncEngine.stateFor(SyncOpKind.playlist, syncId);
+    return state?.payload['deleted'] == true;
+  }
 
   Future<void>? get scanBarrier => _publishing?.future;
 
@@ -663,6 +680,7 @@ final class _LibraryTransferStore {
         id:
             (row['origin_id'] as String?) ??
             ids.convert(utf8.encode('playlist\u0000$localId')).toString(),
+        syncId: localId,
         name: _archiveText(row['name']),
         createdAt: _archiveInt(row['created_at'], _maxTransferTime),
         updatedAt: _archiveInt(row['updated_at'], _maxTransferTime),
@@ -787,6 +805,11 @@ final class _LibraryTransferStore {
         candidates,
         audioSigCandidates: audioSigCandidates,
       );
+      final tombstonedTrackIds = <String>{
+        for (final track in manifest.tracks)
+          if (_isAudioSigTombstoned(signatures[track.media] ?? track.audioSig))
+            track.id,
+      };
       final result = await _stageAndPublish(
         manifest: manifest,
         assignments: assignments,
@@ -801,6 +824,7 @@ final class _LibraryTransferStore {
         transferredFiles: manifest.media.length + manifest.artwork.length,
         skippedFiles: 0,
         transferredBytes: staged.transferredBytes,
+        skipTrackIds: tombstonedTrackIds,
       );
       committed = true;
       return result;
@@ -875,12 +899,18 @@ final class _LibraryTransferStore {
           candidates,
           audioSigCandidates: audioSigCandidates,
         );
+        final manifestTombstonedIds = <String>{
+          for (final track in manifest.tracks)
+            if (_isAudioSigTombstoned(track.audioSig)) track.id,
+        };
 
         final neededMediaHashes = <String>{
-          for (final assignment in assignments.values)
-            if (assignment.existing == null &&
-                !(candidates[assignment.track.media]?.isNotEmpty ?? false))
-              assignment.track.media,
+          for (final track in manifest.tracks)
+            if (!manifestTombstonedIds.contains(track.id))
+              if (assignments[track.id] case final assignment?)
+                if (assignment.existing == null &&
+                    !(candidates[assignment.track.media]?.isNotEmpty ?? false))
+                  assignment.track.media,
         };
         missingMediaIndices = [
           for (var i = 0; i < manifest.media.length; i++)
@@ -889,7 +919,9 @@ final class _LibraryTransferStore {
 
         final neededArtworkHashes = <String>{};
         final visited = <String>{};
-        for (final assignment in assignments.values) {
+        for (final track in manifest.tracks) {
+          if (manifestTombstonedIds.contains(track.id)) continue;
+          final assignment = assignments[track.id]!;
           if (!visited.add(assignment.id)) continue;
           final cover = assignment.track.override?.art;
           if (cover == null) continue;
@@ -967,8 +999,15 @@ final class _LibraryTransferStore {
       _publishing = Completer<void>();
       _library._generation++;
       final cachedSignatures = _existingAudioSignatures();
+      final tombstonedTrackIds = <String>{
+        for (final track in manifest.tracks)
+          if (_isAudioSigTombstoned(signatures[track.media] ?? track.audioSig))
+            track.id,
+      };
       var nextStageIndex = staged.nextIndex;
-      for (final assignment in assignments.values) {
+      for (final track in manifest.tracks) {
+        if (tombstonedTrackIds.contains(track.id)) continue;
+        final assignment = assignments[track.id]!;
         final existing = assignment.existing;
         final hash = assignment.track.media;
         if (existing != null) {
@@ -977,6 +1016,9 @@ final class _LibraryTransferStore {
             signatures[hash] = cached != null && cached.isNotEmpty
                 ? cached
                 : await computeAudioContentSignature(existing.path);
+          }
+          if (_isAudioSigTombstoned(signatures[hash] ?? '')) {
+            tombstonedTrackIds.add(track.id);
           }
           continue;
         }
@@ -998,6 +1040,9 @@ final class _LibraryTransferStore {
             signatures[hash] = cached != null && cached.isNotEmpty
                 ? cached
                 : await computeAudioContentSignature(localSource.path);
+          }
+          if (_isAudioSigTombstoned(signatures[hash] ?? '')) {
+            tombstonedTrackIds.add(track.id);
           }
         }
       }
@@ -1037,6 +1082,7 @@ final class _LibraryTransferStore {
         transferredFiles: transferredFiles,
         skippedFiles: skippedFiles,
         transferredBytes: staged.transferredBytes,
+        skipTrackIds: tombstonedTrackIds,
       );
       committed = true;
       return result;
@@ -1284,6 +1330,7 @@ final class _LibraryTransferStore {
     required int skippedFiles,
     required int transferredBytes,
     Map<String, _ReusedArtwork> precheckedArt = const {},
+    Set<String> skipTrackIds = const {},
   }) async {
     var index = startIndex;
     final targets = <String, _TransferTarget>{};
@@ -1327,6 +1374,7 @@ final class _LibraryTransferStore {
 
     for (final track in manifest.tracks) {
       _requireOpen();
+      if (skipTrackIds.contains(track.id)) continue;
       final assignment = assignments[track.id]!;
       if (targets.containsKey(assignment.id)) continue;
       final representative = assignment.track;
@@ -1412,7 +1460,8 @@ final class _LibraryTransferStore {
     }
     final paths = {
       for (final track in manifest.tracks)
-        track.id: targets[assignments[track.id]!.id]!.path,
+        if (!skipTrackIds.contains(track.id))
+          track.id: targets[assignments[track.id]!.id]!.path,
     };
     final oldArt = <String>{};
     final result = _publish(
@@ -1727,8 +1776,8 @@ final class _LibraryTransferStore {
   }) {
     final now = DateTime.now().millisecondsSinceEpoch;
     final touched = paths.values.toSet();
-    final favorites = {for (final id in manifest.favorites) paths[id]!};
-    final queue = [for (final id in manifest.queue) paths[id]!];
+    final favorites = {for (final id in manifest.favorites) ?paths[id]};
+    final queue = [for (final id in manifest.queue) ?paths[id]];
     final managedPath = _library._transferredMusicDir.path;
     var addedTracks = 0;
     var updatedTracks = 0;
@@ -1796,16 +1845,26 @@ final class _LibraryTransferStore {
           final prevArt = (prev['artwork_path'] as String?) ?? '';
           final prevDecision = prev['decision'] as String?;
           final prevFav = (prev['is_fav'] as int) != 0;
-          final nextOverride = track.override;
-          trackChanged =
-              prevTitle != effectiveTitle ||
-              prevArtist != effectiveArtist ||
-              prevAlbum != effectiveAlbum ||
-              prevOverrideTitle != nextOverride?.title ||
-              prevOverrideArtist != nextOverride?.artist ||
-              prevArt != target.artworkPath ||
-              prevDecision != track.decision ||
-              prevFav != favorites.contains(path);
+          if (preserveSyncState) {
+            // In continuous LAN sync, stale media transfers must never wipe
+            // existing track metadata, overrides, or favorites.
+            effectiveTitle = prevTitle;
+            effectiveArtist = prevArtist;
+            effectiveAlbum = prevAlbum;
+            effectiveDurationUs = prevDurationUs;
+            trackChanged = prevArt.isEmpty && target.artworkPath.isNotEmpty;
+          } else {
+            final nextOverride = track.override;
+            trackChanged =
+                prevTitle != effectiveTitle ||
+                prevArtist != effectiveArtist ||
+                prevAlbum != effectiveAlbum ||
+                prevOverrideTitle != nextOverride?.title ||
+                prevOverrideArtist != nextOverride?.artist ||
+                prevArt != target.artworkPath ||
+                prevDecision != track.decision ||
+                prevFav != favorites.contains(path);
+          }
         } else {
           _db.execute('INSERT INTO local_transfer_media (path) VALUES (?)', [
             path,
@@ -1868,50 +1927,63 @@ final class _LibraryTransferStore {
           ],
         );
         final previousArt = _library._trackOverrides[path]?.artworkPath;
-        if (previousArt != null &&
-            previousArt.isNotEmpty &&
-            previousArt != target.artworkPath) {
-          oldArt.add(previousArt);
-        }
-        final override = track.override;
-        if (override == null) {
-          _db.execute('DELETE FROM local_track_override WHERE path = ?', [
-            path,
-          ]);
-        } else {
+        if (!preserveSyncState || existing == null) {
+          if (previousArt != null &&
+              previousArt.isNotEmpty &&
+              previousArt != target.artworkPath) {
+            oldArt.add(previousArt);
+          }
+          final override = track.override;
+          if (override == null) {
+            _db.execute('DELETE FROM local_track_override WHERE path = ?', [
+              path,
+            ]);
+          } else {
+            _db.execute(
+              '''
+              INSERT INTO local_track_override (path, title, artist, artwork_path, updated_at)
+              VALUES (?, ?, ?, ?, ?) ON CONFLICT(path) DO UPDATE SET title = excluded.title,
+                artist = excluded.artist, artwork_path = excluded.artwork_path,
+                updated_at = excluded.updated_at
+            ''',
+              [path, override.title, override.artist, target.artworkPath, now],
+            );
+          }
+          final decision = track.decision;
+          if (decision == null) {
+            _db.execute('DELETE FROM local_duplicate_decision WHERE path = ?', [
+              path,
+            ]);
+          } else {
+            _db.execute(
+              '''
+              INSERT INTO local_duplicate_decision (path, group_key, decision, updated_at)
+              VALUES (?, ?, ?, ?) ON CONFLICT(path) DO UPDATE SET group_key = excluded.group_key,
+                decision = excluded.decision, updated_at = excluded.updated_at
+            ''',
+              [path, 'transfer:${track.media}', decision, now],
+            );
+          }
+          _db.execute('DELETE FROM local_removed_track WHERE path = ?', [path]);
+          if (favorites.contains(path)) {
+            _db.execute(
+              'INSERT OR IGNORE INTO local_favorite (path) VALUES (?)',
+              [path],
+            );
+          } else {
+            _db.execute('DELETE FROM local_favorite WHERE path = ?', [path]);
+          }
+        } else if ((previousArt == null || previousArt.isEmpty) &&
+            target.artworkPath.isNotEmpty) {
           _db.execute(
             '''
             INSERT INTO local_track_override (path, title, artist, artwork_path, updated_at)
-            VALUES (?, ?, ?, ?, ?) ON CONFLICT(path) DO UPDATE SET title = excluded.title,
-              artist = excluded.artist, artwork_path = excluded.artwork_path,
+            VALUES (?, ?, ?, ?, ?) ON CONFLICT(path) DO UPDATE SET
+              artwork_path = excluded.artwork_path,
               updated_at = excluded.updated_at
-          ''',
-            [path, override.title, override.artist, target.artworkPath, now],
+            ''',
+            [path, effectiveTitle, effectiveArtist, target.artworkPath, now],
           );
-        }
-        final decision = track.decision;
-        if (decision == null) {
-          _db.execute('DELETE FROM local_duplicate_decision WHERE path = ?', [
-            path,
-          ]);
-        } else {
-          _db.execute(
-            '''
-            INSERT INTO local_duplicate_decision (path, group_key, decision, updated_at)
-            VALUES (?, ?, ?, ?) ON CONFLICT(path) DO UPDATE SET group_key = excluded.group_key,
-              decision = excluded.decision, updated_at = excluded.updated_at
-          ''',
-            [path, 'transfer:${track.media}', decision, now],
-          );
-        }
-        _db.execute('DELETE FROM local_removed_track WHERE path = ?', [path]);
-        if (favorites.contains(path)) {
-          _db.execute(
-            'INSERT OR IGNORE INTO local_favorite (path) VALUES (?)',
-            [path],
-          );
-        } else {
-          _db.execute('DELETE FROM local_favorite WHERE path = ?', [path]);
         }
       }
       for (final entry in paths.entries) {
@@ -1928,6 +2000,9 @@ final class _LibraryTransferStore {
         paths,
         changes,
       );
+      if (preserveSyncState && touched.isNotEmpty) {
+        _library._reconcileSyncLwwForPaths(touched);
+      }
       _db.execute('COMMIT');
       return (
         touchedTracks: touched.toList(),
@@ -1983,15 +2058,26 @@ final class _LibraryTransferStore {
       ''',
         [playlist.device, playlist.id],
       );
-      final id = existing.isNotEmpty
+      String? id = existing.isNotEmpty
           ? existing.single['playlist_id'] as String
-          : (playlist.device == device ? nativeIds[playlist.id] : null) ??
-                (_db
-                        .select(
-                          "SELECT 'import_' || lower(hex(randomblob(16))) AS id",
-                        )
-                        .single['id']
-                    as String);
+          : (playlist.device == device ? nativeIds[playlist.id] : null);
+      if (id == null && playlist.syncId.isNotEmpty) {
+        final claimed = _db.select(
+          'SELECT 1 FROM local_transfer_playlist WHERE playlist_id = ? LIMIT 1',
+          [playlist.syncId],
+        );
+        if (claimed.isEmpty) {
+          id = playlist.syncId;
+        }
+      }
+      id ??=
+          _db
+                  .select(
+                    "SELECT 'import_' || lower(hex(randomblob(16))) AS id",
+                  )
+                  .single['id']
+              as String;
+      if (_isPlaylistTombstoned(id)) continue;
       final prevRows = _db.select(
         'SELECT name FROM user_playlist WHERE id = ?',
         [id],
@@ -2003,12 +2089,26 @@ final class _LibraryTransferStore {
         ))
           row['track_key'] as String,
       ];
-      final nextTracks = {
-        for (final track in playlist.tracks) paths[track]!,
+      final lwwPlaylist = preserveSyncState
+          ? _library.syncEngine.stateFor(SyncOpKind.playlist, id)
+          : null;
+      final effectiveName =
+          (lwwPlaylist != null &&
+              lwwPlaylist.payload['name'] is String &&
+              (lwwPlaylist.payload['name'] as String).trim().isNotEmpty)
+          ? (lwwPlaylist.payload['name'] as String).trim()
+          : (preserveSyncState && prevRows.isNotEmpty)
+          ? prevRows.single['name'] as String
+          : playlist.name;
+      final manifestTracks = {
+        for (final track in playlist.tracks) ?paths[track],
       }.toList(growable: false);
+      final nextTracks = preserveSyncState && prevRows.isNotEmpty
+          ? {...prevTracks, ...manifestTracks}.toList(growable: false)
+          : manifestTracks;
       final playlistChanged =
           prevRows.isEmpty ||
-          prevRows.single['name'] != playlist.name ||
+          prevRows.single['name'] != effectiveName ||
           !listEquals(prevTracks, nextTracks);
       _db.execute(
         '''
@@ -2016,7 +2116,7 @@ final class _LibraryTransferStore {
         ON CONFLICT(id) DO UPDATE SET name = excluded.name, created_at = excluded.created_at,
           updated_at = excluded.updated_at
       ''',
-        [id, playlist.name, playlist.createdAt, playlist.updatedAt],
+        [id, effectiveName, playlist.createdAt, playlist.updatedAt],
       );
       if (existing.isEmpty) {
         _db.execute(
@@ -2038,12 +2138,29 @@ final class _LibraryTransferStore {
           [id, path, position++, playlist.createdAt],
         );
       }
+      if (preserveSyncState) {
+        final now = DateTime.now().millisecondsSinceEpoch;
+        for (final entry in _library.syncEngine.allState(
+          SyncOpKind.playlistTrack,
+        )) {
+          if (entry.payload['playlistId'] != id) continue;
+          _library._applyRemotePlaylistTrackEntry(
+            playlistId: id,
+            trackKey: entry.payload['trackKey'],
+            audioSig: entry.payload['audioSig'],
+            present: entry.payload['present'] == true,
+            position: entry.payload['position'],
+            entityId: entry.entityId,
+            now: now,
+          );
+        }
+      }
       if (playlistChanged) {
         updatedPlaylists++;
         changes.add(
           LibraryTransferChange(
             kind: LibraryTransferChangeKind.updatedPlaylist,
-            title: playlist.name,
+            title: effectiveName,
             detail: '${nextTracks.length}',
           ),
         );

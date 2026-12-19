@@ -762,12 +762,12 @@ void main() {
 
       final folderA = Directory('${root.path}/phone_a')..createSync();
       final folderB = Directory('${root.path}/phone_b')..createSync();
-      File('${folderA.path}/Track.mp3').writeAsBytesSync(
-        utf8.encode('first version audio ' * 25),
-      );
-      File('${folderB.path}/Track.mp3').writeAsBytesSync(
-        utf8.encode('second version audio ' * 25),
-      );
+      File(
+        '${folderA.path}/Track.mp3',
+      ).writeAsBytesSync(utf8.encode('first version audio ' * 25));
+      File(
+        '${folderB.path}/Track.mp3',
+      ).writeAsBytesSync(utf8.encode('second version audio ' * 25));
       final sender = open(
         'col_phone',
         folders: [
@@ -811,10 +811,11 @@ void main() {
       await peer.close();
       await offer.close();
 
-      final names = receiver.tracks
-          .map((t) => File(t.localPath!).uri.pathSegments.last)
-          .toList()
-        ..sort();
+      final names =
+          receiver.tracks
+              .map((t) => File(t.localPath!).uri.pathSegments.last)
+              .toList()
+            ..sort();
       expect(names, ['Artist - Same Name (2).mp3', 'Artist - Same Name.mp3']);
 
       // Legacy sone-transfer-* files are staged under a readable name on desktop share.

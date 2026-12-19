@@ -1,0 +1,624 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:sone/src/local/audio_metadata.dart';
+import 'package:sone/src/local/local_library.dart';
+import 'package:sone/src/transfer/lan_sync.dart';
+import 'package:sone/src/transfer/lan_sync_controller.dart';
+
+void main() {
+  group('SyncAnnouncement', () {
+    test('round-trips valid announcement payload', () {
+      const original = SyncAnnouncement(
+        deviceId: '0123456789abcdef0123456789abcdef',
+        displayName: 'Arch Desktop',
+        platform: 'linux',
+        port: 41234,
+        vectorDigest: 'abc123',
+      );
+      final encoded = original.encode();
+      final decoded = SyncAnnouncement.tryDecode(encoded);
+      expect(decoded, isNotNull);
+      expect(decoded!.deviceId, original.deviceId);
+      expect(decoded.displayName, original.displayName);
+      expect(decoded.platform, original.platform);
+      expect(decoded.port, original.port);
+      expect(decoded.protocolVersion, kLanSyncProtocolVersion);
+      expect(decoded.vectorDigest, original.vectorDigest);
+    });
+
+    test('rejects invalid payload, wrong version, and bad port', () {
+      expect(SyncAnnouncement.tryDecode(const []), isNull);
+      expect(
+        SyncAnnouncement.tryDecode(
+          const SyncAnnouncement(
+            deviceId: '0123456789abcdef',
+            displayName: 'Bad',
+            platform: 'linux',
+            port: 80,
+          ).encode(),
+        ),
+        isNull,
+      );
+      expect(
+        SyncAnnouncement.tryDecode(
+          const SyncAnnouncement(
+            deviceId: '0123456789abcdef',
+            displayName: 'Old',
+            platform: 'linux',
+            port: 41234,
+            protocolVersion: 99,
+          ).encode(),
+        ),
+        isNull,
+      );
+    });
+  });
+
+  group('helpers', () {
+    test('parseSyncEndpoint accepts private IPv4 and optional loopback', () {
+      expect(parseSyncEndpoint('192.168.1.42:47831'), (
+        host: '192.168.1.42',
+        port: 47831,
+      ));
+      expect(parseSyncEndpoint('127.0.0.1:47831'), isNull);
+      expect(parseSyncEndpoint('127.0.0.1:47831', allowLoopback: true), (
+        host: '127.0.0.1',
+        port: 47831,
+      ));
+      expect(parseSyncEndpoint('8.8.8.8:47831', allowLoopback: true), isNull);
+      expect(parseSyncEndpoint('192.168.1.42:80'), isNull);
+    });
+
+    test('formatPairingCode groups 6 digits cleanly', () {
+      expect(formatPairingCode('123456'), '123 456');
+      expect(formatPairingCode('123 456'), '123 456');
+    });
+
+    test('SyncPeer.toString does not leak peerKeyBase64', () {
+      const secret = 'SUPER_SECRET_BASE64_KEY_NEVER_LOG_THIS';
+      const peer = SyncPeer(
+        deviceId: 'peer-device-1234',
+        displayName: 'Pixel',
+        platform: 'android',
+        lastHost: '192.168.1.50',
+        lastPort: 44000,
+        peerKeyBase64: secret,
+        syncEnabled: true,
+        pairedAt: 1,
+        lastSeenAt: 2,
+      );
+      expect(peer.toString(), isNot(contains(secret)));
+    });
+  });
+
+  group('LanSyncService loopback probe and pairing', () {
+    test('direct TCP probe discovers peer identity', () async {
+      final alice = LanSyncService(
+        deviceId: generateSyncDeviceId(),
+        displayName: 'Alice Linux',
+        platform: 'linux',
+        discoveryPort: 0,
+        loopbackOnly: true,
+        vectorDigestProvider: () => 'v1-abc',
+      );
+      final bob = LanSyncService(
+        deviceId: generateSyncDeviceId(),
+        displayName: 'Bob Mac',
+        platform: 'macos',
+        discoveryPort: 0,
+        loopbackOnly: true,
+      );
+      await alice.start();
+      await bob.start();
+      addTearDown(alice.stop);
+      addTearDown(bob.stop);
+
+      final discovered = await bob.probePeer('127.0.0.1', alice.tcpPort);
+      expect(discovered.deviceId, alice.deviceId);
+      expect(discovered.displayName, 'Alice Linux');
+      expect(discovered.platform, 'linux');
+      expect(discovered.port, alice.tcpPort);
+      expect(discovered.vectorDigest, 'v1-abc');
+      expect(bob.discoveredPeers.map((p) => p.deviceId), [alice.deviceId]);
+    });
+
+    test(
+      'X25519 pairing matches 6-digit code, derives identical peerKey, and verifies session',
+      () async {
+        SyncPeer? aliceStored;
+        SyncPeer? bobStored;
+        String? aliceCode;
+        String? bobCode;
+
+        final alice = LanSyncService(
+          deviceId: generateSyncDeviceId(),
+          displayName: 'Alice Linux',
+          platform: 'linux',
+          discoveryPort: 0,
+          loopbackOnly: true,
+          peerLookup: (id) => aliceStored?.deviceId == id ? aliceStored : null,
+          onPeerPaired: (peer) => aliceStored = peer,
+          onIncomingPairing: (request) async {
+            aliceCode = request.verificationCode;
+            return true;
+          },
+        );
+        final bob = LanSyncService(
+          deviceId: generateSyncDeviceId(),
+          displayName: 'Bob Android',
+          platform: 'android',
+          discoveryPort: 0,
+          loopbackOnly: true,
+          peerLookup: (id) => bobStored?.deviceId == id ? bobStored : null,
+          onPeerPaired: (peer) => bobStored = peer,
+        );
+        await alice.start();
+        await bob.start();
+        addTearDown(alice.stop);
+        addTearDown(bob.stop);
+
+        final pairedByBob = await bob.pairWithPeer(
+          host: '127.0.0.1',
+          port: alice.tcpPort,
+          onConfirm: (request) async {
+            bobCode = request.verificationCode;
+            return true;
+          },
+        );
+
+        // Allow responder to finish persisting after reading initiator proof.
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+
+        expect(aliceCode, isNotNull);
+        expect(bobCode, isNotNull);
+        expect(aliceCode, bobCode);
+        expect(aliceCode!.length, 6);
+        expect(aliceStored, isNotNull);
+        expect(bobStored, isNotNull);
+        expect(pairedByBob.deviceId, alice.deviceId);
+        expect(aliceStored!.peerKeyBase64, bobStored!.peerKeyBase64);
+
+        final verified = await bob.verifyPairedPeer(pairedByBob);
+        expect(verified, isTrue);
+
+        // Tampered key must fail authentication.
+        final wrongKeyPeer = pairedByBob.copyWith(
+          peerKeyBase64: '${List.filled(43, 'A').join()}=',
+        );
+        expect(await bob.verifyPairedPeer(wrongKeyPeer), isFalse);
+      },
+    );
+
+    test('rejected pairing does not persist peer on either side', () async {
+      SyncPeer? aliceStored;
+      SyncPeer? bobStored;
+
+      final alice = LanSyncService(
+        deviceId: generateSyncDeviceId(),
+        displayName: 'Alice Linux',
+        platform: 'linux',
+        discoveryPort: 0,
+        loopbackOnly: true,
+        onPeerPaired: (peer) => aliceStored = peer,
+        onIncomingPairing: (_) async => false,
+      );
+      final bob = LanSyncService(
+        deviceId: generateSyncDeviceId(),
+        displayName: 'Bob Android',
+        platform: 'android',
+        discoveryPort: 0,
+        loopbackOnly: true,
+        onPeerPaired: (peer) => bobStored = peer,
+      );
+      await alice.start();
+      await bob.start();
+      addTearDown(alice.stop);
+      addTearDown(bob.stop);
+
+      await expectLater(
+        bob.pairWithPeer(
+          host: '127.0.0.1',
+          port: alice.tcpPort,
+          onConfirm: (_) async => true,
+        ),
+        throwsA(isA<LanSyncException>()),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(aliceStored, isNull);
+      expect(bobStored, isNull);
+    });
+  });
+
+  group('LocalLibraryController sync persistence', () {
+    test('persists deviceId and sync_peer CRUD across reopen', () async {
+      final dir = await Directory.systemTemp.createTemp('sone_sync_test_');
+      addTearDown(() async {
+        if (dir.existsSync()) await dir.delete(recursive: true);
+      });
+      final dbPath = '${dir.path}/local.db';
+
+      final lib1 = await LocalLibraryController.open(
+        databasePath: dbPath,
+        defaultFolders: const [],
+        readMetadata: (_) async => const AudioMetadata(
+          title: '',
+          artist: '',
+          album: '',
+          duration: Duration.zero,
+        ),
+        remoteArtworkNetwork: false,
+      );
+      final deviceId = lib1.syncDeviceId;
+      expect(deviceId.length, 32);
+
+      const peer = SyncPeer(
+        deviceId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        displayName: 'Phone',
+        platform: 'android',
+        lastHost: '192.168.1.99',
+        lastPort: 45123,
+        peerKeyBase64: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb=',
+        syncEnabled: true,
+        pairedAt: 1000,
+        lastSeenAt: 2000,
+      );
+      lib1.upsertSyncPeer(peer);
+      lib1.setSyncPeerEnabled(deviceId: peer.deviceId, enabled: false);
+      await lib1.close();
+
+      final lib2 = await LocalLibraryController.open(
+        databasePath: dbPath,
+        defaultFolders: const [],
+        readMetadata: (_) async => const AudioMetadata(
+          title: '',
+          artist: '',
+          album: '',
+          duration: Duration.zero,
+        ),
+        remoteArtworkNetwork: false,
+      );
+      addTearDown(lib2.close);
+
+      expect(lib2.syncDeviceId, deviceId);
+      expect(lib2.syncPeers, hasLength(1));
+      final loaded = lib2.syncPeers.first;
+      expect(loaded.deviceId, peer.deviceId);
+      expect(loaded.displayName, 'Phone');
+      expect(loaded.lastHost, '192.168.1.99');
+      expect(loaded.lastPort, 45123);
+      expect(loaded.peerKeyBase64, peer.peerKeyBase64);
+      expect(loaded.syncEnabled, isFalse);
+
+      lib2.removeSyncPeer(peer.deviceId);
+      expect(lib2.syncPeers, isEmpty);
+    });
+  });
+
+  group('Single-track LAN drop', () {
+    test('sanitizeDropFileName strips directory traversal', () {
+      expect(sanitizeDropFileName('../../evil/path/song.mp3'), 'song.mp3');
+      expect(sanitizeDropFileName(r'C:\Users\me\track.flac'), 'track.flac');
+      expect(sanitizeDropFileName(''), 'track.mp3');
+    });
+
+    test(
+      'accept saves exact bytes atomically; decline writes nothing',
+      () async {
+        final dir = await Directory.systemTemp.createTemp('sone_drop_test_');
+        final recvDir = Directory('${dir.path}/received')..createSync();
+        addTearDown(() async {
+          if (dir.existsSync()) await dir.delete(recursive: true);
+        });
+        final payloadBytes = List<int>.generate(150000, (i) => i % 251);
+        final sourceFile = File('${dir.path}/gift.mp3')
+          ..writeAsBytesSync(payloadBytes);
+
+        IncomingTrackOffer? seenOffer;
+        String? savedPath;
+        var shouldAccept = true;
+
+        final receiver = LanSyncService(
+          deviceId: generateSyncDeviceId(),
+          displayName: 'Wife Phone',
+          platform: 'android',
+          discoveryPort: 0,
+          loopbackOnly: true,
+        );
+        receiver.receiveDirectoryProvider = () async => recvDir;
+        receiver.onIncomingTrackOffer = (offer) async {
+          seenOffer = offer;
+          return shouldAccept;
+        };
+        receiver.onTrackReceived = (path) async {
+          savedPath = path;
+        };
+
+        final sender = LanSyncService(
+          deviceId: generateSyncDeviceId(),
+          displayName: 'My Laptop',
+          platform: 'linux',
+          discoveryPort: 0,
+          loopbackOnly: true,
+        );
+
+        await receiver.start();
+        await sender.start();
+        addTearDown(receiver.stop);
+        addTearDown(sender.stop);
+
+        // 1. Accepted send.
+        final accepted = await sender.sendTrackToDevice(
+          host: '127.0.0.1',
+          port: receiver.tcpPort,
+          filePath: sourceFile.path,
+          title: 'Cool Track',
+          artist: 'Artist',
+        );
+        expect(accepted, isTrue);
+        expect(seenOffer, isNotNull);
+        expect(seenOffer!.senderName, 'My Laptop');
+        expect(seenOffer!.title, 'Cool Track');
+        expect(seenOffer!.sizeBytes, payloadBytes.length);
+        expect(savedPath, isNotNull);
+        expect(File(savedPath!).readAsBytesSync(), payloadBytes);
+
+        // 2. Declined send writes no second file.
+        shouldAccept = false;
+        final beforeCount = recvDir.listSync().length;
+        final declined = await sender.sendTrackToDevice(
+          host: '127.0.0.1',
+          port: receiver.tcpPort,
+          filePath: sourceFile.path,
+          title: 'Skip Me',
+          artist: 'Artist',
+        );
+        expect(declined, isFalse);
+        expect(recvDir.listSync().length, beforeCount);
+      },
+    );
+
+    test(
+      'LanSyncController registers dropped track before sender ack and across rescan/reopen',
+      () async {
+        final dir = await Directory.systemTemp.createTemp('sone_drop_reg_');
+        addTearDown(() async {
+          if (dir.existsSync()) await dir.delete(recursive: true);
+        });
+        final sourceFile = File('${dir.path}/Other.wav')
+          ..writeAsBytesSync(List<int>.generate(2048, (i) => i % 251));
+
+        final receiverDb = '${dir.path}/recv/local.sqlite';
+        final receiverLib = await LocalLibraryController.open(
+          databasePath: receiverDb,
+          defaultFolders: const [],
+          readMetadata: (path) async => AudioMetadata(
+            title: path.split('/').last,
+            artist: 'Tester',
+            album: '',
+            duration: const Duration(seconds: 5),
+          ),
+          remoteArtworkNetwork: false,
+        );
+        final receiverCtrl = LanSyncController(
+          localLibrary: receiverLib,
+          discoveryPort: 0,
+          loopbackOnly: true,
+        );
+        await receiverCtrl.start();
+        receiverCtrl.addListener(() {
+          if (receiverCtrl.pendingTrackOffers.isNotEmpty) {
+            receiverCtrl.respondToAllTrackOffers(true);
+          }
+        });
+
+        final sender = LanSyncService(
+          deviceId: generateSyncDeviceId(),
+          displayName: 'Sender',
+          platform: 'linux',
+          discoveryPort: 0,
+          loopbackOnly: true,
+        );
+        await sender.start();
+        addTearDown(sender.stop);
+
+        final ok = await sender.sendTrackToDevice(
+          host: '127.0.0.1',
+          port: receiverCtrl.tcpPort,
+          filePath: sourceFile.path,
+          title: 'Other',
+          artist: 'Tester',
+        );
+        expect(ok, isTrue);
+        expect(receiverLib.tracks, hasLength(1));
+        expect(receiverLib.tracks.single.localPath, endsWith('Other.wav'));
+
+        await receiverLib.rescan(restoreRemoved: false);
+        expect(receiverLib.tracks, hasLength(1));
+
+        receiverCtrl.dispose();
+        await receiverLib.close();
+
+        final reopened = await LocalLibraryController.open(
+          databasePath: receiverDb,
+          defaultFolders: const [],
+          readMetadata: (path) async => AudioMetadata(
+            title: path.split('/').last,
+            artist: 'Tester',
+            album: '',
+            duration: const Duration(seconds: 5),
+          ),
+          remoteArtworkNetwork: false,
+        );
+        addTearDown(reopened.close);
+        await reopened.rescan(restoreRemoved: false);
+        expect(reopened.tracks, hasLength(1));
+      },
+    );
+
+    test(
+      'concurrent drops with the same filename both succeed with distinct files',
+      () async {
+        final dir = await Directory.systemTemp.createTemp('sone_drop_conc_');
+        final recvDir = Directory('${dir.path}/received')..createSync();
+        addTearDown(() async {
+          if (dir.existsSync()) await dir.delete(recursive: true);
+        });
+
+        final bytesA = List<int>.generate(65536, (i) => (i * 3 + 1) % 251);
+        final bytesB = List<int>.generate(65536, (i) => (i * 7 + 5) % 251);
+        final fileA = File('${dir.path}/a/Song.wav')
+          ..createSync(recursive: true)
+          ..writeAsBytesSync(bytesA);
+        final fileB = File('${dir.path}/b/Song.wav')
+          ..createSync(recursive: true)
+          ..writeAsBytesSync(bytesB);
+
+        final receiver = LanSyncService(
+          deviceId: generateSyncDeviceId(),
+          displayName: 'Receiver',
+          platform: 'linux',
+          discoveryPort: 0,
+          loopbackOnly: true,
+        );
+        receiver.receiveDirectoryProvider = () async => recvDir;
+        final offers = <Completer<bool>>[];
+        receiver.onIncomingTrackOffer = (_) {
+          final c = Completer<bool>();
+          offers.add(c);
+          if (offers.length == 2) {
+            for (final offer in offers) {
+              offer.complete(true);
+            }
+          }
+          return c.future;
+        };
+
+        final sender1 = LanSyncService(
+          deviceId: generateSyncDeviceId(),
+          displayName: 'Sender 1',
+          platform: 'linux',
+          discoveryPort: 0,
+          loopbackOnly: true,
+        );
+        final sender2 = LanSyncService(
+          deviceId: generateSyncDeviceId(),
+          displayName: 'Sender 2',
+          platform: 'linux',
+          discoveryPort: 0,
+          loopbackOnly: true,
+        );
+        await receiver.start();
+        await sender1.start();
+        await sender2.start();
+        addTearDown(receiver.stop);
+        addTearDown(sender1.stop);
+        addTearDown(sender2.stop);
+
+        final results = await Future.wait([
+          sender1.sendTrackToDevice(
+            host: '127.0.0.1',
+            port: receiver.tcpPort,
+            filePath: fileA.path,
+            title: 'Song A',
+            artist: '',
+          ),
+          sender2.sendTrackToDevice(
+            host: '127.0.0.1',
+            port: receiver.tcpPort,
+            filePath: fileB.path,
+            title: 'Song B',
+            artist: '',
+          ),
+        ]);
+        expect(results, [true, true]);
+        final savedFiles = recvDir.listSync().whereType<File>().toList();
+        expect(savedFiles, hasLength(2));
+        final contents = savedFiles.map((f) => f.readAsBytesSync()).toList();
+        expect(contents, containsAll([bytesA, bytesB]));
+      },
+    );
+
+    test(
+      'rapid stop -> start cycles always leave endpoint reachable',
+      () async {
+        final service = LanSyncService(
+          deviceId: generateSyncDeviceId(),
+          displayName: 'Cycler',
+          platform: 'linux',
+          discoveryPort: 0,
+          loopbackOnly: true,
+        );
+        final prober = LanSyncService(
+          deviceId: generateSyncDeviceId(),
+          displayName: 'Prober',
+          platform: 'linux',
+          discoveryPort: 0,
+          loopbackOnly: true,
+        );
+        await prober.start();
+        addTearDown(service.stop);
+        addTearDown(prober.stop);
+
+        for (var i = 0; i < 12; i++) {
+          await service.start();
+          await service.stop();
+          await service.start();
+          expect(service.isRunning, isTrue);
+          final info = await prober.probePeer('127.0.0.1', service.tcpPort);
+          expect(info.deviceId, service.deviceId);
+          await service.stop();
+        }
+      },
+    );
+
+    test(
+      'pushMediaDelta failure sets error and clears lastStatus and in-flight flag',
+      () async {
+        final dir = await Directory.systemTemp.createTemp('sone_media_err_');
+        addTearDown(() async {
+          if (dir.existsSync()) await dir.delete(recursive: true);
+        });
+        final lib = await LocalLibraryController.open(
+          databasePath: '${dir.path}/local.sqlite',
+          defaultFolders: const [],
+          remoteArtworkNetwork: false,
+        );
+        addTearDown(lib.close);
+        final ctrl = LanSyncController(
+          localLibrary: lib,
+          discoveryPort: 0,
+          loopbackOnly: true,
+        );
+        addTearDown(ctrl.dispose);
+
+        // Bind and immediately close a port so connecting fails cleanly.
+        final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+        final deadPort = probe.port;
+        await probe.close();
+
+        const peer = SyncPeer(
+          deviceId: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+          displayName: 'Unreachable Peer',
+          platform: 'linux',
+          lastHost: '127.0.0.1',
+          lastPort: 0,
+          peerKeyBase64: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+          syncEnabled: true,
+          pairedAt: 1,
+          lastSeenAt: 1,
+        );
+        lib.upsertSyncPeer(peer.copyWith(lastPort: deadPort));
+
+        await expectLater(
+          ctrl.pushMediaDelta(peer.deviceId),
+          throwsA(isA<LanSyncException>()),
+        );
+        expect(ctrl.isMediaSyncingPeer(peer.deviceId), isFalse);
+        expect(ctrl.error, isNotNull);
+        expect(ctrl.lastStatus, isNull);
+      },
+    );
+  });
+}

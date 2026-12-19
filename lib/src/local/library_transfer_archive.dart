@@ -29,6 +29,7 @@ typedef _TransferTrack = ({
 typedef _TransferPlaylist = ({
   String device,
   String id,
+  String syncId,
   String name,
   int createdAt,
   int updatedAt,
@@ -101,6 +102,7 @@ final class _TransferManifest {
           {
             'device': playlist.device,
             'id': playlist.id,
+            if (playlist.syncId.isNotEmpty) 'syncId': playlist.syncId,
             'name': playlist.name,
             'createdAt': playlist.createdAt,
             'updatedAt': playlist.updatedAt,
@@ -243,23 +245,25 @@ final class _TransferManifest {
     final playlists = <_TransferPlaylist>[];
     final playlistIds = <(String, String)>{};
     for (final value in _archiveList(root['playlists'])) {
-      final row = _archiveObject(value, const {
-        'device',
-        'id',
-        'name',
-        'createdAt',
-        'updatedAt',
-        'tracks',
-      });
+      final row = _archiveObject(
+        value,
+        const {'device', 'id', 'name', 'createdAt', 'updatedAt', 'tracks'},
+        optional: const {'syncId'},
+      );
       final device = _archiveId(row['device']);
       final id = _archiveId(row['id']);
+      final rawSyncId = row['syncId'];
+      final syncId = rawSyncId == null ? '' : _archiveText(rawSyncId).trim();
       final name = _archiveText(row['name']);
-      if (!playlistIds.add((device, id)) || name.trim().isEmpty) {
+      if (!playlistIds.add((device, id)) ||
+          name.trim().isEmpty ||
+          syncId.length > 256) {
         _invalidArchive();
       }
       playlists.add((
         device: device,
         id: id,
+        syncId: syncId,
         name: name,
         createdAt: _archiveInt(row['createdAt'], _maxTransferTime),
         updatedAt: _archiveInt(row['updatedAt'], _maxTransferTime),
