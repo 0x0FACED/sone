@@ -6,6 +6,7 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sone/l10n/generated/app_localizations.dart';
 import 'package:sone/src/discovery/external_search_controller.dart';
+import 'package:sone/src/discovery/youtube_explode_discovery.dart';
 import 'package:sone/src/discovery/yt_dlp_discovery.dart';
 import 'package:sone/src/library.dart';
 import 'package:sone/src/local/audio_metadata.dart';
@@ -13,6 +14,7 @@ import 'package:sone/src/local/local_library.dart';
 import 'package:sone/src/network_proxy.dart';
 import 'package:sone/src/shell/components.dart';
 import 'package:sone/src/shell/search_view.dart';
+import 'package:youtube_explode_dart/youtube_explode_dart.dart' as yt;
 
 void main() {
   group('YtDlpDiscoveryClient parsing', () {
@@ -68,6 +70,54 @@ void main() {
         isTrue,
       );
       expect(YtDlpDiscoveryClient.isDirectUrl('logic confessions'), isFalse);
+    });
+  });
+
+  group('YoutubeExplodeDiscoveryClient', () {
+    test('maps YouTube videos and only enables YouTube on Android', () async {
+      final client = YoutubeExplodeDiscoveryClient(isSupportedOverride: true);
+      addTearDown(client.dispose);
+      expect(client.isSupported, isTrue);
+      expect(await client.checkAvailable(), isTrue);
+      expect(client.supportedSources, {ExternalSearchSource.youtube});
+
+      final video = yt.Video(
+        yt.VideoId('dQw4w9WgXcQ'),
+        'NEFFEX - Rumors',
+        'NEFFEX - Topic',
+        yt.ChannelId('UC1234567890123456789012'),
+        null,
+        null,
+        null,
+        '',
+        const Duration(seconds: 212),
+        const yt.ThumbnailSet('dQw4w9WgXcQ'),
+        const [],
+        const yt.Engagement(0, null, null),
+        false,
+      );
+      final item = YoutubeExplodeDiscoveryClient.mapVideo(video);
+      expect(item.id, 'youtube:dQw4w9WgXcQ');
+      expect(item.title, 'Rumors');
+      expect(item.artist, 'NEFFEX');
+      expect(item.duration, const Duration(seconds: 212));
+      expect(item.webpageUrl, 'https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+      expect(item.source, ExternalSearchSource.youtube);
+      expect(
+        item.thumbnailUrl,
+        'https://img.youtube.com/vi/dQw4w9WgXcQ/hqdefault.jpg',
+      );
+
+      await expectLater(
+        client.search('query', source: ExternalSearchSource.soundcloud),
+        throwsA(
+          isA<ExternalDiscoveryException>().having(
+            (error) => error.message,
+            'message',
+            contains('SoundCloud'),
+          ),
+        ),
+      );
     });
   });
 
@@ -194,6 +244,47 @@ void main() {
   });
 
   group('SearchView widget', () {
+    testWidgets('hides source selector when the client only supports YouTube', (
+      tester,
+    ) async {
+      final client = _FakeDiscoveryClient()
+        ..sources = const {ExternalSearchSource.youtube};
+      final controller = ExternalSearchController(
+        client: client,
+        onPlayTrack: (_) {},
+      );
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          localizationsDelegates: const [
+            AppLocalizations.delegate,
+            GlobalMaterialLocalizations.delegate,
+            GlobalWidgetsLocalizations.delegate,
+            GlobalCupertinoLocalizations.delegate,
+          ],
+          supportedLocales: AppLocalizations.supportedLocales,
+          locale: const Locale('en'),
+          home: Scaffold(
+            body: SearchView(compact: true, controller: controller),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+
+      expect(controller.source, ExternalSearchSource.youtube);
+      expect(
+        find.byKey(const ValueKey('search-source-soundcloud')),
+        findsNothing,
+      );
+      expect(find.byKey(const ValueKey('search-source-youtube')), findsNothing);
+      expect(
+        find.byKey(const ValueKey('external-search-field')),
+        findsOneWidget,
+      );
+    });
+
     testWidgets('shows missing yt-dlp notice and retries availability', (
       tester,
     ) async {
@@ -364,6 +455,11 @@ void main() {
         final previewDir = Directory('${root.path}/preview')..createSync();
         final stale = File('${previewDir.path}/leftover.m4a')
           ..writeAsBytesSync(const [1, 2, 3]);
+        final downloadsDir = Directory('${root.path}/downloads')..createSync();
+        final stalePartial = File('${downloadsDir.path}/song.m4a.sone-part')
+          ..writeAsBytesSync(const [4, 5, 6]);
+        final userPartial = File('${downloadsDir.path}/manual.part')
+          ..writeAsBytesSync(const [7, 8, 9]);
 
         final proxy = ValueNotifier<NetworkProxyPrefs>(
           const NetworkProxyPrefs(
@@ -383,12 +479,14 @@ void main() {
           onPlayTrack: (_) {},
           proxyPrefs: proxy,
           previewDirectory: previewDir,
-          downloadsDirectory: Directory('${root.path}/downloads'),
+          downloadsDirectory: downloadsDir,
         );
         addTearDown(controller.dispose);
 
         await Future<void>.delayed(const Duration(milliseconds: 20));
         expect(stale.existsSync(), isFalse);
+        expect(stalePartial.existsSync(), isFalse);
+        expect(userPartial.existsSync(), isTrue);
 
         await controller.search('test');
         expect(
@@ -513,6 +611,12 @@ final class _FakeDiscoveryClient implements ExternalDiscoveryClient {
   @override
   bool isSupported = true;
   bool available = true;
+  Set<ExternalSearchSource> sources = const {
+    ExternalSearchSource.youtube,
+    ExternalSearchSource.soundcloud,
+  };
+  @override
+  Set<ExternalSearchSource> get supportedSources => sources;
   int downloadCalls = 0;
   ExternalSearchSource? lastSource;
   Uri? lastProxyUri;

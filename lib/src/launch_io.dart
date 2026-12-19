@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import 'audio/media_kit_audio.dart';
+import 'discovery/youtube_explode_discovery.dart';
 import 'discovery/yt_dlp_discovery.dart';
 import 'local/local_library.dart';
 import 'network_proxy.dart';
@@ -58,8 +59,9 @@ Future<bool> launchNativeApp() async {
       session: linux ? LinuxMusicSession() : null,
       autoStartSession: linux && _hasSavedTelegramSession(),
       updates: createNativeUpdateController(),
-      discoveryClient:
-          Platform.isLinux || Platform.isMacOS || Platform.isWindows
+      discoveryClient: Platform.isAndroid
+          ? YoutubeExplodeDiscoveryClient()
+          : Platform.isLinux || Platform.isMacOS || Platform.isWindows
           ? YtDlpDiscoveryClient()
           : null,
       onNetworkProxyChanged: (next) => activeProxy = next,

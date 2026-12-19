@@ -101,11 +101,12 @@ from Telegram. Local files need no account and play offline.
   track directly to another Sone device on the local network.
 - **Optional desktop search and downloads.** On Linux, macOS and Windows the
   **Search** tab can query YouTube and SoundCloud, or accept a pasted link,
-  through a user-installed `yt-dlp` binary. Preview streams use a temporary
-  cache (up to six files, cleaned on start and exit) and do not pollute the
-  library; an explicit download saves the native `m4a`/`opus` file to
-  `Sone Downloads`, indexes it and writes clean `title`/`artist` tags when
-  `ffmpeg` is available. External search is disabled on mobile.
+  through a user-installed `yt-dlp` binary. On Android the same **Search** tab
+  uses an embedded Dart YouTube client (no external binary) for YouTube search,
+  preview and audio-only downloads. Preview streams use a temporary cache (up to
+  six files, cleaned on start and exit) and do not pollute the library; an
+  explicit download saves the native `m4a`/`opus` file to `Sone Downloads`,
+  indexes it and writes clean `title`/`artist` tags when `ffmpeg` is available.
 - **Network proxy.** Configure an optional SOCKS5 (`socks5h://`) or HTTP proxy;
   HTTP auth is supported and Settings can run a live connection test. The proxy
   applies to cover/lyrics lookups, external search and update checks.

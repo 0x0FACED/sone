@@ -35,6 +35,7 @@ final class IncomingDropBadgeOverlay extends StatelessWidget {
     required this.child,
     this.onRescan,
     this.rescanning = false,
+    this.rightInset = 0,
     super.key,
   });
 
@@ -42,6 +43,10 @@ final class IncomingDropBadgeOverlay extends StatelessWidget {
   final Widget child;
   final VoidCallback? onRescan;
   final bool rescanning;
+
+  /// Additional trailing inset, e.g. to align with the main pane when the
+  /// pinned Now Playing panel occupies the right side of the desktop layout.
+  final double rightInset;
 
   @override
   Widget build(BuildContext context) {
@@ -59,7 +64,7 @@ final class IncomingDropBadgeOverlay extends StatelessWidget {
         child: Align(
           alignment: Alignment.topRight,
           child: Padding(
-            padding: EdgeInsets.only(top: pad, right: pad),
+            padding: EdgeInsets.only(top: pad, right: pad + rightInset),
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [

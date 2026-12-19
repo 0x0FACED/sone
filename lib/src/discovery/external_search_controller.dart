@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:path_provider/path_provider.dart';
 
 import '../library.dart';
 import '../local/local_library.dart';
@@ -55,11 +56,16 @@ final class ExternalSearchController extends ChangeNotifier {
        _proxyPrefs = proxyPrefs,
        _previewDirectory = previewDirectory,
        _downloadsDirectory = downloadsDirectory {
+    final supported = _client.supportedSources;
+    if (supported.isNotEmpty && !supported.contains(_source)) {
+      _source = supported.first;
+    }
     _proxyPrefs?.addListener(_onProxyChanged);
     if (!_client.isSupported) {
       _toolStatus = ExternalToolStatus.unsupported;
     } else {
       unawaited(_sweepStalePreviewFiles());
+      unawaited(_sweepStalePartialDownloads());
       unawaited(checkAvailability());
     }
   }
@@ -92,6 +98,7 @@ final class ExternalSearchController extends ChangeNotifier {
   bool _disposed = false;
 
   bool get isSupported => _client.isSupported;
+  Set<ExternalSearchSource> get supportedSources => _client.supportedSources;
   ExternalToolStatus get toolStatus => _toolStatus;
   ExternalSearchSource get source => _source;
   String get query => _query;
@@ -127,7 +134,9 @@ final class ExternalSearchController extends ChangeNotifier {
   }
 
   void setSource(ExternalSearchSource next) {
-    if (_disposed || next == _source) return;
+    if (_disposed || next == _source || !supportedSources.contains(next)) {
+      return;
+    }
     _source = next;
     notifyListeners();
     if (_query.trim().isNotEmpty) {
@@ -302,7 +311,7 @@ final class ExternalSearchController extends ChangeNotifier {
     notifyListeners();
 
     try {
-      final dir = _resolveDownloadsDir();
+      final dir = await _resolveDownloadsDir();
       final path = await _client.downloadToDirectory(
         item,
         targetDirectory: dir,
@@ -412,8 +421,15 @@ final class ExternalSearchController extends ChangeNotifier {
         '${Directory.systemTemp.path}${Platform.pathSeparator}sone_yt_preview',
       );
 
-  Directory _resolveDownloadsDir() {
-    if (_downloadsDirectory != null) return _downloadsDirectory;
+  Future<Directory> _resolveDownloadsDir() async {
+    final configured = _downloadsDirectory;
+    if (configured != null) return configured;
+    if (Platform.isAndroid) {
+      final support = await getApplicationSupportDirectory();
+      return Directory(
+        '${support.path}${Platform.pathSeparator}Sone Downloads',
+      );
+    }
     final resolved = LocalLibraryController.defaultDownloadsDirectoryPath();
     if (resolved != null) return Directory(resolved);
     return Directory(
@@ -465,11 +481,36 @@ final class ExternalSearchController extends ChangeNotifier {
         try {
           await entity.delete();
         } on FileSystemException {
-          // Ignore locked temp file.
+          // Ignore temp file cleanup failures.
         }
       }
     } on FileSystemException {
       // Ignore temp directory scan errors.
+    }
+  }
+
+  Future<void> _sweepStalePartialDownloads() async {
+    final Directory dir;
+    try {
+      dir = await _resolveDownloadsDir();
+    } catch (_) {
+      return;
+    }
+    try {
+      if (!await dir.exists()) return;
+      await for (final entity in dir.list(followLinks: false)) {
+        if (_disposed) return;
+        if (entity is! File || !entity.path.endsWith('.sone-part')) {
+          continue;
+        }
+        try {
+          await entity.delete();
+        } on FileSystemException {
+          // Ignore partial cleanup failures.
+        }
+      }
+    } on FileSystemException {
+      // Ignore download directory scan errors.
     }
   }
 

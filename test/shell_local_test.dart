@@ -26,6 +26,41 @@ import 'package:sone/src/update/github_release.dart';
 import 'package:sone/src/update/update_controller.dart';
 
 void main() {
+  testWidgets(
+    'pinned right panel keeps rescan button in the main pane corner',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final dir = Directory.systemTemp.createTempSync('sone_wide_rescan_');
+      final music = Directory('${dir.path}/Music')..createSync();
+      final local = LocalLibraryController.openSync(
+        databasePath: '${dir.path}/local.sqlite',
+        defaultFolders: [
+          LocalFolder(path: music.path, label: 'Music', addedAtMs: 0),
+        ],
+        remoteArtworkNetwork: false,
+      );
+      addTearDown(() async {
+        await local.close();
+        if (dir.existsSync()) dir.deleteSync(recursive: true);
+      });
+      final playback = PlaybackController(_FakeAudioEngine());
+
+      await tester.pumpWidget(SoneApp(playback: playback, localLibrary: local));
+      await tester.pumpAndSettle();
+
+      final panel = find.byType(NowPlayingPanel);
+      expect(panel, findsOneWidget);
+      final rescan = find.byKey(const ValueKey('top-right-rescan-button'));
+      expect(rescan, findsOneWidget);
+      final buttonRect = tester.getRect(rescan);
+      final panelRect = tester.getRect(panel);
+      expect(buttonRect.right, lessThan(panelRect.left));
+    },
+  );
+
   testWidgets('Scanning leaves the library header and search in place', (
     tester,
   ) async {

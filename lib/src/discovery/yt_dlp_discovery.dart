@@ -83,6 +83,8 @@ final class ExternalDiscoveryException implements Exception {
 abstract interface class ExternalDiscoveryClient {
   bool get isSupported;
 
+  Set<ExternalSearchSource> get supportedSources;
+
   Future<bool> checkAvailable({String? customBinaryPath});
 
   Future<List<ExternalTrackResult>> search(
@@ -124,6 +126,12 @@ final class YtDlpDiscoveryClient implements ExternalDiscoveryClient {
   bool get isSupported =>
       _isDesktopOverride ??
       (Platform.isLinux || Platform.isMacOS || Platform.isWindows);
+
+  @override
+  Set<ExternalSearchSource> get supportedSources => const {
+    ExternalSearchSource.youtube,
+    ExternalSearchSource.soundcloud,
+  };
 
   Map<String, String> get _env => _environment ?? Platform.environment;
 
@@ -252,7 +260,6 @@ final class YtDlpDiscoveryClient implements ExternalDiscoveryClient {
   }
 
   /// Splits `"Artist - Title"` headlines cleanly when explicit tags are absent.
-  @visibleForTesting
   static ({String title, String artist}) resolveTrackAndArtist({
     required String rawTitle,
     required String explicitTrack,

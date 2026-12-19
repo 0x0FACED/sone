@@ -27,7 +27,7 @@ Linux desktop first (including Wayland). Desktop keyboard and mouse interactions
 True streaming by byte range, gapless, Last.fm, continuous or automatic background cross-device sync and other music sources. No music download scraping, recommendation service or social feed. (Opt-in/configurable cover art and lyrics lookups from open music catalogs are cached locally on disk.)
 
 ## Discovery and import
-Keep external discovery separate from the local library filter. On desktop platforms, the Search tab supports querying YouTube and SoundCloud (or pasting direct links) through a user-installed `yt-dlp` binary, previewing audio from a temporary cache, and explicitly downloading tracks (`m4a`/`opus`) into the local library. On mobile, external `yt-dlp` search remains disabled.
+Keep external discovery separate from the local library filter. On desktop platforms, the Search tab supports querying YouTube and SoundCloud (or pasting direct links) through a user-installed `yt-dlp` binary, previewing audio from a temporary cache, and explicitly downloading tracks (`m4a`/`opus`) into the local library. On Android the Search tab uses an embedded Dart YouTube client for YouTube search, preview and audio-only downloads; external `yt-dlp` binaries remain desktop-only.
 
 ## Quality
 Fast startup from local metadata; playback not blocked by indexing; understandable offline/loading/error states; large libraries use virtualized lists. Never claim missing metadata or artwork as known. No fake playback or fabricated catalog in release builds.

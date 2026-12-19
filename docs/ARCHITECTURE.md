@@ -261,6 +261,19 @@ render the pairing QR. [`mobile_scanner` 7.1.4](https://pub.dev/packages/mobile_
 (BSD-3-Clause) uses Android CameraX and bundled ML Kit for offline scan.
 ML Kit is subject to [Google's terms and metrics disclosure](https://developers.google.com/ml-kit/terms).
 
+### External search and downloads
+
+Desktop platforms run the user-installed `yt-dlp` binary through
+`YtDlpDiscoveryClient`. Android uses `youtube_explode_dart` 3.1.0
+(BSD-3-Clause), a pure-Dart YouTube client, behind the same
+`ExternalDiscoveryClient` contract; it explicitly selects a VISIONOS player
+client because the package's default clients currently receive 403 for media
+URLs. No Python runtime or yt-dlp binary is bundled, SoundCloud is hidden on
+Android, and previews use the temporary cache while permanent audio-only
+downloads go to the app-support `Sone Downloads` folder before
+`importExternalTrack`. Trade-off: YouTube extractor changes can break the
+Dart client and require updating the dependency or client profile.
+
 ### Local cover-art and lyrics enrichment
 
 For tracks missing embedded ID3/FLAC/MP4 cover art, `RemoteArtworkStore`

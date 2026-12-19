@@ -154,27 +154,36 @@ final class _SearchViewState extends State<SearchView> {
                               size: 36,
                               iconSize: 18,
                             ),
-                          SizedBox(
-                            width: 220,
-                            child: SoneSegmentedTabs<ExternalSearchSource>(
-                              options: [
-                                (
-                                  value: ExternalSearchSource.youtube,
-                                  label: l10n.searchSourceYoutube,
-                                  key: const ValueKey('search-source-youtube'),
-                                ),
-                                (
-                                  value: ExternalSearchSource.soundcloud,
-                                  label: l10n.searchSourceSoundcloud,
-                                  key: const ValueKey(
-                                    'search-source-soundcloud',
-                                  ),
-                                ),
-                              ],
-                              selected: controller.source,
-                              onSelect: controller.setSource,
+                          if (controller.supportedSources.length > 1)
+                            SizedBox(
+                              width: 220,
+                              child: SoneSegmentedTabs<ExternalSearchSource>(
+                                options: [
+                                  if (controller.supportedSources.contains(
+                                    ExternalSearchSource.youtube,
+                                  ))
+                                    (
+                                      value: ExternalSearchSource.youtube,
+                                      label: l10n.searchSourceYoutube,
+                                      key: const ValueKey(
+                                        'search-source-youtube',
+                                      ),
+                                    ),
+                                  if (controller.supportedSources.contains(
+                                    ExternalSearchSource.soundcloud,
+                                  ))
+                                    (
+                                      value: ExternalSearchSource.soundcloud,
+                                      label: l10n.searchSourceSoundcloud,
+                                      key: const ValueKey(
+                                        'search-source-soundcloud',
+                                      ),
+                                    ),
+                                ],
+                                selected: controller.source,
+                                onSelect: controller.setSource,
+                              ),
                             ),
-                          ),
                         ],
                       ),
                     ],

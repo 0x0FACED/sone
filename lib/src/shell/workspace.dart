@@ -270,23 +270,7 @@ final class _SoneAppState extends State<SoneApp> {
                         model: model,
                         child: appChild ?? const SizedBox.shrink(),
                       ),
-                      home: widget.localLibrary == null
-                          ? IncomingDropBadgeOverlay(
-                              controller: _lanSync,
-                              child: innerChild!,
-                            )
-                          : ListenableBuilder(
-                              listenable: widget.localLibrary!,
-                              builder: (context, _) => IncomingDropBadgeOverlay(
-                                controller: _lanSync,
-                                onRescan:
-                                    widget.localLibrary!.folders.isNotEmpty
-                                    ? widget.localLibrary!.rescan
-                                    : null,
-                                rescanning: widget.localLibrary!.scanning,
-                                child: innerChild!,
-                              ),
-                            ),
+                      home: innerChild!,
                     ),
                   ),
             );
@@ -310,6 +294,7 @@ final class _SoneAppState extends State<SoneApp> {
       externalSearch: _externalSearch,
       proxyChecker: widget.proxyChecker,
       mediaControlsFailed: _mediaControlsFailed,
+      lanSync: _lanSync,
     );
   }
 }
@@ -546,6 +531,7 @@ final class _Workspace extends StatefulWidget {
     required this.externalSearch,
     required this.proxyChecker,
     required this.mediaControlsFailed,
+    this.lanSync,
   });
   final ShellController model;
   final LocalLibraryController? localLibrary;
@@ -554,6 +540,7 @@ final class _Workspace extends StatefulWidget {
   final ExternalSearchController? externalSearch;
   final NetworkProxyChecker proxyChecker;
   final bool mediaControlsFailed;
+  final LanSyncController? lanSync;
 
   @override
   State<_Workspace> createState() => _WorkspaceState();
@@ -777,38 +764,57 @@ final class _WorkspaceState extends State<_Workspace> {
               ),
             );
             if (!showMainAmbient) {
-              return scaffold;
+              return _withSyncOverlay(scaffold, pinned: pinned);
             }
-            return ColoredBox(
-              color: SonePalette.background,
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  ListenableBuilder(
-                    listenable: _model,
-                    builder: (context, _) {
-                      final track = _model.current;
-                      return SoneAmbientBackdrop(
-                        placement: fullScreenMain
-                            ? AmbientBackdropPlacement.fullScreen
-                            : AmbientBackdropPlacement.mainScreen,
-                        enabled: showMainAmbient,
-                        demo: _model.demo,
-                        artwork: track?.artwork,
-                        localPath: track?.localPath,
-                        title: track?.title ?? '',
-                        artist: track?.artist ?? '',
-                        album: track?.album ?? '',
-                      );
-                    },
-                  ),
-                  scaffold,
-                ],
+            return _withSyncOverlay(
+              ColoredBox(
+                color: SonePalette.background,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    ListenableBuilder(
+                      listenable: _model,
+                      builder: (context, _) {
+                        final track = _model.current;
+                        return SoneAmbientBackdrop(
+                          placement: fullScreenMain
+                              ? AmbientBackdropPlacement.fullScreen
+                              : AmbientBackdropPlacement.mainScreen,
+                          enabled: showMainAmbient,
+                          demo: _model.demo,
+                          artwork: track?.artwork,
+                          localPath: track?.localPath,
+                          title: track?.title ?? '',
+                          artist: track?.artist ?? '',
+                          album: track?.album ?? '',
+                        );
+                      },
+                    ),
+                    scaffold,
+                  ],
+                ),
               ),
+              pinned: pinned,
             );
           },
         ),
       ),
+    );
+  }
+
+  Widget _withSyncOverlay(Widget child, {required bool pinned}) {
+    final local = widget.localLibrary;
+    Widget buildOverlay() => IncomingDropBadgeOverlay(
+      controller: widget.lanSync,
+      onRescan: local != null && local.folders.isNotEmpty ? local.rescan : null,
+      rescanning: local?.scanning ?? false,
+      rightInset: pinned ? 308 + SoneSpace.md * 2 : 0,
+      child: child,
+    );
+    if (local == null) return buildOverlay();
+    return ListenableBuilder(
+      listenable: local,
+      builder: (context, _) => buildOverlay(),
     );
   }
 
