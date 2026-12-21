@@ -27,6 +27,21 @@ final class LanSyncController extends ChangeNotifier {
              mediaDigestProvider: () => localLibrary.libraryMediaDigest,
            ) {
     _service.replicationEngine = localLibrary.syncEngine;
+    _service.requestedMetadataSignatures = _requestTransferMetadata;
+    _service.lookupTrackMetadata = localLibrary.lookupTrackMetadata;
+    _service.onTrackMetadataReceived = (peerId, requested, replies) {
+      if (_disposed ||
+          !_service.isRunning ||
+          localLibrary.syncPeerById(peerId)?.syncEnabled != true) {
+        return;
+      }
+      localLibrary.repairTransferMetadata(replies);
+      if (localLibrary.missingTransferMetadata.isNotEmpty) {
+        _metadataRequests
+            .putIfAbsent(peerId, () => <String>{})
+            .addAll(requested);
+      }
+    };
     _service.mediaExporter = (trackPaths) {
       final delta = localLibrary.exportLibraryDelta(trackPaths: trackPaths);
       return (head: delta.head, tail: delta.tail);
@@ -73,6 +88,9 @@ final class LanSyncController extends ChangeNotifier {
   final Set<String> _inFlightMediaSyncs = {};
   final Map<String, DateTime> _lastSyncAttempt = {};
   final Map<String, DateTime> _lastMediaAttempt = {};
+  // Don't keep contacting an old peer (or one without the matching songs)
+  // on every announcement when our operation vectors already agree.
+  final _metadataRequests = <String, Set<String>>{};
   int _lastLocalSeq = 0;
   String _lastMediaDigest = '0';
   ({SyncPairingRequest request, Completer<bool> completer})? _pendingPairing;
@@ -196,6 +214,7 @@ final class LanSyncController extends ChangeNotifier {
     _cancelPendingPairing();
     _cancelPendingTrackOffer();
     await _service.stop();
+    _metadataRequests.clear();
     _notifySafely();
   }
 
@@ -359,10 +378,12 @@ final class LanSyncController extends ChangeNotifier {
   }
 
   void setPeerEnabled(String deviceId, bool enabled) {
+    _metadataRequests.remove(deviceId);
     localLibrary.setSyncPeerEnabled(deviceId: deviceId, enabled: enabled);
   }
 
   void removePeer(String deviceId) {
+    _metadataRequests.remove(deviceId);
     localLibrary.removeSyncPeer(deviceId);
   }
 
@@ -377,6 +398,7 @@ final class LanSyncController extends ChangeNotifier {
     }
     _error = null;
     _lastStatus = null;
+    _metadataRequests.remove(deviceId);
     _inFlightSyncs.add(deviceId);
     _notifySafely();
     try {
@@ -480,6 +502,7 @@ final class LanSyncController extends ChangeNotifier {
   }
 
   void _handlePeerPaired(SyncPeer peer) {
+    _metadataRequests.remove(peer.deviceId);
     localLibrary.upsertSyncPeer(peer);
   }
 
@@ -491,6 +514,11 @@ final class LanSyncController extends ChangeNotifier {
     int port,
     int seenAt,
   ) {
+    final peer = localLibrary.syncPeerById(deviceId);
+    if (peer != null && (peer.lastHost != host || peer.lastPort != port)) {
+      _metadataRequests.remove(deviceId);
+      _lastSyncAttempt.remove(deviceId);
+    }
     localLibrary.updateSyncPeerEndpoint(
       deviceId: deviceId,
       displayName: displayName,
@@ -507,10 +535,21 @@ final class LanSyncController extends ChangeNotifier {
     _maybeAutoSync();
   }
 
+  List<String> _requestTransferMetadata(String peerId) {
+    final missing = localLibrary.missingTransferMetadata;
+    if (_disposed || missing.isEmpty) return const [];
+    final requested = _metadataRequests[peerId];
+    return missing
+        .where((sig) => requested == null || !requested.contains(sig))
+        .take(kMaxLanMetadataRepairSignatures)
+        .toList(growable: false);
+  }
+
   void _maybeAutoSync() {
     if (_disposed || !_service.isRunning) return;
     final myVector = localLibrary.syncEngine.vectorDigest;
     final now = DateTime.now();
+    final missing = localLibrary.missingTransferMetadata;
     for (final discovered in _service.discoveredPeers) {
       final paired = localLibrary.syncPeerById(discovered.deviceId);
       if (paired == null || !paired.syncEnabled) continue;
@@ -521,7 +560,12 @@ final class LanSyncController extends ChangeNotifier {
       final vectorDiffers =
           discovered.vectorDigest.isNotEmpty &&
           discovered.vectorDigest != myVector;
-      if (vectorDiffers && !_inFlightSyncs.contains(paired.deviceId)) {
+      final requested = _metadataRequests[paired.deviceId];
+      final needsRepair =
+          missing.isNotEmpty &&
+          (requested == null || !requested.containsAll(missing));
+      if ((vectorDiffers || needsRepair) &&
+          !_inFlightSyncs.contains(paired.deviceId)) {
         final lastAttempt = _lastSyncAttempt[paired.deviceId];
         if (lastAttempt == null ||
             now.difference(lastAttempt) >= const Duration(seconds: 5)) {
@@ -578,6 +622,7 @@ final class LanSyncController extends ChangeNotifier {
   void _onLibraryChanged() {
     if (_disposed) return;
     _service.displayName = localLibrary.syncDisplayName;
+    if (localLibrary.missingTransferMetadata.isEmpty) _metadataRequests.clear();
     final currentSeq = localLibrary.syncEngine.store.readLocalSeq(
       localLibrary.syncDeviceId,
     );

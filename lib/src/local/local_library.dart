@@ -28,6 +28,7 @@ export 'duplicate_detector.dart'
     show DuplicateCandidate, DuplicateDecision, DuplicateGroup;
 
 part 'library_transfer_archive.dart';
+part 'library_transfer_migration.dart';
 part 'library_transfer_storage.dart';
 
 enum HiddenLocalFileKind { duplicate, removed }
@@ -359,6 +360,23 @@ String _folderBasename(String path) {
   return path.substring(index + 1);
 }
 
+// Old transfers used the staging nonce and index as the on-disk basename.
+// A user's title merely starting with "sone-transfer-" isn't a fallback.
+final _transferPlaceholder = RegExp(r'^sone-transfer-[a-zA-Z0-9]{6}-[0-9]+$');
+
+bool _isTransferPlaceholder(String title) =>
+    title.startsWith('sone-transfer-') && _transferPlaceholder.hasMatch(title);
+
+bool _needsTransferMetadata(String path, String title, String artist) =>
+    artist.isEmpty && _isTransferFilename(path, title);
+
+bool _isTransferFilename(String path, String title) {
+  if (!_isTransferPlaceholder(title)) return false;
+  final fileName = _folderBasename(path);
+  final dot = fileName.lastIndexOf('.');
+  return dot == title.length && fileName.startsWith(title);
+}
+
 final class _CachedEntry {
   const _CachedEntry({
     required this.path,
@@ -617,6 +635,7 @@ final class LocalLibraryController extends ChangeNotifier
     List<RemoteArtworkSource>? remoteSources,
   }) : _deleteSharedFiles = deleteSharedFiles {
     _ensureSchema();
+    _repairMacTransferPaths(_db, _transferredMusicDir);
     _remoteArtwork = RemoteArtworkStore(
       db: _db,
       cacheDir: artworkCacheDir,
@@ -722,6 +741,9 @@ final class LocalLibraryController extends ChangeNotifier
       _transferDirectoryName,
     ),
   );
+  late final String? _legacyTransferDir = _legacyMacTransferPath(
+    _transferredMusicDir,
+  );
   late final RemoteArtworkStore _remoteArtwork;
   late final RemoteLyricsStore _remoteLyrics;
   final Map<String, bool> _knownEmbeddedArt = {};
@@ -729,7 +751,10 @@ final class LocalLibraryController extends ChangeNotifier
   _trackOverrides = {};
 
   final Set<String> _removedPaths = {};
+  final _restoredTransferTags =
+      <String, ({String sig, String title, String artist})>{};
   final Map<String, String> _audioSigByPath = {};
+  Set<String> _missingTransferMetadata = const {};
   final Map<String, int> _trackSizeByPath = {};
   final Map<String, ({int size, int mtimeMs, String digest})>
   _artworkDigestCache = {};
@@ -928,8 +953,11 @@ final class LocalLibraryController extends ChangeNotifier
     );
   }
 
-  bool isTransferredFolder(String path) =>
-      _normalizeFolderPath(path) == _transferredMusicDir.path;
+  bool isTransferredFolder(String path) {
+    final normalized = _normalizeFolderPath(path);
+    return normalized == _transferredMusicDir.path ||
+        normalized == _legacyTransferDir;
+  }
 
   /// Ensures and returns the managed directory used for LAN-received tracks.
   Future<Directory> ensureTransferredMusicDirectory() async {
@@ -1187,6 +1215,81 @@ final class LocalLibraryController extends ChangeNotifier
       _enqueuePendingSyncMedia([path]);
     }
     notifyListeners();
+  }
+
+  /// Only visible, managed legacy files with the exact on-disk fallback.
+  Set<String> get missingTransferMetadata => _missingTransferMetadata;
+
+  Map<String, ({String title, String artist})> lookupTrackMetadata(
+    Set<String> signatures,
+  ) {
+    if (_disposed || signatures.isEmpty) return const {};
+    final result = <String, ({String title, String artist})>{};
+    final ambiguous = <String>{};
+    for (final track in _tracks) {
+      final sig = _audioSigByPath[track.localPath];
+      if (sig == null || !signatures.contains(sig) || ambiguous.contains(sig)) {
+        continue;
+      }
+      final title = track.title.trim();
+      if (!_usableTransferTitle(title)) continue;
+      final tags = (title: title, artist: track.artist.trim());
+      if (result.containsKey(sig) && result[sig] != tags) {
+        result.remove(sig);
+        ambiguous.add(sig);
+      } else {
+        result[sig] = tags;
+      }
+    }
+    return result;
+  }
+
+  // Repair the base catalog only, never emit a user edit. A deletion, edit
+  // or replacement may have arrived while the peer was answering.
+  void repairTransferMetadata(
+    Map<String, ({String title, String artist})> replies,
+  ) {
+    if (_disposed || replies.isEmpty || _missingTransferMetadata.isEmpty) {
+      return;
+    }
+    var changed = false;
+    syncEngine.store.runInTransaction(() {
+      final update = _db.prepare('''
+        UPDATE local_track SET title = ?, artist = ?
+        WHERE path = ? AND audio_sig = ? AND title = ? AND artist = ''
+          AND path IN (SELECT path FROM local_transfer_media)
+          AND path NOT IN (SELECT path FROM local_track_override)
+          AND path NOT IN (SELECT path FROM local_removed_track)
+      ''');
+      try {
+        for (final track in _tracks) {
+          final path = track.localPath!;
+          final sig = _audioSigByPath[path];
+          final tags = replies[sig];
+          if (tags == null ||
+              !_missingTransferMetadata.contains(sig) ||
+              !_needsTransferMetadata(path, track.title, track.artist) ||
+              !_usableTransferTitle(tags.title)) {
+            continue;
+          }
+          update.execute([
+            tags.title.trim(),
+            tags.artist.trim(),
+            path,
+            sig,
+            track.title,
+          ]);
+          if (_db.updatedRows > 0) changed = true;
+        }
+      } finally {
+        update.dispose();
+      }
+    });
+    if (changed) {
+      _generation++;
+      _reloadFromDb();
+      notifyListeners();
+    }
   }
 
   String _audioSigForPath(String path) {
@@ -1990,9 +2093,7 @@ final class LocalLibraryController extends ChangeNotifier
             }
           } else {
             for (final path in _resolveSyncRemovedTargets(op)) {
-              _db.execute('DELETE FROM local_removed_track WHERE path = ?', [
-                path,
-              ]);
+              _clearRemoval(path);
             }
           }
         case SyncOpKind.playlist:
@@ -2499,12 +2600,30 @@ final class LocalLibraryController extends ChangeNotifier
     );
     _autoHiddenPaths = UnmodifiableSetView(analysis.autoHiddenPaths);
     _pendingDuplicateGroups = analysis.pendingGroups;
-    _tracks = UnmodifiableListView([
-      for (final item in candidates)
-        if (decisions[item.path] != DuplicateDecision.hidden &&
-            !analysis.autoHiddenPaths.contains(item.path))
-          item.track,
-    ]);
+    final visible = <Track>[];
+    final missing = <String>{};
+    Set<String>? legacyPaths;
+    for (final item in candidates) {
+      if (decisions[item.path] == DuplicateDecision.hidden ||
+          analysis.autoHiddenPaths.contains(item.path)) {
+        continue;
+      }
+      final track = item.track;
+      visible.add(track);
+      if (item.audioSig.isNotEmpty &&
+          _needsTransferMetadata(item.path, track.title, track.artist) &&
+          !_trackOverrides.containsKey(item.path)) {
+        legacyPaths ??= _db
+            .select(
+              "SELECT path FROM local_transfer_media WHERE path GLOB '*sone-transfer-*'",
+            )
+            .map((row) => row['path'] as String)
+            .toSet();
+        if (legacyPaths.contains(item.path)) missing.add(item.audioSig);
+      }
+    }
+    _tracks = UnmodifiableListView(visible);
+    _missingTransferMetadata = UnmodifiableSetView(missing);
 
     final playlistRows = _db.select(
       'SELECT id, name, created_at, updated_at FROM user_playlist ORDER BY created_at ASC, name ASC',
@@ -3207,6 +3326,26 @@ final class LocalLibraryController extends ChangeNotifier
     }
   }
 
+  // A restore deletes the exclusion before the next scan. Keep the old tags
+  // until that scan verifies the audio, rather than deriving them from a nonce.
+  void _clearRemoval(String path) {
+    if (_folderBasename(path).startsWith('sone-transfer-')) {
+      final rows = _db.select(
+        'SELECT audio_sig, title, artist FROM local_removed_track WHERE path = ?',
+        [path],
+      );
+      if (rows.isNotEmpty) {
+        final row = rows.single;
+        _restoredTransferTags[path] = (
+          sig: row['audio_sig'] as String,
+          title: row['title'] as String,
+          artist: row['artist'] as String,
+        );
+      }
+    }
+    _db.execute('DELETE FROM local_removed_track WHERE path = ?', [path]);
+  }
+
   /// Restores a hidden duplicate or a removed catalog entry back into the library.
   Future<void> restoreHiddenLocalFile(String path) async {
     if (_disposed || path.isEmpty) return;
@@ -3262,7 +3401,7 @@ final class LocalLibraryController extends ChangeNotifier
         );
       }
       if (remRows.isNotEmpty) {
-        _db.execute('DELETE FROM local_removed_track WHERE path = ?', [path]);
+        _clearRemoval(path);
         final entityId = audioSig.isNotEmpty ? 'sig:$audioSig' : path;
         syncEngine.recordLocal(
           kind: SyncOpKind.trackDelete,
@@ -3602,7 +3741,7 @@ final class LocalLibraryController extends ChangeNotifier
           if ((row['origin_remote'] as int) != 0) continue;
           final path = row['path'] as String;
           final audioSig = row['audio_sig'] as String;
-          _db.execute('DELETE FROM local_removed_track WHERE path = ?', [path]);
+          _clearRemoval(path);
           final entityId = audioSig.isNotEmpty ? 'sig:$audioSig' : path;
           syncEngine.recordLocal(
             kind: SyncOpKind.trackDelete,
@@ -3659,6 +3798,33 @@ final class LocalLibraryController extends ChangeNotifier
     }
   }
 
+  AudioMetadata _preserveTransferTags(
+    String path,
+    AudioMetadata meta,
+    _CachedEntry? existing,
+    String? newSig,
+  ) {
+    if (!_isTransferFilename(path, meta.title)) return meta;
+    final restored = _restoredTransferTags[path];
+    final title = existing?.title ?? restored?.title ?? '';
+    if (!_usableTransferTitle(title) ||
+        (newSig != null &&
+            (newSig.isEmpty ||
+                newSig != (existing?.audioSig ?? restored?.sig)))) {
+      return meta;
+    }
+    return AudioMetadata(
+      title: title,
+      artist: meta.artist.isNotEmpty
+          ? meta.artist
+          : existing?.artist ?? restored!.artist,
+      album: meta.album.isNotEmpty ? meta.album : existing?.album ?? '',
+      duration: meta.duration,
+      albumArtist: meta.albumArtist,
+      artists: meta.artists,
+    );
+  }
+
   Future<void> _scanFolder(LocalFolder folder, int generation) async {
     final dir = Directory(folder.path);
     if (!await dir.exists() || _disposed || generation != _generation) return;
@@ -3689,11 +3855,10 @@ final class LocalLibraryController extends ChangeNotifier
     final toBackfillSig = <({String path, String sig})>[];
     final toRefreshDuration = <({String path, int durationUs})>[];
     final toRefreshMetadata = <({String path, AudioMetadata metadata})>[];
-    final managedPath = _transferredMusicDir.path;
     final isManaged = isTransferredFolder(folder.path);
     final paths = isManaged
-        ? _walkTransferredFiles()
-        : _walkAudioFiles(dir, skipDirectory: managedPath);
+        ? _walkTransferredFiles(folder.path)
+        : _walkAudioFiles(dir);
 
     await for (final path in paths) {
       if (_disposed || generation != _generation) return;
@@ -3720,7 +3885,12 @@ final class LocalLibraryController extends ChangeNotifier
           final meta = await _readMetadata(path);
           if (_disposed || generation != _generation) return;
           if (refreshMetadata) {
-            toRefreshMetadata.add((path: path, metadata: meta));
+            toRefreshMetadata.add((
+              path: path,
+              metadata: isManaged
+                  ? _preserveTransferTags(path, meta, existing, null)
+                  : meta,
+            ));
           }
           if (refreshDuration && meta.duration > Duration.zero) {
             toRefreshDuration.add((
@@ -3738,12 +3908,15 @@ final class LocalLibraryController extends ChangeNotifier
         }
         continue;
       }
-      final meta = await _readMetadata(path);
+      final parsed = await _readMetadata(path);
       if (_disposed || generation != _generation) return;
       final audioSig = size >= 256
           ? await computeAudioContentSignature(path)
           : '';
       if (_disposed || generation != _generation) return;
+      final meta = isManaged
+          ? _preserveTransferTags(path, parsed, existing, audioSig)
+          : parsed;
       toUpsert.add(
         _CachedEntry(
           path: path,
@@ -3912,6 +4085,7 @@ final class LocalLibraryController extends ChangeNotifier
         _removedPaths.addAll(tombstoned);
       }
       for (final item in toUpsert) {
+        _restoredTransferTags.remove(item.path);
         _knownEmbeddedArt.remove(item.path);
       }
       for (final path in toDelete) {
@@ -3937,12 +4111,15 @@ final class LocalLibraryController extends ChangeNotifier
 
   // Only committed managed files are discoverable, including entries removed
   // from the catalog until the next explicit rescan.
-  Stream<String> _walkTransferredFiles() async* {
+  Stream<String> _walkTransferredFiles(String folderPath) async* {
+    final prefix = '$folderPath${Platform.pathSeparator}';
     final paths = _db.select('SELECT path FROM local_transfer_media');
     for (final row in paths) {
       if (_disposed) return;
       final path = row['path'] as String;
-      if (!isSupportedAudioPath(path)) continue;
+      if (!path.startsWith(prefix) || !isSupportedAudioPath(path)) {
+        continue;
+      }
       if (await FileSystemEntity.type(path, followLinks: false) ==
           FileSystemEntityType.file) {
         yield path;
@@ -3950,10 +4127,7 @@ final class LocalLibraryController extends ChangeNotifier
     }
   }
 
-  static Stream<String> _walkAudioFiles(
-    Directory root, {
-    required String skipDirectory,
-  }) async* {
+  Stream<String> _walkAudioFiles(Directory root) async* {
     final queue = Queue<Directory>()..add(root);
     while (queue.isNotEmpty) {
       final current = queue.removeFirst();
@@ -3963,8 +4137,7 @@ final class LocalLibraryController extends ChangeNotifier
           if (name.startsWith('.')) continue;
           if (entity is Directory) {
             if (name == _transferDirectoryName &&
-                _normalizeFolderPath(await entity.resolveSymbolicLinks()) ==
-                    skipDirectory) {
+                isTransferredFolder(await entity.resolveSymbolicLinks())) {
               continue;
             }
             queue.add(entity);

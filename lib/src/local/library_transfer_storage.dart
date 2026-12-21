@@ -31,6 +31,11 @@ typedef _OutgoingTransfer = ({
 });
 typedef _ReusedArtwork = ({String path, FileStat stat});
 
+bool _usableTransferTitle(String title) {
+  final trimmed = title.trim();
+  return trimmed.isNotEmpty && !_isTransferPlaceholder(trimmed);
+}
+
 final class _ProgressEmitter {
   _ProgressEmitter(this._callback);
 
@@ -390,10 +395,11 @@ final class _LibraryTransferStore {
       SELECT t.path, t.folder_path, t.title, t.artist, t.album, t.album_artist,
         t.artists_json, t.duration_us, t.size, t.mtime_ms, t.audio_sig,
         o.title AS override_title, o.artist AS override_artist, o.artwork_path,
-        d.decision, d.group_key
+        d.decision, d.group_key, m.path IS NOT NULL AS is_managed
       FROM local_track t
       LEFT JOIN local_track_override o ON t.path = o.path
       LEFT JOIN local_duplicate_decision d ON t.path = d.path
+      LEFT JOIN local_transfer_media m ON t.path = m.path
       ORDER BY t.path LIMIT ?
     ''',
       [_maxTransferItems + 1],
@@ -625,8 +631,30 @@ final class _LibraryTransferStore {
                 : '');
       final duration =
           reread?.duration.inMicroseconds ?? row['duration_us'] as int;
-      final tagTitle = _archiveText(reread?.title ?? row['title']);
-      final tagArtist = _archiveText(reread?.artist ?? row['artist']);
+      // Copying a legacy managed file can change its mtime without changing
+      // its audio. Its generated filename must not replace catalog metadata.
+      final keepCatalogTitle =
+          reread != null &&
+          row['is_managed'] == 1 &&
+          audioSig.isNotEmpty &&
+          audioSig == existingAudioSig &&
+          _isTransferFilename(path, reread.title) &&
+          _usableTransferTitle(row['title'] as String);
+      final tagTitle = _archiveText(
+        keepCatalogTitle ? row['title'] : reread?.title ?? row['title'],
+      );
+      final rereadArtist = reread?.artist;
+      final tagArtist = _archiveText(
+        keepCatalogTitle && rereadArtist == ''
+            ? row['artist']
+            : rereadArtist ?? row['artist'],
+      );
+      final rereadAlbum = reread?.album;
+      final tagAlbum = _archiveText(
+        keepCatalogTitle && rereadAlbum == ''
+            ? row['album']
+            : rereadAlbum ?? row['album'],
+      );
       final displayTitle = (override?.title ?? tagTitle).trim();
       final displayArtist = (override?.artist ?? tagArtist).trim();
       final label = displayTitle.isEmpty
@@ -660,7 +688,7 @@ final class _LibraryTransferStore {
         extension: path.substring(path.lastIndexOf('.')).toLowerCase(),
         title: tagTitle,
         artist: tagArtist,
-        album: _archiveText(reread?.album ?? row['album']),
+        album: tagAlbum,
         durationUs: _archiveInt(max(0, duration), _maxTransferTime),
         override: override,
         decision: row['decision'] as String?,
@@ -1427,9 +1455,11 @@ final class _LibraryTransferStore {
       final stagedMedia = match == null
           ? await claim(media[track.media]!)
           : null;
-      final meta = await _library._readMetadata(
-        (stagedMedia ?? File(match!.path)).path,
-      );
+      final meta = preserveSyncState && match != null
+          ? null
+          : await _library._readMetadata(
+              (stagedMedia ?? File(match!.path)).path,
+            );
       _requireOpen();
       targets[assignment.id] = (
         track: representative,
@@ -1440,8 +1470,10 @@ final class _LibraryTransferStore {
         stagedArt: stagedArt,
         reusedArtwork: reusedArtwork,
         artworkPath: artworkPath,
-        albumArtist: meta.albumArtist,
-        artistsJson: LocalLibraryController._encodeArtistsJson(meta.artists),
+        albumArtist: meta?.albumArtist ?? '',
+        artistsJson: meta == null
+            ? ''
+            : LocalLibraryController._encodeArtistsJson(meta.artists),
       );
     }
     _requireOpen();
@@ -1818,20 +1850,27 @@ final class _LibraryTransferStore {
         final existing = target.existing;
         var folder = managedPath;
         var trackChanged = false;
+        var nextOverride = track.override;
+        String? syncDisplayTitle;
+        String? syncDisplayArtist;
         var effectiveTitle = track.title;
         var effectiveArtist = track.artist;
         var effectiveAlbum = track.album;
+        var effectiveAlbumArtist = target.albumArtist;
+        var effectiveArtistsJson = target.artistsJson;
         var effectiveDurationUs = track.durationUs;
         if (existing != null) {
           final rows = _db.select(
             '''
-            SELECT t.folder_path, t.size, t.mtime_ms, t.title, t.artist, t.album, t.duration_us,
+            SELECT t.folder_path, t.size, t.mtime_ms, t.title, t.artist, t.album,
+              t.album_artist, t.artists_json, t.duration_us,
               o.title AS override_title, o.artist AS override_artist, o.artwork_path,
-              d.decision,
+              d.decision, m.path IS NOT NULL AS is_managed,
               EXISTS(SELECT 1 FROM local_favorite f WHERE f.path = t.path) AS is_fav
             FROM local_track t
             LEFT JOIN local_track_override o ON t.path = o.path
             LEFT JOIN local_duplicate_decision d ON t.path = d.path
+            LEFT JOIN local_transfer_media m ON t.path = m.path
             WHERE t.path = ?
             ''',
             [path],
@@ -1868,15 +1907,61 @@ final class _LibraryTransferStore {
           final prevDecision = prev['decision'] as String?;
           final prevFav = (prev['is_fav'] as int) != 0;
           if (preserveSyncState) {
-            // In continuous LAN sync, stale media transfers must never wipe
-            // existing track metadata, overrides, or favorites.
+            // Stale live snapshots do not overwrite local edits. The one
+            // exception is the generated filename previously stored as tags
+            // for a registered legacy transfer.
             effectiveTitle = prevTitle;
             effectiveArtist = prevArtist;
             effectiveAlbum = prevAlbum;
+            effectiveAlbumArtist = prev['album_artist'] as String;
+            effectiveArtistsJson = prev['artists_json'] as String;
             effectiveDurationUs = prevDurationUs;
             trackChanged = prevArt.isEmpty && target.artworkPath.isNotEmpty;
+            if (prev['is_managed'] == 1 &&
+                prevOverrideTitle == null &&
+                _needsTransferMetadata(path, prevTitle, prevArtist)) {
+              if (nextOverride != null &&
+                  _usableTransferTitle(nextOverride.title)) {
+                effectiveTitle = nextOverride.title;
+                effectiveArtist = nextOverride.artist;
+                trackChanged = true;
+              } else if (_usableTransferTitle(track.title)) {
+                effectiveTitle = track.title;
+                effectiveArtist = track.artist;
+                trackChanged = true;
+              }
+            }
+            syncDisplayTitle = prevOverrideTitle;
+            syncDisplayArtist = prevOverrideArtist;
           } else {
-            final nextOverride = track.override;
+            final incomingOverrideTitle = nextOverride?.title;
+            final incomingTitle =
+                incomingOverrideTitle != null &&
+                    incomingOverrideTitle.isNotEmpty
+                ? incomingOverrideTitle
+                : track.title;
+            final previousTitle =
+                prevOverrideTitle != null && prevOverrideTitle.isNotEmpty
+                ? prevOverrideTitle
+                : prevTitle;
+            if (_isTransferPlaceholder(incomingTitle.trim()) &&
+                _usableTransferTitle(previousTitle)) {
+              // Keep good local text when an explicit snapshot only offers a
+              // legacy filename. Apply its other changes as usual.
+              effectiveTitle = prevTitle;
+              effectiveArtist = prevArtist;
+              effectiveAlbum = prevAlbum;
+              effectiveAlbumArtist = prev['album_artist'] as String;
+              effectiveArtistsJson = prev['artists_json'] as String;
+              effectiveDurationUs = prevDurationUs;
+              if (nextOverride != null || prevOverrideTitle != null) {
+                nextOverride = (
+                  title: prevOverrideTitle ?? prevTitle,
+                  artist: prevOverrideArtist ?? prevArtist,
+                  art: nextOverride?.art,
+                );
+              }
+            }
             trackChanged =
                 prevTitle != effectiveTitle ||
                 prevArtist != effectiveArtist ||
@@ -1892,9 +1977,15 @@ final class _LibraryTransferStore {
             path,
           ]);
         }
-        final displayTitle = (track.override?.title ?? effectiveTitle).trim();
-        final displayArtist = (track.override?.artist ?? effectiveArtist)
-            .trim();
+        final displayOverride = preserveSyncState && existing != null
+            ? null
+            : nextOverride;
+        final displayTitle =
+            (displayOverride?.title ?? syncDisplayTitle ?? effectiveTitle)
+                .trim();
+        final displayArtist =
+            (displayOverride?.artist ?? syncDisplayArtist ?? effectiveArtist)
+                .trim();
         final changeTitle = displayTitle.isEmpty
             ? _folderBasename(path)
             : displayTitle;
@@ -1940,8 +2031,8 @@ final class _LibraryTransferStore {
             effectiveTitle,
             effectiveArtist,
             effectiveAlbum,
-            target.albumArtist,
-            target.artistsJson,
+            effectiveAlbumArtist,
+            effectiveArtistsJson,
             effectiveDurationUs,
             signatures[track.media],
             LocalLibraryController._durationRevision,
@@ -1955,7 +2046,7 @@ final class _LibraryTransferStore {
               previousArt != target.artworkPath) {
             oldArt.add(previousArt);
           }
-          final override = track.override;
+          final override = nextOverride;
           if (override == null) {
             _db.execute('DELETE FROM local_track_override WHERE path = ?', [
               path,

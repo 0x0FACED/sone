@@ -27,6 +27,22 @@ void main() {
     return LocalFolder(path: directory.path, label: 'Music', addedAtMs: 0);
   }
 
+  Future<LibraryTransferSummary> transferDelta(
+    LocalLibraryController sender,
+    LocalLibraryController receiver, {
+    bool preserveSyncState = false,
+    Set<String>? trackPaths,
+  }) async {
+    final outgoing = sender.exportLibraryDelta(trackPaths: trackPaths);
+    final result = await receiver.importLibraryDelta(
+      outgoing.head,
+      (request) async => outgoing.tail(Uint8List.fromList(await request())),
+      preserveSyncState: preserveSyncState,
+    );
+    await outgoing.summary;
+    return result.summary;
+  }
+
   test('LAN transfer merges edits and ordered references and survives reopen', () async {
     final phone = music('phone');
     final desktop = music('desktop');
@@ -365,6 +381,161 @@ void main() {
             .artist,
         'New Artist Two',
       );
+    },
+  );
+
+  test(
+    'live delta repairs only registered, unedited legacy transfers',
+    () async {
+      final legacyFolder = music('legacy');
+      final cleanFolder = music('clean');
+      final ordinaryFolder = music('receiver');
+      final legacyTitles = [
+        for (var i = 0; i < 4; i++) 'sone-transfer-Sample-${108 + i}',
+      ];
+      final cleanTitles = [
+        'Original',
+        'Second Song',
+        'Third Song',
+        'Fourth Song',
+      ];
+      final cleanFiles = <File>[];
+      for (var i = 0; i < legacyTitles.length; i++) {
+        final bytes = utf8.encode('different audio payload $i ' * 60);
+        File(
+          '${legacyFolder.path}/${legacyTitles[i]}.mp3',
+        ).writeAsBytesSync(bytes);
+        cleanFiles.add(
+          File('${cleanFolder.path}/${cleanTitles[i]}.mp3')
+            ..writeAsBytesSync(bytes),
+        );
+        if (i == 3) {
+          File(
+            '${ordinaryFolder.path}/${legacyTitles[i]}.mp3',
+          ).writeAsBytesSync(bytes);
+        }
+      }
+
+      final legacy = open('legacy', folders: [legacyFolder]);
+      final clean = open('clean', folders: [cleanFolder]);
+      final receiver = open('receiver', folders: [ordinaryFolder]);
+      addTearDown(legacy.close);
+      addTearDown(clean.close);
+      addTearDown(receiver.close);
+      await legacy.rescan();
+      await clean.rescan();
+      await receiver.rescan();
+      await transferDelta(legacy, receiver, preserveSyncState: true);
+      final paths = [
+        for (final title in legacyTitles)
+          receiver.tracks
+              .singleWhere((track) => track.title == title)
+              .localPath!,
+      ];
+      expect(receiver.isTransferredFolder(File(paths[0]).parent.path), isTrue);
+      expect(paths[3], startsWith(ordinaryFolder.path));
+
+      await clean.updateTrackMetadata(
+        path: cleanFiles[0].path,
+        title: 'Sender’s Edit',
+        artist: 'Sender Artist',
+      );
+      await clean.updateTrackMetadata(
+        path: cleanFiles[1].path,
+        title: legacyTitles[1],
+        artist: 'Ignore This Artist',
+      );
+      await receiver.updateTrackMetadata(
+        path: paths[2],
+        title: 'Local Edit',
+        artist: 'Local Artist',
+      );
+      receiver.setFavorite(paths[0], true);
+      final playlist = receiver.createPlaylist(
+        'Keep',
+        initialTrackKey: paths[0],
+      )!;
+      final vector = receiver.syncEngine.versionVector;
+
+      final result = await transferDelta(
+        clean,
+        receiver,
+        preserveSyncState: true,
+        trackPaths: cleanFiles.map((file) => file.path).toSet(),
+      );
+      expect(result.transferredFiles, 0);
+      expect(result.updatedTracks, 2);
+      expect(
+        result.changes.map((change) => change.title),
+        unorderedEquals(['Sender’s Edit', 'Second Song']),
+      );
+      expect(receiver.trackForPath(paths[0])?.title, 'Sender’s Edit');
+      expect(receiver.trackForPath(paths[0])?.artist, 'Sender Artist');
+      expect(receiver.trackForPath(paths[1])?.title, 'Second Song');
+      expect(receiver.trackForPath(paths[1])?.artist, isEmpty);
+      expect(receiver.trackForPath(paths[2])?.title, 'Local Edit');
+      expect(receiver.trackForPath(paths[2])?.artist, 'Local Artist');
+      expect(receiver.trackForPath(paths[3])?.title, legacyTitles[3]);
+      expect(receiver.favoritePaths, contains(paths[0]));
+      expect(receiver.userPlaylists.single.id, playlist.id);
+      expect(receiver.userPlaylists.single.trackKeys, [paths[0]]);
+      expect(receiver.syncEngine.versionVector, vector);
+
+      // Export hashes the bytes again after an mtime change. The fallback name
+      // from those same untagged bytes must not undo the repair on another peer.
+      final repairedFile = File(paths[0]);
+      repairedFile.setLastModifiedSync(
+        repairedFile.lastModifiedSync().add(const Duration(minutes: 1)),
+      );
+      final downstream = open('downstream');
+      addTearDown(downstream.close);
+      await transferDelta(
+        receiver,
+        downstream,
+        preserveSyncState: true,
+        trackPaths: {paths[0]},
+      );
+      expect(downstream.tracks.single.title, 'Sender’s Edit');
+      expect(downstream.tracks.single.artist, 'Sender Artist');
+
+      // Replacing the audio invalidates the catalog-only title and artist.
+      repairedFile.writeAsStringSync('replacement audio bytes ' * 60);
+      final replacement = await transferDelta(
+        receiver,
+        downstream,
+        preserveSyncState: true,
+        trackPaths: {paths[0]},
+      );
+      expect(replacement.addedTracks, 1);
+      expect(
+        downstream.tracks.map((track) => track.title),
+        unorderedEquals(['Sender’s Edit', legacyTitles[0]]),
+      );
+    },
+  );
+
+  test(
+    'explicit transfer does not replace good titles with legacy filenames',
+    () async {
+      final first = music('first');
+      final second = music('second');
+      final from = File('${first.path}/sone-transfer-Sample-108.mp3')
+        ..writeAsStringSync('same audio');
+      final to = File('${second.path}/Good Title.mp3')
+        ..writeAsBytesSync(from.readAsBytesSync());
+      final sender = open('first', folders: [first]);
+      final receiver = open('second', folders: [second]);
+      addTearDown(sender.close);
+      addTearDown(receiver.close);
+      await sender.rescan();
+      await receiver.rescan();
+      sender.setFavorite(from.path, true);
+
+      final summary = await transferDelta(sender, receiver);
+
+      expect(summary.transferredFiles, 0);
+      expect(receiver.trackForPath(to.path)?.title, 'Good Title');
+      expect(receiver.favoritePaths, contains(to.path));
     },
   );
 

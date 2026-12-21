@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
+import 'dart:developer' show log;
 import 'dart:io';
-import 'dart:math';
+import 'dart:math' hide log;
 import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
@@ -14,6 +16,9 @@ const int kLanSyncProtocolVersion = 1;
 
 /// Default UDP broadcast port used for LAN peer discovery.
 const int kDefaultLanSyncDiscoveryPort = 47831;
+
+/// Maximum number of audio signatures in one LAN metadata repair request.
+const int kMaxLanMetadataRepairSignatures = 256;
 
 const int _maxAnnouncementBytes = 1024;
 const int _maxControlBytes = 64 * 1024;
@@ -44,6 +49,9 @@ const _msgDropDecision = 0x61;
 const _msgDropAck = 0x62;
 
 const _maxSyncPayloadBytes = 4 * 1024 * 1024;
+const _maxMetadataFieldLength = 1024;
+const _metadataRequestField = 'metadataRequest';
+const _metadataReplyField = 'metadataReply';
 const _maxDropFileBytes = 512 * 1024 * 1024; // 512 MB cap
 const _dropChunkBytes = 64 * 1024;
 final _syncCipher = Chacha20.poly1305Aead();
@@ -73,6 +81,10 @@ final _authClientRole = [1];
 final _authServerRole = [2];
 final _deviceIdPattern = RegExp(r'^[a-zA-Z0-9_-]{8,64}$');
 final _platformPattern = RegExp(r'^[a-z0-9_-]{1,24}$');
+// Stored audio signatures are payload length followed by two lowercase hashes.
+final _audioSignaturePattern = RegExp(
+  r'[0-9]{1,19}:[0-9a-f]{1,14}:[0-9a-f]{1,14}',
+);
 
 /// Generates a random persistent device identifier (32 lowercase hex chars).
 String generateSyncDeviceId() {
@@ -492,6 +504,23 @@ final class LanSyncService {
   final String Function()? vectorDigestProvider;
   final String Function()? mediaDigestProvider;
   SyncReplicationEngine? replicationEngine;
+
+  /// Stored audio signatures to request from this peer on the next ops sync.
+  List<String> Function(String peerId)? requestedMetadataSignatures;
+
+  /// Looks up title and artist by requested audio signature, never by path.
+  Map<String, ({String title, String artist})> Function(Set<String>)?
+  lookupTrackMetadata;
+
+  /// Reports a sent batch after ops sync succeeds, even if the peer lacks
+  /// metadata to return or doesn't implement metadata repair.
+  void Function(
+    String peerId,
+    Set<String> requested,
+    Map<String, ({String title, String artist})> replies,
+  )?
+  onTrackMetadataReceived;
+
   SyncMediaExport? mediaExporter;
   LanExchangeReceive? mediaImporter;
   SyncTrackOfferConfirm? onIncomingTrackOffer;
@@ -1373,9 +1402,13 @@ final class LanSyncService {
       final outgoing = _EncryptedFrames(channel, keys.toServer);
       final incoming = _EncryptedFrames(channel, keys.toClient);
 
-      // 1. Send our version vector.
-      final myVector = engine.versionVector;
-      await outgoing.writeJson({'vv': myVector});
+      // 1. Send our version vector and optional metadata repair request.
+      final requested = _metadataRequestFor(peer.deviceId);
+      final requestedOnWire = await outgoing.writeJson({
+        'vv': engine.versionVector,
+        if (requested.isNotEmpty)
+          _metadataRequestField: requested.toList(growable: false),
+      }, optionalField: _metadataRequestField);
 
       // 2. Receive peer's version vector + ops we are missing.
       final peerPacket = await incoming.readJson();
@@ -1393,6 +1426,13 @@ final class LanSyncService {
       final ack = await incoming.readJson();
       if (ack['ok'] != true) {
         throw const LanSyncException('Sync was not acknowledged by peer.');
+      }
+      if (requestedOnWire) {
+        _receiveMetadataReply(
+          peer.deviceId,
+          requested,
+          peerPacket[_metadataReplyField],
+        );
       }
 
       onPeerSeen?.call(
@@ -1416,6 +1456,75 @@ final class LanSyncService {
       keys?.destroy();
       secret?.destroy();
       socket?.destroy();
+    }
+  }
+
+  Set<String> _metadataRequestFor(String peerId) {
+    try {
+      return _decodeMetadataSignatures(
+        requestedMetadataSignatures?.call(peerId),
+      );
+    } catch (error, stackTrace) {
+      log(
+        'Preparing LAN metadata repair request failed.',
+        error: error,
+        stackTrace: stackTrace,
+      );
+      return const {};
+    }
+  }
+
+  Map<String, Map<String, String>> _metadataReplyFor(Object? raw) {
+    final lookup = lookupTrackMetadata;
+    if (lookup == null) return const {};
+    final requested = _decodeMetadataSignatures(raw);
+    if (requested.isEmpty) return const {};
+    try {
+      final metadata = lookup(UnmodifiableSetView(requested));
+      final reply = <String, Map<String, String>>{};
+      for (final signature in requested) {
+        final track = metadata[signature];
+        if (track != null && _validMetadataFields(track.title, track.artist)) {
+          reply[signature] = {'title': track.title, 'artist': track.artist};
+        }
+      }
+      return reply;
+    } catch (error, stackTrace) {
+      log(
+        'Looking up LAN metadata repair failed.',
+        error: error,
+        stackTrace: stackTrace,
+      );
+      return const {};
+    }
+  }
+
+  void _receiveMetadataReply(
+    String peerId,
+    Set<String> requested,
+    Object? raw,
+  ) {
+    final receive = onTrackMetadataReceived;
+    if (receive == null) return;
+    final reply = <String, ({String title, String artist})>{};
+    if (raw is Map) {
+      for (final signature in requested) {
+        if (raw[signature] case {
+          'title': final String title,
+          'artist': final String artist,
+        } when _validMetadataFields(title, artist)) {
+          reply[signature] = (title: title, artist: artist);
+        }
+      }
+    }
+    try {
+      receive(peerId, UnmodifiableSetView(requested), reply);
+    } catch (error, stackTrace) {
+      log(
+        'Applying LAN metadata repair failed.',
+        error: error,
+        stackTrace: stackTrace,
+      );
     }
   }
 
@@ -1718,12 +1827,14 @@ final class LanSyncService {
       final initHello = await incoming.readJson();
       final initVector = _decodeVector(initHello['vv']);
 
-      // 2. Reply with our version vector + ops initiator is missing.
+      // 2. Reply with our version vector, missing ops, and requested metadata.
       final toSend = engine.missingOpsFor(initVector);
+      final metadata = _metadataReplyFor(initHello[_metadataRequestField]);
       await outgoing.writeJson({
         'vv': engine.versionVector,
         'ops': [for (final op in toSend) op.toJson()],
-      });
+        if (metadata.isNotEmpty) _metadataReplyField: metadata,
+      }, optionalField: _metadataReplyField);
 
       // 3. Apply ops sent back by initiator.
       final initOpsMsg = await incoming.readJson();
@@ -1943,8 +2054,19 @@ final class _EncryptedFrames {
   Uint8List _nextNonce() =>
       (ByteData(12)..setUint64(4, _nonceSeq++)).buffer.asUint8List();
 
-  Future<void> writeJson(Map<String, Object?> body) async {
-    final plain = utf8.encode(jsonEncode(body));
+  /// Returns whether [optionalField] was sent. Required data takes precedence
+  /// when including the optional field would exceed the encrypted frame limit.
+  Future<bool> writeJson(
+    Map<String, Object?> body, {
+    String? optionalField,
+  }) async {
+    var sentOptional = optionalField != null && body.containsKey(optionalField);
+    var plain = utf8.encode(jsonEncode(body));
+    if (sentOptional && plain.length > _maxSyncPayloadBytes) {
+      body.remove(optionalField);
+      sentOptional = false;
+      plain = utf8.encode(jsonEncode(body));
+    }
     if (plain.length > _maxSyncPayloadBytes) {
       throw const LanSyncException('Sync payload exceeds size limit.');
     }
@@ -1966,6 +2088,7 @@ final class _EncryptedFrames {
     _channel._socket.add(box.cipherText);
     _channel._socket.add(box.mac.bytes);
     await _channel._socket.flush();
+    return sentOptional;
   }
 
   Future<Map<String, dynamic>> readJson() async {
@@ -2002,6 +2125,26 @@ final class _EncryptedFrames {
     return decoded;
   }
 }
+
+Set<String> _decodeMetadataSignatures(Object? raw) {
+  if (raw is! List) return const {};
+  final signatures = <String>{};
+  final limit = min(raw.length, kMaxLanMetadataRepairSignatures);
+  for (var i = 0; i < limit; i++) {
+    final signature = raw[i];
+    if (signature is String &&
+        _audioSignaturePattern.matchAsPrefix(signature)?.end ==
+            signature.length) {
+      signatures.add(signature);
+    }
+  }
+  return signatures;
+}
+
+bool _validMetadataFields(String title, String artist) =>
+    title.isNotEmpty &&
+    title.length <= _maxMetadataFieldLength &&
+    artist.length <= _maxMetadataFieldLength;
 
 Map<String, int> _decodeVector(Object? raw) {
   if (raw is! Map) return const {};

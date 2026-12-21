@@ -206,6 +206,13 @@ replicated as versioned tombstones so an offline or older device cannot quietly
 resurrect a removed track. Sync sessions are authenticated and encrypted with
 keys established during pairing.
 
+If an old transfer appears as `sone-transfer-…` with no artist, update both
+devices to **2.1.2** or later and open Sone on the same LAN with sync enabled.
+The affected device asks its paired peers for matching titles and artists
+without downloading the songs again. You can also use **Sync now** on the
+affected device. No need to delete tracks or pair again. If no peer has the
+original metadata, use **Edit metadata**; explicit edits take precedence.
+
 Android background limits prevent always-on sockets there; continuous sync runs
 while Sone is open and catches up when the app returns to the foreground.
 

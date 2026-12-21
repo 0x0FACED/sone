@@ -42,6 +42,153 @@ void main() {
     await session(false);
   });
 
+  test(
+    'equal sync vectors still heal a legacy filename without emitting an edit',
+    () async {
+      final dir = Directory.systemTemp.createTempSync('sone_repair_');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      LocalLibraryController library(String name) {
+        final lib = LocalLibraryController.openSync(
+          databasePath: '${dir.path}/$name/local.sqlite',
+          defaultFolders: const [],
+        );
+        addTearDown(lib.close);
+        return lib;
+      }
+
+      Future<LanSyncController> start(LocalLibraryController lib) async {
+        final controller = LanSyncController(
+          localLibrary: lib,
+          discoveryPort: 0,
+          loopbackOnly: true,
+        );
+        controller.addListener(() {
+          if (controller.pendingPairing != null) {
+            controller.confirmPairing(true);
+          }
+        });
+        addTearDown(controller.dispose);
+        addTearDown(controller.stop);
+        await controller.start();
+        return controller;
+      }
+
+      final damaged = library('received');
+      final healthy = library('source');
+      final receiverDir = await damaged.ensureTransferredMusicDirectory();
+      final file = File('${receiverDir.path}/sone-transfer-Sample-108.mp3')
+        ..writeAsBytesSync(List.generate(2048, (i) => i % 251));
+      await damaged.registerTransferredTrack(file.path);
+      final original = file.copySync('${dir.path}/source/Original.mp3');
+      await healthy.importExternalTrack(
+        original.path,
+        folderPath: original.parent.path,
+        fallbackTitle: 'Original',
+        fallbackArtist: 'Artist',
+      );
+      expect(damaged.tracks.single.title, 'sone-transfer-Sample-108');
+      expect(damaged.libraryMediaDigest, healthy.libraryMediaDigest);
+      final before = damaged.syncEngine.vectorDigest;
+      expect(before, healthy.syncEngine.vectorDigest);
+
+      final source = await start(healthy);
+      final receiver = await start(damaged);
+      final repaired = Completer<void>();
+      damaged.addListener(() {
+        if (!repaired.isCompleted &&
+            damaged.tracks.single.title == 'Original') {
+          repaired.complete();
+        }
+      });
+      await receiver.pairWith(
+        await receiver.probeEndpoint('127.0.0.1:${source.tcpPort}'),
+      );
+      await repaired.future.timeout(const Duration(seconds: 8));
+      expect(damaged.tracks.single.artist, 'Artist');
+      expect(damaged.tracks.single.localPath, file.path);
+      expect(damaged.syncEngine.vectorDigest, before);
+      expect(damaged.pendingSyncMediaForPeer(source.deviceId), isEmpty);
+      expect(damaged.missingTransferMetadata, isEmpty);
+    },
+  );
+
+  test(
+    'legacy transfer tags survive rescan and restore but not audio replacement',
+    () async {
+      final dir = Directory.systemTemp.createTempSync('sone_scan_tags_');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final lib = LocalLibraryController.openSync(
+        databasePath: '${dir.path}/local.sqlite',
+        defaultFolders: const [],
+      );
+      addTearDown(lib.close);
+      final managed = await lib.ensureTransferredMusicDirectory();
+      final file = File('${managed.path}/sone-transfer-Sample-109.mp3')
+        ..writeAsBytesSync(List.filled(1024, 5));
+      await lib.importExternalTrack(
+        file.path,
+        folderPath: managed.path,
+        isTransferredMedia: true,
+        fallbackTitle: 'Original',
+        fallbackArtist: 'Artist',
+      );
+      file.setLastModifiedSync(DateTime.utc(2020));
+      await lib.rescan(restoreRemoved: false);
+      expect(lib.tracks.single.title, 'Original');
+      lib.removeTracks({file.path});
+      await lib.restoreHiddenLocalFile(file.path);
+      expect(lib.tracks.single.title, 'Original');
+      expect(lib.tracks.single.artist, 'Artist');
+      file.writeAsBytesSync(List.filled(2048, 7));
+      await lib.rescan(restoreRemoved: false);
+      expect(lib.tracks.single.title, 'sone-transfer-Sample-109');
+      expect(lib.tracks.single.artist, isEmpty);
+    },
+  );
+
+  test(
+    'late metadata replies cannot override edits, removals or unrelated filenames',
+    () async {
+      final dir = Directory.systemTemp.createTempSync('sone_late_tags_');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final lib = LocalLibraryController.openSync(
+        databasePath: '${dir.path}/local.sqlite',
+        defaultFolders: const [],
+      );
+      addTearDown(lib.close);
+      final managed = await lib.ensureTransferredMusicDirectory();
+      Future<String> add(int i) async {
+        final file = File('${managed.path}/sone-transfer-Sample-$i.mp3')
+          ..writeAsBytesSync(List.filled(2048, i));
+        await lib.registerTransferredTrack(file.path);
+        return file.path;
+      }
+
+      final edited = await add(1);
+      final removed = await add(2);
+      final damaged = await add(3);
+      final ordinary = File('${dir.path}/sone-transfer-Sample-4.mp3')
+        ..writeAsBytesSync(List.filled(2048, 4));
+      await lib.importExternalTrack(ordinary.path, folderPath: dir.path);
+      final replies = {
+        for (final sig in lib.missingTransferMetadata)
+          sig: (title: 'Recovered', artist: 'Source'),
+      };
+      expect(replies, hasLength(3));
+      await lib.updateTrackMetadata(
+        path: edited,
+        title: 'Pinned',
+        artist: 'Mine',
+      );
+      lib.removeTracks({removed});
+      lib.repairTransferMetadata(replies);
+      expect(lib.trackForPath(edited)!.title, 'Pinned');
+      expect(lib.trackForPath(removed), isNull);
+      expect(lib.trackForPath(damaged)!.title, 'Recovered');
+      expect(lib.trackForPath(ordinary.path)!.title, 'sone-transfer-Sample-4');
+    },
+  );
+
   group('SyncAnnouncement', () {
     test('round-trips valid announcement payload', () {
       const original = SyncAnnouncement(

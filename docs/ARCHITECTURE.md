@@ -269,6 +269,15 @@ omits App Sandbox (`macos/Runner/*.entitlements`) so the user-installed
 local-network usage strings are declared in `Info.plist`, and the first launch
 of the unsandboxed build copies legacy container data from
 `~/Library/Containers/dev.sone.sone/Data/Library/Application Support/sone/`.
+The copy retains absolute paths in SQLite. On opening a migrated catalog,
+a one-time transaction remaps registered transfers and dependent local
+references, not the operation log or LWW history. It checks the source stat,
+destination conflicts, regular files and matching bytes (bounded samples for
+large active tracks, not a byte-for-byte guarantee). Unverified paths stay
+under their original root. Neither file tree is deleted. Each managed root
+scans only its own registered descendants; normal folder walks skip both.
+For legacy nonce filenames, a matching audio signature allows scans and
+restores to keep meaningful catalog tags instead of a filename fallback.
 Windows lets the OS firewall prompt on the first bind. Android sending offers
 both the camera QR scanner and manual pairing code entry; desktop sending opens
 directly in pairing code entry.
@@ -367,6 +376,16 @@ implemented in `lib/src/transfer/lan_sync.dart` and
   their covers), including `yt-dlp` imports. Pending paths survive restarts and
   are cleared per peer after acknowledgement; the manual audio-sync action
   still performs the full-library delta exchange for catch-up or a new peer.
+- **Legacy title recovery (2.1.2):** If a visible, registered track has its exact
+  old `sone-transfer-<nonce>-<index>` basename as title, an empty artist and no
+  override, discovery can trigger an exchange even with equal version vectors.
+  Optional `metadataRequest` and `metadataReply` fields in the encrypted vector
+  and ops frames carry up to 256 signatures and corresponding titles/artists.
+  No new version, frames, file paths or operations are needed. Old peers ignore
+  the optional fields; an incoming media delta can also repair the same fallback.
+  After acknowledgement the client rechecks eligibility and only updates base
+  metadata. Explicit edits and removals win. An unanswered signature does not
+  trigger a new request on every announcement.
 - **Platform caveats:** On Android, OS background limits prevent reliable
   always-on sockets without a foreground service; initial behavior targets live
   sync while Sone is open and automatic catch-up on resume.

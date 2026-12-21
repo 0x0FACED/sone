@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -372,6 +373,189 @@ void main() {
         );
       },
     );
+  });
+
+  group('Optional metadata repair', () {
+    const signature = '4096:ab:cd';
+    const trackMetadata = (title: '夜に駆ける', artist: 'YOASOBI');
+    late SyncReplicationEngine responderEngine;
+    late SyncReplicationEngine initiatorEngine;
+    late LanSyncService responder;
+    late LanSyncService initiator;
+    late SyncPeer paired;
+    late bool rejectIncomingOps;
+
+    setUp(() async {
+      rejectIncomingOps = false;
+      responderEngine = SyncReplicationEngine(
+        localDeviceId: 'metadata_responder',
+        store: InMemorySyncOpStore(),
+        applyInTransaction: (_) {
+          if (rejectIncomingOps) throw StateError('Test rejection');
+        },
+      );
+      initiatorEngine = SyncReplicationEngine(
+        localDeviceId: 'metadata_initiator',
+        store: InMemorySyncOpStore(),
+      );
+      SyncPeer? initiatorPeer;
+      final responderPaired = Completer<void>();
+      responder = LanSyncService(
+        deviceId: responderEngine.localDeviceId,
+        displayName: 'Responder',
+        platform: 'linux',
+        discoveryPort: 0,
+        loopbackOnly: true,
+        peerLookup: (id) =>
+            initiatorPeer?.deviceId == id ? initiatorPeer : null,
+        onPeerPaired: (peer) {
+          initiatorPeer = peer;
+          responderPaired.complete();
+        },
+        onIncomingPairing: (_) async => true,
+      )..replicationEngine = responderEngine;
+      initiator = LanSyncService(
+        deviceId: initiatorEngine.localDeviceId,
+        displayName: 'Initiator',
+        platform: 'android',
+        discoveryPort: 0,
+        loopbackOnly: true,
+      )..replicationEngine = initiatorEngine;
+      addTearDown(responder.stop);
+      addTearDown(initiator.stop);
+      await responder.start();
+      await initiator.start();
+      paired = await initiator.pairWithPeer(
+        host: '127.0.0.1',
+        port: responder.tcpPort,
+        onConfirm: (_) async => true,
+      );
+      await responderPaired.future;
+    });
+
+    test(
+      'only requested valid signatures and bounded metadata are delivered',
+      () async {
+        final filler = List.generate(
+          kMaxLanMetadataRepairSignatures - 3,
+          (i) => '8192:${i.toRadixString(16)}:a',
+        );
+        const excess = '16384:a:b';
+        Set<String>? lookedUp;
+        String? requestedPeer;
+        String? respondedPeer;
+        Set<String>? requestedOnWire;
+        Map<String, ({String title, String artist})>? reply;
+        initiator.requestedMetadataSignatures = (id) {
+          requestedPeer = id;
+          return [
+            '/private/track.flac',
+            signature,
+            signature,
+            ...filler,
+            excess,
+          ];
+        };
+        responder.lookupTrackMetadata = (requested) {
+          lookedUp = requested;
+          return {
+            signature: trackMetadata,
+            filler.first: (title: 'x' * 1025, artist: 'Too long'),
+            filler.last: (title: '', artist: 'Empty title'),
+            excess: (title: 'Unrequested', artist: ''),
+          };
+        };
+        initiator.onTrackMetadataReceived = (id, requested, metadata) {
+          respondedPeer = id;
+          requestedOnWire = requested;
+          reply = metadata;
+        };
+
+        expect(await initiator.syncWithPeer(paired), (received: 0, sent: 0));
+        expect(requestedPeer, responder.deviceId);
+        expect(respondedPeer, responder.deviceId);
+        expect(lookedUp, {signature, ...filler});
+        expect(requestedOnWire, lookedUp);
+        expect(reply, {signature: trackMetadata});
+      },
+    );
+
+    test('either side can omit metadata repair without breaking ops', () async {
+      const entity = 'audio-key';
+      responderEngine.recordLocal(
+        kind: SyncOpKind.favorite,
+        entityId: entity,
+        payload: {'value': true},
+      );
+      initiator.requestedMetadataSignatures = (_) => [signature];
+      final replies = <Map<String, ({String title, String artist})>>[];
+      initiator.onTrackMetadataReceived = (_, _, reply) => replies.add(reply);
+
+      // Old responder: acknowledges ops without a metadata reply field.
+      expect(await initiator.syncWithPeer(paired), (received: 1, sent: 0));
+      expect(replies, [isEmpty]);
+
+      // Old initiator: sends no request field, even when lookup is supported.
+      var lookupCount = 0;
+      responder.lookupTrackMetadata = (_) {
+        lookupCount++;
+        return {signature: trackMetadata};
+      };
+      initiator.requestedMetadataSignatures = null;
+      initiatorEngine.recordLocal(
+        kind: SyncOpKind.favorite,
+        entityId: entity,
+        payload: {'value': false},
+      );
+      expect(await initiator.syncWithPeer(paired), (received: 0, sent: 1));
+      expect(lookupCount, 0);
+      expect(replies, hasLength(1));
+      expect(initiatorEngine.vectorDigest, responderEngine.vectorDigest);
+    });
+
+    test('a failed ops commit never delivers the metadata reply', () async {
+      rejectIncomingOps = true;
+      var lookupCount = 0;
+      var receivedCount = 0;
+      responder.lookupTrackMetadata = (_) {
+        lookupCount++;
+        return {signature: trackMetadata};
+      };
+      initiator.requestedMetadataSignatures = (_) => [signature];
+      initiator.onTrackMetadataReceived = (_, _, _) => receivedCount++;
+      initiatorEngine.recordLocal(
+        kind: SyncOpKind.favorite,
+        entityId: 'audio-key',
+        payload: {'value': true},
+      );
+
+      await expectLater(
+        initiator.syncWithPeer(paired),
+        throwsA(isA<LanSyncException>()),
+      );
+      expect(lookupCount, 1);
+      expect(receivedCount, 0);
+    });
+
+    test('a near-limit ops frame takes precedence over metadata', () async {
+      responderEngine.recordLocal(
+        kind: SyncOpKind.trackMeta,
+        entityId: 'audio-key',
+        payload: {'title': 'x' * (4 * 1024 * 1024 - 512)},
+      );
+      final metadata = (title: 'x' * 1024, artist: '');
+      responder.lookupTrackMetadata = (_) => {signature: metadata};
+      initiator.requestedMetadataSignatures = (_) => [signature];
+      final replies = <Map<String, ({String title, String artist})>>[];
+      initiator.onTrackMetadataReceived = (_, _, reply) => replies.add(reply);
+
+      expect(await initiator.syncWithPeer(paired), (received: 1, sent: 0));
+      expect(await initiator.syncWithPeer(paired), (received: 0, sent: 0));
+      expect(replies, [
+        isEmpty,
+        {signature: metadata},
+      ]);
+    });
   });
 
   group('SQLite op_log restart persistence', () {

@@ -47,6 +47,416 @@ void main() {
     expect(File('${target.path}/local.sqlite').readAsStringSync(), 'db');
   });
 
+  group('macOS sandbox catalog repair', () {
+    late String home;
+    late String legacy;
+    late String target;
+    late String legacyDb;
+    late String targetDb;
+
+    setUp(() {
+      home = '${tempDir.resolveSymbolicLinksSync()}/mac_home';
+      legacy =
+          '$home/Library/Containers/dev.sone.sone/Data/Library/Application Support/sone';
+      target = '$home/Library/Application Support/sone';
+      legacyDb = '$legacy/local.sqlite';
+      targetDb = '$target/local.sqlite';
+    });
+
+    File audio(String root, String name, String contents) {
+      return File('$root/$name.mp3')
+        ..createSync(recursive: true)
+        ..writeAsStringSync(contents)
+        ..setLastModifiedSync(DateTime.utc(2020));
+    }
+
+    LocalLibraryController openCatalog(String path, {List<String>? reads}) {
+      return LocalLibraryController.openSync(
+        databasePath: path,
+        defaultFolders: const [],
+        readMetadata: (path) async {
+          reads?.add(path);
+          return AudioMetadata(
+            title: File(path).uri.pathSegments.last,
+            artist: 'Original artist',
+            album: 'Original album',
+            duration: const Duration(seconds: 67),
+          );
+        },
+      );
+    }
+
+    test(
+      'moves registered references and preserves saved state across restart',
+      () async {
+        final oldRoot = '$legacy/transferred_music';
+        final newRoot = '$target/transferred_music';
+        final managedAudio = 'audio 1 ' * 3000;
+        final active = audio(
+          oldRoot,
+          'album/sone-transfer-Sample-108',
+          managedAudio,
+        );
+        final hidden = audio(oldRoot, 'hidden', 'audio 2');
+        final removed = audio(oldRoot, 'removed', 'audio 3');
+        final ordinary = audio(
+          '$legacy/transferred_music-backup',
+          'other',
+          'ordinary',
+        );
+        audio(oldRoot, 'unregistered', 'unregistered');
+        final activeCopy = '$newRoot/album/sone-transfer-Sample-108.mp3';
+        final hiddenCopy = '$newRoot/hidden.mp3';
+        final removedCopy = '$newRoot/removed.mp3';
+        final png = Uint8List.fromList([
+          0x89,
+          0x50,
+          0x4E,
+          0x47,
+          0x0D,
+          0x0A,
+          0x1A,
+          0x0A,
+          ...List<int>.filled(300, 0x11),
+        ]);
+
+        final old = openCatalog(legacyDb);
+        for (final file in [active, hidden, removed]) {
+          expect(await old.registerTransferredTrack(file.path), isNotNull);
+        }
+        await old.importExternalTrack(
+          ordinary.path,
+          folderPath: ordinary.parent.path,
+        );
+        final playlist = old.createPlaylist(
+          'Keep',
+          initialTrackKey: active.path,
+        )!;
+        old.addTracksToPlaylist(playlist.id, [
+          ordinary.path,
+          hidden.path,
+          removed.path,
+        ]);
+        old.setFavorite(active.path, true);
+        old.setFavorite(ordinary.path, true);
+        await old.updateTrackMetadata(
+          path: active.path,
+          title: 'Edited title',
+          artist: 'Edited artist',
+          artworkBytes: png,
+        );
+        old.markEmbeddedResult(active.path, hasEmbedded: false);
+        old.removeTracks({removed.path});
+        final device = old.syncDeviceId;
+        await old.close();
+
+        final legacySql = sqlite3.open(legacyDb);
+        legacySql.execute(
+          '''
+        INSERT INTO local_duplicate_decision (path, group_key, decision, updated_at, size, mtime_ms)
+        SELECT path, 'existing-group', 'hidden', 7, size, mtime_ms FROM local_track WHERE path = ?
+        ''',
+          [hidden.path],
+        );
+        legacySql.execute('INSERT INTO local_transfer_track VALUES (?, ?, ?)', [
+          'peer',
+          'remote-id',
+          active.path,
+        ]);
+        legacySql.execute('INSERT INTO sync_pending_media VALUES (?, ?)', [
+          'peer',
+          active.path,
+        ]);
+        const opLogQuery =
+            'SELECT * FROM sync_op_log ORDER BY origin_device_id, seq';
+        const lwwQuery =
+            'SELECT * FROM sync_lww_state ORDER BY kind, entity_id';
+        List<Map<String, Object?>> rows(Database db, String query) => [
+          for (final row in db.select(query)) Map<String, Object?>.of(row),
+        ];
+        final keepOpLog = rows(legacySql, opLogQuery);
+        final keepLww = rows(legacySql, lwwQuery);
+        legacySql.dispose();
+
+        // This copy of the same catalog has no macOS Application Support layout.
+        final portableDb = File(legacyDb).copySync(dbPath);
+        final portableMedia = File(
+          '${tempDir.path}/transferred_music/album/sone-transfer-Sample-108.mp3',
+        )..parent.createSync(recursive: true);
+        active.copySync(portableMedia.path);
+        final portable = openCatalog(portableDb.path);
+        expect(portable.trackForPath(active.path), isNotNull);
+        expect(portable.favoritePaths, contains(active.path));
+        await portable.close();
+
+        migrateLegacyMacSandboxDataIfNeeded(home);
+        final copiedTime = DateTime.utc(2022);
+        for (final path in [activeCopy, hiddenCopy, removedCopy]) {
+          File(path).setLastModifiedSync(copiedTime);
+        }
+        final beforeRepair = sqlite3.open(targetDb);
+        beforeRepair.execute('INSERT INTO local_folder VALUES (?, ?, 99)', [
+          newRoot,
+          'Transferred Music',
+        ]);
+        beforeRepair.execute(
+          'UPDATE local_track SET folder_path = ? WHERE path = ?',
+          [newRoot, active.path],
+        );
+        beforeRepair.dispose();
+
+        final reads = <String>[];
+        final library = openCatalog(targetDb, reads: reads);
+        expect(library.syncDeviceId, device);
+        expect(
+          library.folders.map((folder) => folder.path),
+          unorderedEquals([newRoot, ordinary.parent.path]),
+        );
+        expect(library.trackForPath(active.path), isNull);
+        final track = library.trackForPath(activeCopy)!;
+        expect(track.sourceKey, 'local:$newRoot');
+        expect(track.title, 'Edited title');
+        expect(track.artist, 'Edited artist');
+        expect(track.album, 'Original album');
+        expect(track.duration, const Duration(seconds: 67));
+        expect(library.favoritePaths, {activeCopy, ordinary.path});
+        expect(library.userPlaylists.single.id, playlist.id);
+        expect(library.userPlaylists.single.trackKeys, [
+          activeCopy,
+          ordinary.path,
+          hiddenCopy,
+          removedCopy,
+        ]);
+        expect(library.pendingSyncMediaForPeer('peer'), [activeCopy]);
+        expect(library.isKnownNoEmbedded(activeCopy), isTrue);
+        expect(await library.readCustomArtwork(activeCopy), png);
+        final hiddenFiles = {
+          for (final file in library.listHiddenLocalFiles()) file.path: file,
+        };
+        expect(hiddenFiles.keys, unorderedEquals([hiddenCopy, removedCopy]));
+        expect(hiddenFiles[hiddenCopy]!.kind, HiddenLocalFileKind.duplicate);
+        expect(hiddenFiles[removedCopy]!.kind, HiddenLocalFileKind.removed);
+
+        await library.rescan(restoreRemoved: false);
+        expect(reads, isEmpty);
+        expect(
+          library.tracks.map((track) => track.localPath),
+          unorderedEquals([activeCopy, ordinary.path]),
+        );
+        await library.close();
+
+        final repairedSql = sqlite3.open(targetDb);
+        expect(
+          repairedSql
+              .select('SELECT * FROM local_transfer_track')
+              .single['path'],
+          activeCopy,
+        );
+        expect(
+          repairedSql
+              .select('SELECT artwork_path FROM local_track_override')
+              .single['artwork_path'],
+          startsWith('$target/custom_artwork/'),
+        );
+        for (final (table, path) in [
+          ('local_track', activeCopy),
+          ('local_duplicate_decision', hiddenCopy),
+          ('local_removed_track', removedCopy),
+        ]) {
+          expect(
+            repairedSql.select('SELECT mtime_ms FROM $table WHERE path = ?', [
+              path,
+            ]).single['mtime_ms'],
+            copiedTime.millisecondsSinceEpoch,
+          );
+        }
+        expect(rows(repairedSql, opLogQuery), equals(keepOpLog));
+        expect(rows(repairedSql, lwwQuery), equals(keepLww));
+        expect(repairedSql.select('PRAGMA foreign_key_check'), isEmpty);
+        repairedSql.dispose();
+        expect(active.readAsStringSync(), managedAudio);
+        expect(hidden.readAsStringSync(), 'audio 2');
+        expect(removed.readAsStringSync(), 'audio 3');
+
+        final reopened = openCatalog(targetDb, reads: reads);
+        expect(reopened.trackForPath(activeCopy)?.title, 'Edited title');
+        expect(reopened.userPlaylists.single.trackKeys, [
+          activeCopy,
+          ordinary.path,
+          hiddenCopy,
+          removedCopy,
+        ]);
+        expect(await reopened.readCustomArtwork(activeCopy), png);
+        await reopened.rescan(restoreRemoved: false);
+        expect(reads, isEmpty);
+        await reopened.close();
+      },
+      skip: Platform.isWindows,
+    );
+
+    test(
+      'retains the old owner for filesystem and catalog collisions',
+      () async {
+        final oldRoot = '$legacy/transferred_music';
+        final newRoot = '$target/transferred_music';
+        final occupied = audio(oldRoot, 'occupied', 'same media');
+        final replaced = audio(oldRoot, 'replaced', 'old media');
+        final orphan = audio(oldRoot, 'orphan', 'orphan media');
+        final missing = audio(oldRoot, 'missing', 'no copy');
+        final moved = audio(oldRoot, 'moved', 'copied media');
+        final replacement = audio(newRoot, 'replaced', 'new media');
+
+        final old = openCatalog(legacyDb);
+        for (final file in [occupied, replaced, orphan, missing, moved]) {
+          expect(await old.registerTransferredTrack(file.path), isNotNull);
+        }
+        final playlist = old.createPlaylist(
+          'Keep both',
+          initialTrackKey: occupied.path,
+        )!;
+        old.setFavorite(orphan.path, true);
+        await old.close();
+        migrateLegacyMacSandboxDataIfNeeded(home);
+        File('$newRoot/missing.mp3').deleteSync();
+
+        final occupiedCopy = File('$newRoot/occupied.mp3')
+          ..setLastModifiedSync(DateTime.utc(2022));
+        final occupiedStat = occupiedCopy.statSync();
+        final sql = sqlite3.open(targetDb);
+        sql.execute('INSERT INTO local_folder VALUES (?, ?, 2)', [
+          newRoot,
+          'Transferred Music',
+        ]);
+        sql.execute(
+          '''
+        INSERT INTO local_track (path, folder_path, mtime_ms, size, title, artist, album, duration_us, duration_revision, metadata_revision)
+        SELECT ?, ?, ?, ?, 'Already indexed', artist, album, duration_us, duration_revision, metadata_revision
+        FROM local_track WHERE path = ?
+        ''',
+          [
+            occupiedCopy.path,
+            newRoot,
+            occupiedStat.modified.millisecondsSinceEpoch,
+            occupiedStat.size,
+            occupied.path,
+          ],
+        );
+        sql.execute('INSERT INTO local_transfer_media VALUES (?)', [
+          occupiedCopy.path,
+        ]);
+        sql.execute('INSERT INTO user_playlist_track VALUES (?, ?, 1, 2)', [
+          playlist.id,
+          occupiedCopy.path,
+        ]);
+        sql.execute('INSERT INTO local_favorite VALUES (?)', [
+          '$newRoot/orphan.mp3',
+        ]);
+        sql.execute('UPDATE local_track SET folder_path = ? WHERE path = ?', [
+          newRoot,
+          replaced.path,
+        ]);
+        sql.dispose();
+
+        final library = openCatalog(targetDb);
+        for (final file in [occupied, replaced, orphan, missing]) {
+          expect(library.trackForPath(file.path)?.sourceKey, 'local:$oldRoot');
+        }
+        expect(library.trackForPath(moved.path), isNull);
+        expect(
+          library.trackForPath('$newRoot/moved.mp3')?.sourceKey,
+          'local:$newRoot',
+        );
+        expect(
+          library.trackForPath(occupiedCopy.path)?.title,
+          'Already indexed',
+        );
+        expect(library.userPlaylists.single.trackKeys, [
+          occupied.path,
+          occupiedCopy.path,
+        ]);
+        expect(library.favoritePaths, {orphan.path, '$newRoot/orphan.mp3'});
+        expect(replacement.readAsStringSync(), 'new media');
+        expect(replaced.readAsStringSync(), 'old media');
+        expect(occupiedCopy.readAsStringSync(), 'same media');
+
+        await library.rescan(restoreRemoved: false);
+        expect(
+          library.trackForPath(occupiedCopy.path)?.title,
+          'Already indexed',
+        );
+        expect(
+          library.trackForPath(replaced.path)?.sourceKey,
+          'local:$oldRoot',
+        );
+        expect(library.trackForPath(replacement.path), isNull);
+        await library.close();
+
+        // A later matching copy does not silently change a deliberately retained path.
+        missing.copySync('$newRoot/missing.mp3');
+        final reopened = openCatalog(targetDb);
+        expect(
+          reopened.trackForPath(missing.path)?.sourceKey,
+          'local:$oldRoot',
+        );
+        expect(reopened.trackForPath('$newRoot/missing.mp3'), isNull);
+        await reopened.close();
+      },
+      skip: Platform.isWindows,
+    );
+
+    test(
+      'rolls back a failed reference rewrite and can repair on reopen',
+      () async {
+        final oldRoot = '$legacy/transferred_music';
+        final newRoot = '$target/transferred_music';
+        final file = audio(oldRoot, 'song', 'audio');
+        final old = openCatalog(legacyDb);
+        expect(await old.registerTransferredTrack(file.path), isNotNull);
+        old.setFavorite(file.path, true);
+        await old.close();
+        migrateLegacyMacSandboxDataIfNeeded(home);
+
+        final sql = sqlite3.open(targetDb);
+        sql.execute('''
+        CREATE TRIGGER stop_repath BEFORE UPDATE ON local_favorite BEGIN
+          SELECT RAISE(ABORT, 'cannot update favorite');
+        END
+        ''');
+        sql.dispose();
+
+        expect(() => openCatalog(targetDb), throwsA(isA<SqliteException>()));
+
+        final rolledBack = sqlite3.open(targetDb);
+        expect(
+          rolledBack.select('SELECT path FROM local_folder').single['path'],
+          oldRoot,
+        );
+        expect(
+          rolledBack.select('SELECT path FROM local_track').single['path'],
+          file.path,
+        );
+        expect(
+          rolledBack
+              .select('SELECT path FROM local_transfer_media')
+              .single['path'],
+          file.path,
+        );
+        expect(
+          rolledBack.select('SELECT path FROM local_favorite').single['path'],
+          file.path,
+        );
+        rolledBack.execute('DROP TRIGGER stop_repath');
+        rolledBack.dispose();
+
+        final repaired = openCatalog(targetDb);
+        expect(repaired.trackForPath('$newRoot/song.mp3'), isNotNull);
+        expect(repaired.favoritePaths, {'$newRoot/song.mp3'});
+        await repaired.close();
+      },
+      skip: Platform.isWindows,
+    );
+  });
+
   test(
     'scans default folders incrementally and persists across reopen',
     () async {
