@@ -9,6 +9,7 @@ import 'github_update_client.dart';
 import 'update_controller.dart';
 
 const _android = MethodChannel('dev.sone.sone/updates');
+const _previewDefine = bool.fromEnvironment('SONE_PREVIEW');
 
 Future<UpdateController> createNativeUpdateController() async {
   final github = GitHubUpdateClient();
@@ -20,9 +21,10 @@ Future<UpdateController> createNativeUpdateController() async {
     installedVersion = info.version;
   }
   final previewBuild =
-      Platform.isAndroid &&
-      packageName != null &&
-      packageName.endsWith('.preview');
+      _previewDefine ||
+      (Platform.isAndroid &&
+          packageName != null &&
+          packageName.endsWith('.preview'));
   return UpdateController(
     installedVersion: () async =>
         installedVersion ?? (await PackageInfo.fromPlatform()).version,

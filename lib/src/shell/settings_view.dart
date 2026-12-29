@@ -1372,7 +1372,7 @@ final class _AboutSectionBody extends StatelessWidget {
     if (updates == null) {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [_BrandIdentityHeader(installed: null)],
+        children: [_BrandIdentityHeader(installed: null, previewBuild: false)],
       );
     }
     return ListenableBuilder(
@@ -1416,7 +1416,10 @@ final class _AboutSectionBody extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _BrandIdentityHeader(installed: updates.installedVersion),
+        _BrandIdentityHeader(
+          installed: updates.installedVersion,
+          previewBuild: updates.previewBuild,
+        ),
         if (message != null ||
             error != null ||
             status == UpdateStatus.checking ||
@@ -1649,13 +1652,23 @@ final class _UpdateDownloadProgress extends StatelessWidget {
 }
 
 final class _BrandIdentityHeader extends StatelessWidget {
-  const _BrandIdentityHeader({required this.installed});
+  const _BrandIdentityHeader({
+    required this.installed,
+    required this.previewBuild,
+  });
 
   final String? installed;
+  final bool previewBuild;
 
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
+    final versionLabel = switch ((installed, previewBuild)) {
+      (final v?, true) => '$v (Preview)',
+      (final v?, false) => v,
+      (null, true) => 'Preview',
+      (null, false) => l10n.updateVersionUnavailable,
+    };
     return Padding(
       padding: const EdgeInsets.symmetric(
         horizontal: SoneSpace.lg,
@@ -1681,7 +1694,7 @@ final class _BrandIdentityHeader extends StatelessWidget {
             children: [
               Text(l10n.appVersion, style: SoneType.caption),
               Text(
-                installed ?? l10n.updateVersionUnavailable,
+                versionLabel,
                 style: SoneType.title.copyWith(fontFeatures: tabularFigures),
               ),
             ],

@@ -1484,6 +1484,8 @@ void main() {
       await tester.ensureVisible(find.text('About'));
       await tester.pump();
 
+      expect(find.text('1.0.0'), findsOneWidget);
+
       // Checking updates shows status text and spinning refresh, without a progress bar.
       expect(find.text('Checking GitHub for updates…'), findsOneWidget);
       expect(find.byType(LinearProgressIndicator), findsNothing);
@@ -1540,6 +1542,39 @@ void main() {
       await tester.pump();
     },
   );
+
+  testWidgets('About header marks preview builds alongside the version', (
+    tester,
+  ) async {
+    final updates = UpdateController(
+      installedVersion: () async => '2.1.2',
+      latestRelease: () async => null,
+      openReleasePage: (_) async => true,
+      previewBuild: true,
+    );
+    final playback = PlaybackController(_FakeAudioEngine());
+    final model = ShellController(playback: playback);
+    addTearDown(() {
+      model.dispose();
+      updates.dispose();
+      unawaited(playback.dispose());
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        locale: const Locale('en'),
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        theme: buildSoneTheme(),
+        home: Scaffold(
+          body: SettingsView(model: model, updates: updates, compact: false),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('2.1.2 (Preview)'));
+    expect(find.text('2.1.2 (Preview)'), findsOneWidget);
+  });
 
   testWidgets(
     'track menu Share copies file on desktop and invokes native share on Android',
