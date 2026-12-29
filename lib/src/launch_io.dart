@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import 'audio/media_kit_audio.dart';
+import 'discovery/hybrid_discovery.dart';
 import 'discovery/youtube_explode_discovery.dart';
 import 'discovery/yt_dlp_discovery.dart';
 import 'local/local_library.dart';
@@ -54,6 +55,7 @@ Future<bool> launchNativeApp() async {
   final window = linux ? LinuxWindowController(localLibrary) : null;
   await window?.restore();
   final audioRoute = linux ? LinuxAudioRouteMonitor.start(playback) : null;
+  final youtube = YoutubeExplodeDiscoveryClient();
   runApp(
     SoneApp(
       playback: playback,
@@ -62,11 +64,12 @@ Future<bool> launchNativeApp() async {
       session: linux ? LinuxMusicSession() : null,
       autoStartSession: linux && _hasSavedTelegramSession(),
       updates: await createNativeUpdateController(),
-      discoveryClient: Platform.isAndroid
-          ? YoutubeExplodeDiscoveryClient()
-          : Platform.isLinux || Platform.isMacOS || Platform.isWindows
-          ? YtDlpDiscoveryClient()
-          : null,
+      discoveryClient: android
+          ? youtube
+          : HybridDiscoveryClient(
+              youtube: youtube,
+              ytDlp: YtDlpDiscoveryClient(),
+            ),
       onNetworkProxyChanged: (next) => activeProxy = next,
       onShareFile: android
           ? (path, {title, artist, forceCleanCopy = false}) =>

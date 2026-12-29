@@ -25,6 +25,7 @@ const supportedAudioExtensions = <String>{
   '.flac',
   '.ogg',
   '.opus',
+  '.weba',
   '.m4a',
   '.aac',
   '.wav',

@@ -74,11 +74,18 @@ void main() {
   });
 
   group('YoutubeExplodeDiscoveryClient', () {
-    test('maps YouTube videos and only enables YouTube on Android', () async {
-      final client = YoutubeExplodeDiscoveryClient(isSupportedOverride: true);
+    test('maps videos and supports YouTube on the current platform', () async {
+      final client = YoutubeExplodeDiscoveryClient();
       addTearDown(client.dispose);
       expect(client.isSupported, isTrue);
-      expect(await client.checkAvailable(), isTrue);
+      expect(
+        await client.checkAvailable(source: ExternalSearchSource.youtube),
+        isTrue,
+      );
+      expect(
+        await client.checkAvailable(source: ExternalSearchSource.soundcloud),
+        isFalse,
+      );
       expect(client.supportedSources, {ExternalSearchSource.youtube});
 
       final video = yt.Video(
@@ -225,7 +232,8 @@ void main() {
     );
 
     test('superseding search cancels older search cleanly', () async {
-      final client = _FakeDiscoveryClient()..searchGate = Completer<void>();
+      final gate = Completer<void>();
+      final client = _FakeDiscoveryClient()..beforeSearch = (_) => gate.future;
       final controller = ExternalSearchController(
         client: client,
         onPlayTrack: (_) {},
@@ -235,12 +243,206 @@ void main() {
 
       final firstSearch = controller.search('first');
       final secondSearch = controller.search('second');
-      client.searchGate!.complete();
+      gate.complete();
       await Future.wait([firstSearch, secondSearch]);
 
       expect(controller.query, 'second');
       expect(controller.results.first.title, contains('second'));
     });
+
+    test(
+      'ignores a late availability result for the previous source',
+      () async {
+        const youtube = ExternalSearchSource.youtube;
+        const soundcloud = ExternalSearchSource.soundcloud;
+        final soundcloudCheck = Completer<bool>();
+        final client = _FakeDiscoveryClient()
+          ..availabilityGates[soundcloud] = soundcloudCheck;
+        final controller = ExternalSearchController(
+          client: client,
+          onPlayTrack: (_) {},
+        );
+        addTearDown(controller.dispose);
+        await controller.search('harbor');
+
+        controller.setSource(soundcloud);
+        expect(controller.results, isEmpty);
+        expect(controller.toolStatus, ExternalToolStatus.checking);
+        controller.setSource(youtube);
+        await Future<void>.delayed(Duration.zero);
+        soundcloudCheck.complete(false);
+        await Future<void>.delayed(Duration.zero);
+
+        expect(controller.toolStatus, ExternalToolStatus.available);
+        expect(controller.results.first.source, youtube);
+        expect(client.checkedSources, [youtube, soundcloud]);
+        controller.setSource(soundcloud);
+        expect(controller.toolStatus, ExternalToolStatus.missing);
+        expect(controller.isSearching, isFalse);
+        expect(controller.results, isEmpty);
+      },
+    );
+
+    test('discards a late missing-binary error from an old search', () async {
+      const youtube = ExternalSearchSource.youtube;
+      const soundcloud = ExternalSearchSource.soundcloud;
+      final searchStarted = Completer<void>();
+      final oldSearch = Completer<void>();
+      final client = _FakeDiscoveryClient()
+        ..beforeSearch = (source) async {
+          if (source != soundcloud) return;
+          searchStarted.complete();
+          await oldSearch.future;
+        };
+      final controller = ExternalSearchController(
+        client: client,
+        onPlayTrack: (_) {},
+      );
+      addTearDown(controller.dispose);
+      final searching = controller.search('https://soundcloud.com/a/b');
+      await searchStarted.future;
+
+      await controller.search('https://youtu.be/dQw4w9WgXcQ');
+      oldSearch.completeError(
+        const ExternalDiscoveryException(
+          'yt-dlp missing',
+          isMissingBinary: true,
+        ),
+      );
+      await searching;
+
+      expect(controller.source, youtube);
+      expect(controller.results.first.source, youtube);
+      expect(controller.toolStatus, ExternalToolStatus.available);
+      expect(controller.searchError, isNull);
+      controller.setSource(soundcloud);
+      expect(controller.toolStatus, ExternalToolStatus.available);
+      expect(controller.query, 'https://youtu.be/dQw4w9WgXcQ');
+      expect(controller.hasSearched, isFalse);
+      expect(controller.results, isEmpty);
+      expect(client.lastSource, youtube);
+    });
+
+    test(
+      'switches tabs for submitted links, not for explicit tab changes',
+      () async {
+        const youtube = ExternalSearchSource.youtube;
+        const soundcloud = ExternalSearchSource.soundcloud;
+        const link = 'https://soundcloud.com/artist/track';
+        final client = _FakeDiscoveryClient();
+        final controller = ExternalSearchController(
+          client: client,
+          onPlayTrack: (_) {},
+        );
+        addTearDown(controller.dispose);
+
+        await controller.search(link);
+        expect(controller.source, soundcloud);
+        expect(client.lastSource, soundcloud);
+        controller.setSource(youtube);
+        expect(controller.source, youtube);
+        expect(controller.query, link);
+        expect(controller.results, isEmpty);
+        expect(controller.isSearching, isFalse);
+        expect(client.lastSource, soundcloud);
+      },
+    );
+
+    for (final permanent in [false, true]) {
+      final action = permanent ? 'download' : 'preview';
+      test('late $action failure marks only its own source missing', () async {
+        const youtube = ExternalSearchSource.youtube;
+        const soundcloud = ExternalSearchSource.soundcloud;
+        final client = _FakeDiscoveryClient()..pendingDownloads = [];
+        final controller = ExternalSearchController(
+          client: client,
+          onPlayTrack: (_) {},
+        );
+        addTearDown(controller.dispose);
+        await controller.search('https://soundcloud.com/artist/track');
+        final item = controller.results.first;
+        final pending = permanent
+            ? controller.downloadResult(item)
+            : controller.playResult(item);
+        await Future<void>.delayed(Duration.zero);
+
+        await controller.search('https://youtu.be/dQw4w9WgXcQ');
+        client.pendingDownloads!.single.result.completeError(
+          const ExternalDiscoveryException(
+            'yt-dlp missing',
+            isMissingBinary: true,
+          ),
+        );
+        await pending;
+
+        expect(controller.source, youtube);
+        expect(controller.toolStatus, ExternalToolStatus.available);
+        expect(controller.results.first.source, youtube);
+        expect(controller.searchError, isNull);
+        controller.setSource(soundcloud);
+        expect(controller.toolStatus, ExternalToolStatus.missing);
+        expect(controller.results, isEmpty);
+      });
+
+      test('cancelled $action cannot overwrite its retry', () async {
+        final root = Directory.systemTemp.createTempSync(
+          'sone_discovery_race_',
+        );
+        addTearDown(() => root.deleteSync(recursive: true));
+        final client = _FakeDiscoveryClient()..pendingDownloads = [];
+        final played = <Track>[];
+        final controller = ExternalSearchController(
+          client: client,
+          onPlayTrack: played.add,
+          previewDirectory: Directory('${root.path}/preview'),
+          downloadsDirectory: Directory('${root.path}/downloads'),
+        );
+        addTearDown(controller.dispose);
+        await controller.search('harbor');
+        final item = controller.results.first;
+        final run = permanent
+            ? controller.downloadResult
+            : controller.playResult;
+        final initial = run(item);
+        await Future<void>.delayed(Duration.zero);
+        controller.cancelItem(item.id);
+        final retry = run(item);
+        await Future<void>.delayed(Duration.zero);
+
+        final [oldAttempt, newAttempt] = client.pendingDownloads!;
+        expect(oldAttempt.isCancelled!(), isTrue);
+        expect(newAttempt.isCancelled!(), isFalse);
+        newAttempt.onProgress!(
+          const ExternalDownloadProgress(
+            phase: ExternalDownloadPhase.downloading,
+            fraction: 0.6,
+          ),
+        );
+        oldAttempt.onProgress!(
+          const ExternalDownloadProgress(
+            phase: ExternalDownloadPhase.downloading,
+            fraction: 0.2,
+          ),
+        );
+        expect(controller.stateFor(item.id).progress, 0.6);
+
+        final retryPath = '${root.path}/retry.m4a';
+        newAttempt.result.complete(retryPath);
+        await retry;
+        oldAttempt.result.complete('${root.path}/old.m4a');
+        await initial;
+
+        if (permanent) {
+          expect(controller.stateFor(item.id).downloadedPath, retryPath);
+        } else {
+          expect(played.single.localPath, retryPath);
+          expect(
+            controller.stateFor(item.id).status,
+            ExternalItemTaskStatus.idle,
+          );
+        }
+      });
+    }
   });
 
   group('SearchView widget', () {
@@ -273,6 +475,7 @@ void main() {
       await tester.pump();
       await tester.pump();
 
+      final l10n = AppLocalizations.of(tester.element(find.byType(SearchView)));
       expect(controller.source, ExternalSearchSource.youtube);
       expect(
         find.byKey(const ValueKey('search-source-soundcloud')),
@@ -283,49 +486,91 @@ void main() {
         find.byKey(const ValueKey('external-search-field')),
         findsOneWidget,
       );
-    });
-
-    testWidgets('shows missing yt-dlp notice and retries availability', (
-      tester,
-    ) async {
-      final client = _FakeDiscoveryClient()..available = false;
-      final controller = ExternalSearchController(
-        client: client,
-        onPlayTrack: (_) {},
-      );
-      addTearDown(controller.dispose);
-
-      await tester.pumpWidget(
-        MaterialApp(
-          localizationsDelegates: const [
-            AppLocalizations.delegate,
-            GlobalMaterialLocalizations.delegate,
-            GlobalWidgetsLocalizations.delegate,
-            GlobalCupertinoLocalizations.delegate,
-          ],
-          supportedLocales: AppLocalizations.supportedLocales,
-          locale: const Locale('ru'),
-          home: Scaffold(
-            body: SearchView(compact: false, controller: controller),
-          ),
-        ),
-      );
-      await tester.pump();
-      await tester.pump();
-
-      expect(find.text('yt-dlp не найден'), findsOneWidget);
-
-      client.available = true;
-      await tester.tap(find.text('Проверить снова'));
-      await tester.pump();
-      await tester.pump();
-
-      expect(find.text('yt-dlp не найден'), findsNothing);
       expect(
-        find.byKey(const ValueKey('external-search-field')),
+        find.text(l10n.searchExternalHint(l10n.searchSourceYoutube)),
         findsOneWidget,
       );
+      expect(
+        find.text(l10n.searchEmptyPromptHint(l10n.searchSourceYoutube)),
+        findsOneWidget,
+      );
+      expect(find.text(l10n.searchMissingToolTitle), findsNothing);
     });
+
+    testWidgets(
+      'only SoundCloud requires yt-dlp and retries the current draft',
+      (tester) async {
+        tester.view.physicalSize = const Size(320, 480);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final client = _FakeDiscoveryClient()
+          ..unavailableSources.add(ExternalSearchSource.soundcloud);
+        final controller = ExternalSearchController(
+          client: client,
+          onPlayTrack: (_) {},
+        );
+        addTearDown(controller.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            localizationsDelegates: const [
+              AppLocalizations.delegate,
+              GlobalMaterialLocalizations.delegate,
+              GlobalWidgetsLocalizations.delegate,
+              GlobalCupertinoLocalizations.delegate,
+            ],
+            supportedLocales: AppLocalizations.supportedLocales,
+            locale: const Locale('ru'),
+            home: Scaffold(
+              body: SearchView(compact: true, controller: controller),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final l10n = AppLocalizations.of(
+          tester.element(find.byType(SearchView)),
+        );
+        final field = find.byKey(const ValueKey('external-search-field'));
+        final youtube = find.byKey(const ValueKey('search-source-youtube'));
+        final soundcloud = find.byKey(
+          const ValueKey('search-source-soundcloud'),
+        );
+        final missingTool = find.text(l10n.searchMissingToolTitle);
+        final checkAgain = find.text(l10n.searchCheckAgain);
+        expect(missingTool, findsNothing);
+
+        await tester.enterText(field, 'harbor');
+        await tester.tap(soundcloud);
+        await tester.pumpAndSettle();
+        expect(missingTool, findsOneWidget);
+        expect(find.text(l10n.searchMissingToolHint), findsOneWidget);
+        expect(checkAgain, findsOneWidget);
+        expect(controller.query, 'harbor');
+        expect(client.lastSource, isNull);
+
+        await tester.tap(youtube);
+        await tester.pumpAndSettle();
+        expect(missingTool, findsNothing);
+        expect(checkAgain, findsNothing);
+        expect(find.text('harbor Track 1'), findsOneWidget);
+        expect(client.lastSource, ExternalSearchSource.youtube);
+
+        await tester.tap(soundcloud);
+        await tester.pumpAndSettle();
+        expect(missingTool, findsOneWidget);
+        expect(find.text('harbor Track 1'), findsNothing);
+        await tester.enterText(field, 'coast');
+        client.unavailableSources.clear();
+        await tester.tap(checkAgain);
+        await tester.pumpAndSettle();
+
+        expect(missingTool, findsNothing);
+        expect(client.lastSource, ExternalSearchSource.soundcloud);
+        expect(controller.query, 'coast');
+        expect(find.text('coast Track 1'), findsOneWidget);
+      },
+    );
 
     testWidgets(
       'searches, switches source, previews, and downloads to library',
@@ -610,7 +855,9 @@ void main() {
 final class _FakeDiscoveryClient implements ExternalDiscoveryClient {
   @override
   bool isSupported = true;
-  bool available = true;
+  final unavailableSources = <ExternalSearchSource>{};
+  final checkedSources = <ExternalSearchSource>[];
+  final availabilityGates = <ExternalSearchSource, Completer<bool>>{};
   Set<ExternalSearchSource> sources = const {
     ExternalSearchSource.youtube,
     ExternalSearchSource.soundcloud,
@@ -621,10 +868,19 @@ final class _FakeDiscoveryClient implements ExternalDiscoveryClient {
   ExternalSearchSource? lastSource;
   Uri? lastProxyUri;
   Uri? lastDownloadProxyUri;
-  Completer<void>? searchGate;
+  Future<void> Function(ExternalSearchSource)? beforeSearch;
+  List<_PendingDownload>? pendingDownloads;
 
   @override
-  Future<bool> checkAvailable({String? customBinaryPath}) async => available;
+  Future<bool> checkAvailable({
+    required ExternalSearchSource source,
+    String? customBinaryPath,
+  }) async {
+    checkedSources.add(source);
+    final gate = availabilityGates[source];
+    if (gate != null) return gate.future;
+    return !unavailableSources.contains(source);
+  }
 
   @override
   Future<List<ExternalTrackResult>> search(
@@ -637,9 +893,8 @@ final class _FakeDiscoveryClient implements ExternalDiscoveryClient {
   }) async {
     lastSource = source;
     lastProxyUri = proxyUri;
-    if (searchGate != null && !searchGate!.isCompleted) {
-      await searchGate!.future;
-    }
+    final onSearch = beforeSearch;
+    if (onSearch != null) await onSearch(source);
     if (isCancelled?.call() ?? false) return const [];
     return [
       ExternalTrackResult(
@@ -673,6 +928,12 @@ final class _FakeDiscoveryClient implements ExternalDiscoveryClient {
   }) async {
     downloadCalls++;
     lastDownloadProxyUri = proxyUri;
+    final pending = pendingDownloads;
+    if (pending != null) {
+      final attempt = _PendingDownload(isCancelled, onProgress);
+      pending.add(attempt);
+      return attempt.result.future;
+    }
     targetDirectory.createSync(recursive: true);
     onProgress?.call(
       const ExternalDownloadProgress(
@@ -689,4 +950,12 @@ final class _FakeDiscoveryClient implements ExternalDiscoveryClient {
 
   @override
   void dispose() {}
+}
+
+final class _PendingDownload {
+  _PendingDownload(this.isCancelled, this.onProgress);
+
+  final bool Function()? isCancelled;
+  final void Function(ExternalDownloadProgress)? onProgress;
+  final result = Completer<String>();
 }

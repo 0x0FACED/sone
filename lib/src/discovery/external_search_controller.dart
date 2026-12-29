@@ -9,8 +9,14 @@ import '../local/local_library.dart';
 import '../network_proxy.dart';
 import 'yt_dlp_discovery.dart';
 
-/// Availability of the external desktop discovery tool (`yt-dlp`).
-enum ExternalToolStatus { checking, available, missing, unsupported }
+/// Availability of the selected discovery source.
+enum ExternalToolStatus {
+  checking,
+  available,
+  missing,
+  unavailable,
+  unsupported,
+}
 
 /// Per-item download or preview state in [ExternalSearchController].
 enum ExternalItemTaskStatus {
@@ -38,8 +44,8 @@ final class ExternalItemTaskState {
   final String? error;
 }
 
-/// Application controller for desktop `yt-dlp` search, temporary preview
-/// playback, and permanent library import.
+/// Application controller for online search, temporary preview playback, and
+/// permanent library import.
 final class ExternalSearchController extends ChangeNotifier {
   ExternalSearchController({
     required ExternalDiscoveryClient client,
@@ -61,12 +67,10 @@ final class ExternalSearchController extends ChangeNotifier {
       _source = supported.first;
     }
     _proxyPrefs?.addListener(_onProxyChanged);
-    if (!_client.isSupported) {
-      _toolStatus = ExternalToolStatus.unsupported;
-    } else {
+    if (isSupported) {
       unawaited(_sweepStalePreviewFiles());
       unawaited(_sweepStalePartialDownloads());
-      unawaited(checkAvailability());
+      unawaited(_checkSource(_source));
     }
   }
 
@@ -80,29 +84,35 @@ final class ExternalSearchController extends ChangeNotifier {
   final Directory? _previewDirectory;
   final Directory? _downloadsDirectory;
 
-  ExternalToolStatus _toolStatus = ExternalToolStatus.checking;
+  final _availability = <ExternalSearchSource, ExternalToolStatus>{};
+  final _availabilityChecks = <ExternalSearchSource, Future<void>>{};
   ExternalSearchSource _source = ExternalSearchSource.youtube;
   String _query = '';
   bool _searching = false;
+  bool _hasSearched = false;
   String? _searchError;
   List<ExternalTrackResult> _results = const [];
 
   final _itemStates = <String, ExternalItemTaskState>{};
   final _previewPaths = <String, String>{};
   final _previewOrder = <String>[];
-  final _downloadCancelled = <String, bool>{};
+  final _downloadAttempts = <String, Object>{};
 
   int _searchGen = 0;
   int _previewGen = 0;
   String? _activePreviewId;
+  ExternalItemTaskState? _previewTask;
   bool _disposed = false;
 
-  bool get isSupported => _client.isSupported;
+  bool get isSupported => _client.isSupported && supportedSources.isNotEmpty;
   Set<ExternalSearchSource> get supportedSources => _client.supportedSources;
-  ExternalToolStatus get toolStatus => _toolStatus;
+  ExternalToolStatus get toolStatus => isSupported
+      ? _availability[_source] ?? ExternalToolStatus.checking
+      : ExternalToolStatus.unsupported;
   ExternalSearchSource get source => _source;
   String get query => _query;
   bool get isSearching => _searching;
+  bool get hasSearched => _hasSearched;
   String? get searchError => _searchError;
   List<ExternalTrackResult> get results => _results;
   NetworkProxyPrefs get proxyPrefs =>
@@ -114,224 +124,320 @@ final class ExternalSearchController extends ChangeNotifier {
   }
 
   ExternalItemTaskState stateFor(String id) =>
-      _itemStates[id] ?? const ExternalItemTaskState();
+      _itemStates[id] ?? previewStateFor(id) ?? const ExternalItemTaskState();
 
-  Future<void> checkAvailability() async {
-    if (_disposed) return;
-    if (!_client.isSupported) {
-      _toolStatus = ExternalToolStatus.unsupported;
-      notifyListeners();
-      return;
+  ExternalItemTaskState? previewStateFor(String id) =>
+      _activePreviewId == id ? _previewTask : null;
+
+  Future<void> checkAvailability({String? query}) async {
+    if (_disposed || !isSupported) return;
+    final source = _source;
+    final gen = _searchGen;
+    final retry =
+        toolStatus == ExternalToolStatus.missing ||
+        toolStatus == ExternalToolStatus.unavailable;
+    await _checkSource(source, recheck: true);
+    if (!_disposed &&
+        gen == _searchGen &&
+        retry &&
+        toolStatus == ExternalToolStatus.available) {
+      await _search(query ?? _query, selectedSource: source);
     }
-    _toolStatus = ExternalToolStatus.checking;
-    notifyListeners();
-    final available = await _client.checkAvailable();
-    if (_disposed) return;
-    _toolStatus = available
-        ? ExternalToolStatus.available
-        : ExternalToolStatus.missing;
-    notifyListeners();
   }
 
-  void setSource(ExternalSearchSource next) {
+  Future<void> _checkSource(
+    ExternalSearchSource source, {
+    bool recheck = false,
+  }) {
+    final previous = _availabilityChecks[source];
+    if (previous != null &&
+        (!recheck || _availability[source] == ExternalToolStatus.checking)) {
+      return previous;
+    }
+    late final Future<void> check;
+    void finish(ExternalToolStatus status) {
+      if (_disposed || !identical(_availabilityChecks[source], check)) return;
+      _availability[source] = status;
+      if (_source == source) notifyListeners();
+    }
+
+    check = Future<bool>.sync(() => _client.checkAvailable(source: source))
+        .then<void>(
+          (available) => finish(
+            available
+                ? ExternalToolStatus.available
+                : source == ExternalSearchSource.soundcloud
+                ? ExternalToolStatus.missing
+                : ExternalToolStatus.unavailable,
+          ),
+          onError: (Object _, StackTrace _) =>
+              finish(ExternalToolStatus.unavailable),
+        );
+    _availabilityChecks[source] = check;
+    _availability[source] = ExternalToolStatus.checking;
+    if (_source == source) notifyListeners();
+    return check;
+  }
+
+  bool _markToolMissing(ExternalSearchSource source, Future<void>? lastCheck) {
+    if (source != ExternalSearchSource.soundcloud ||
+        !identical(_availabilityChecks[source], lastCheck)) {
+      return false;
+    }
+    _availabilityChecks.remove(source);
+    _availability[source] = ExternalToolStatus.missing;
+    if (_source == source) {
+      _searchGen++;
+      _searching = false;
+      _searchError = null;
+      _results = const [];
+    }
+    return true;
+  }
+
+  void setSource(ExternalSearchSource next, {String? query}) {
     if (_disposed || next == _source || !supportedSources.contains(next)) {
       return;
     }
-    _source = next;
-    notifyListeners();
-    if (_query.trim().isNotEmpty) {
-      unawaited(search(_query));
-    }
+    unawaited(_search(query ?? _query, selectedSource: next));
   }
 
   void clearSearch() {
+    if (_disposed) return;
     _searchGen++;
     _query = '';
     _searching = false;
+    _hasSearched = false;
     _searchError = null;
     _results = const [];
     notifyListeners();
   }
 
-  Future<void> search(String rawQuery) async {
-    if (_disposed || !_client.isSupported) return;
+  Future<void> search(String rawQuery) => _search(rawQuery);
+
+  Future<void> _search(
+    String rawQuery, {
+    ExternalSearchSource? selectedSource,
+  }) async {
+    if (_disposed || !isSupported) return;
     final trimmed = rawQuery.trim();
+    final linkSource = ExternalSearchSource.fromUrl(trimmed);
+    final source =
+        selectedSource ??
+        (linkSource != null && supportedSources.contains(linkSource)
+            ? linkSource
+            : _source);
     _query = rawQuery;
     final gen = ++_searchGen;
+    bool cancelled() => _disposed || gen != _searchGen;
 
-    if (trimmed.isEmpty) {
-      _searching = false;
-      _searchError = null;
+    if (_source != source) {
+      _source = source;
       _results = const [];
+      _hasSearched = false;
+    }
+    _searchError = null;
+
+    // Keep an entered link intact when changing tabs, but don't search for it
+    // on the wrong source. Submitting the link explicitly selects its tab.
+    if (trimmed.isEmpty ||
+        (linkSource != null &&
+            linkSource != source &&
+            supportedSources.contains(linkSource))) {
+      _searching = false;
+      _hasSearched = false;
+      _results = const [];
+      if (!_availability.containsKey(source)) {
+        unawaited(_checkSource(source));
+      } else {
+        notifyListeners();
+      }
+      return;
+    }
+
+    _searching =
+        toolStatus == ExternalToolStatus.checking ||
+        toolStatus == ExternalToolStatus.available;
+    notifyListeners();
+    if (!_searching || cancelled()) return;
+    if (toolStatus == ExternalToolStatus.checking) {
+      await _checkSource(source);
+      if (cancelled()) return;
+    }
+    if (toolStatus != ExternalToolStatus.available) {
+      _searching = false;
       notifyListeners();
       return;
     }
 
-    _searching = true;
-    _searchError = null;
-    notifyListeners();
-
+    _hasSearched = true;
+    final lastCheck = _availabilityChecks[source];
     try {
       final found = await _client.search(
         trimmed,
-        source: _source,
+        source: source,
         proxyUri: _proxyPrefs?.value.activeUri,
-        isCancelled: () => _disposed || gen != _searchGen,
+        isCancelled: cancelled,
       );
-      if (_disposed || gen != _searchGen) return;
-      _toolStatus = ExternalToolStatus.available;
+      if (cancelled()) return;
       _results = found;
-      _searching = false;
-      notifyListeners();
     } on ExternalDiscoveryException catch (failure) {
-      if (_disposed || gen != _searchGen) return;
-      _searching = false;
-      if (failure.isMissingBinary) {
-        _toolStatus = ExternalToolStatus.missing;
-      } else {
-        _searchError = failure.message;
+      if (cancelled()) return;
+      _results = const [];
+      if (failure.isMissingBinary && _markToolMissing(source, lastCheck)) {
+        notifyListeners();
+        return;
       }
-      notifyListeners();
+      _searchError = failure.message;
     } catch (_) {
-      if (_disposed || gen != _searchGen) return;
-      _searching = false;
+      if (cancelled()) return;
+      _results = const [];
       _searchError = 'Search failed.';
-      notifyListeners();
     }
+    _searching = false;
+    notifyListeners();
   }
 
   Future<void> playResult(ExternalTrackResult item) async {
-    if (_disposed || !_client.isSupported) return;
-
-    final existing = _itemStates[item.id];
-    final permanentPath = existing?.downloadedPath;
-    if (permanentPath != null && await File(permanentPath).exists()) {
-      _playLocal(item, permanentPath, permanent: true);
-      return;
-    }
-
-    final cachedPreview = _previewPaths[item.id];
-    if (cachedPreview != null && await File(cachedPreview).exists()) {
-      _touchPreviewOrder(item.id);
-      _playLocal(item, cachedPreview, permanent: false);
-      return;
-    }
-
-    final prevPreview = _activePreviewId;
-    if (prevPreview != null &&
-        prevPreview != item.id &&
-        _itemStates[prevPreview]?.status ==
-            ExternalItemTaskStatus.preparingPreview) {
-      _itemStates.remove(prevPreview);
-    }
-
+    if (_disposed || !isSupported) return;
+    final id = item.id;
+    final lastCheck = _availabilityChecks[item.source];
     final gen = ++_previewGen;
-    _activePreviewId = item.id;
-    _itemStates[item.id] = const ExternalItemTaskState(
+    bool cancelled() => _disposed || gen != _previewGen;
+
+    void play(String path, {required bool permanent}) {
+      _activePreviewId = null;
+      _previewTask = null;
+      notifyListeners();
+      if (!cancelled()) _playLocal(item, path, permanent: permanent);
+    }
+
+    void fail(String error, {bool missing = false}) {
+      _activePreviewId = null;
+      _previewTask = null;
+      if (!(missing && _markToolMissing(item.source, lastCheck)) &&
+          !_downloadAttempts.containsKey(id) &&
+          _itemStates[id]?.downloadedPath == null) {
+        _itemStates[id] = ExternalItemTaskState(
+          status: ExternalItemTaskStatus.failed,
+          error: error,
+        );
+      }
+      notifyListeners();
+    }
+
+    _activePreviewId = id;
+    _previewTask = const ExternalItemTaskState(
       status: ExternalItemTaskStatus.preparingPreview,
       phase: ExternalDownloadPhase.resolving,
     );
+    if (_itemStates[id]?.status == ExternalItemTaskStatus.failed) {
+      _itemStates.remove(id);
+    }
     notifyListeners();
+    if (cancelled()) return;
 
     try {
-      final dir = _resolvePreviewDir();
+      final existing = _itemStates[id];
+      final permanentPath = existing?.downloadedPath;
+      if (permanentPath != null) {
+        final exists = await File(permanentPath).exists();
+        if (cancelled()) return;
+        if (exists) {
+          play(permanentPath, permanent: true);
+          return;
+        }
+        if (identical(_itemStates[id], existing)) _itemStates.remove(id);
+      }
+
+      final cachedPreview = _previewPaths[id];
+      if (cachedPreview != null) {
+        final exists = await File(cachedPreview).exists();
+        if (cancelled()) return;
+        if (exists) {
+          _touchPreviewOrder(id);
+          play(cachedPreview, permanent: false);
+          return;
+        }
+      }
+
       final path = await _client.downloadToDirectory(
         item,
-        targetDirectory: dir,
+        targetDirectory: _resolvePreviewDir(),
         savePermanent: false,
         proxyUri: _proxyPrefs?.value.activeUri,
         onProgress: (progress) {
-          if (_disposed || gen != _previewGen) return;
-          if (_itemStates[item.id]?.status !=
-              ExternalItemTaskStatus.preparingPreview) {
-            return;
-          }
-          _itemStates[item.id] = ExternalItemTaskState(
+          if (cancelled()) return;
+          _previewTask = ExternalItemTaskState(
             status: ExternalItemTaskStatus.preparingPreview,
             progress: progress.fraction,
             phase: progress.phase,
           );
           notifyListeners();
         },
-        isCancelled: () => _disposed || gen != _previewGen,
+        isCancelled: cancelled,
       );
-      if (_disposed || gen != _previewGen) return;
+      if (cancelled()) return;
 
-      _previewPaths[item.id] = path;
-      _touchPreviewOrder(item.id);
+      _previewPaths[id] = path;
+      _touchPreviewOrder(id);
       await _pruneOldPreviews();
-      if (_disposed || gen != _previewGen) return;
-
-      if (_itemStates[item.id]?.status ==
-          ExternalItemTaskStatus.preparingPreview) {
-        _itemStates.remove(item.id);
-      }
-      _activePreviewId = null;
-      notifyListeners();
-      _playLocal(item, path, permanent: false);
+      if (cancelled()) return;
+      play(path, permanent: false);
     } on ExternalDiscoveryException catch (failure) {
-      if (_disposed || gen != _previewGen) return;
-      _activePreviewId = null;
-      if (failure.isMissingBinary) {
-        _toolStatus = ExternalToolStatus.missing;
-        _itemStates.remove(item.id);
-      } else {
-        _itemStates[item.id] = ExternalItemTaskState(
-          status: ExternalItemTaskStatus.failed,
-          error: failure.message,
-        );
-      }
-      notifyListeners();
+      if (cancelled()) return;
+      fail(failure.message, missing: failure.isMissingBinary);
     } catch (_) {
-      if (_disposed || gen != _previewGen) return;
-      _activePreviewId = null;
-      _itemStates[item.id] = const ExternalItemTaskState(
-        status: ExternalItemTaskStatus.failed,
-        error: 'Preview failed.',
-      );
-      notifyListeners();
+      if (cancelled()) return;
+      fail('Preview failed.');
     }
   }
 
   Future<void> downloadResult(ExternalTrackResult item) async {
-    if (_disposed || !_client.isSupported) return;
-    final current = _itemStates[item.id];
-    if (current?.status == ExternalItemTaskStatus.downloading) return;
-    if (current?.status == ExternalItemTaskStatus.downloaded &&
-        current?.downloadedPath != null &&
-        await File(current!.downloadedPath!).exists()) {
-      return;
-    }
-
-    _downloadCancelled[item.id] = false;
-    _itemStates[item.id] = const ExternalItemTaskState(
-      status: ExternalItemTaskStatus.downloading,
-      phase: ExternalDownloadPhase.resolving,
-    );
-    notifyListeners();
+    if (_disposed || !isSupported) return;
+    final id = item.id;
+    if (_downloadAttempts.containsKey(id)) return;
+    final lastCheck = _availabilityChecks[item.source];
+    final attempt = Object();
+    _downloadAttempts[id] = attempt;
+    bool cancelled() => _disposed || !identical(_downloadAttempts[id], attempt);
 
     try {
+      final existingPath = _itemStates[id]?.downloadedPath;
+      if (existingPath != null) {
+        final exists = await File(existingPath).exists();
+        if (cancelled() || exists) return;
+      }
+
+      _itemStates[id] = const ExternalItemTaskState(
+        status: ExternalItemTaskStatus.downloading,
+        phase: ExternalDownloadPhase.resolving,
+      );
+      notifyListeners();
+      if (cancelled()) return;
+
       final dir = await _resolveDownloadsDir();
+      if (cancelled()) return;
       final path = await _client.downloadToDirectory(
         item,
         targetDirectory: dir,
         savePermanent: true,
         proxyUri: _proxyPrefs?.value.activeUri,
         onProgress: (progress) {
-          if (_disposed || (_downloadCancelled[item.id] ?? false)) return;
-          _itemStates[item.id] = ExternalItemTaskState(
+          if (cancelled()) return;
+          _itemStates[id] = ExternalItemTaskState(
             status: ExternalItemTaskStatus.downloading,
             progress: progress.fraction,
             phase: progress.phase,
           );
           notifyListeners();
         },
-        isCancelled: () => _disposed || (_downloadCancelled[item.id] ?? false),
+        isCancelled: cancelled,
       );
-      if (_disposed || (_downloadCancelled[item.id] ?? false)) return;
+      if (cancelled()) return;
 
       final local = _localLibrary;
-      String indexedPath = path;
+      var indexedPath = path;
       if (local != null) {
         final imported = await local.importExternalTrack(
           path,
@@ -341,58 +447,56 @@ final class ExternalSearchController extends ChangeNotifier {
           fallbackArtist: item.artist,
           fallbackDuration: item.duration,
         );
-        if (imported?.localPath != null) {
-          indexedPath = imported!.localPath!;
-        }
+        if (cancelled()) return;
+        indexedPath = imported?.localPath ?? path;
       }
-      if (_disposed) return;
 
-      _downloadCancelled.remove(item.id);
-      _itemStates[item.id] = ExternalItemTaskState(
+      _itemStates[id] = ExternalItemTaskState(
         status: ExternalItemTaskStatus.downloaded,
         downloadedPath: indexedPath,
       );
-      notifyListeners();
     } on ExternalDiscoveryException catch (failure) {
-      if (_disposed) return;
-      final wasCancelled = _downloadCancelled.remove(item.id) ?? false;
-      if (wasCancelled) {
-        _itemStates.remove(item.id);
-      } else if (failure.isMissingBinary) {
-        _toolStatus = ExternalToolStatus.missing;
-        _itemStates.remove(item.id);
+      if (cancelled()) return;
+      if (failure.isMissingBinary && _markToolMissing(item.source, lastCheck)) {
+        _itemStates.remove(id);
       } else {
-        _itemStates[item.id] = ExternalItemTaskState(
+        _itemStates[id] = ExternalItemTaskState(
           status: ExternalItemTaskStatus.failed,
           error: failure.message,
         );
       }
-      notifyListeners();
     } catch (_) {
-      if (_disposed) return;
-      _downloadCancelled.remove(item.id);
-      _itemStates[item.id] = const ExternalItemTaskState(
+      if (cancelled()) return;
+      _itemStates[id] = const ExternalItemTaskState(
         status: ExternalItemTaskStatus.failed,
         error: 'Download failed.',
       );
-      notifyListeners();
+    } finally {
+      if (!cancelled()) {
+        _downloadAttempts.remove(id);
+        notifyListeners();
+      }
     }
   }
 
   void cancelItem(String id) {
-    final current = _itemStates[id];
-    if (current == null) return;
-    if (current.status == ExternalItemTaskStatus.preparingPreview &&
-        _activePreviewId == id) {
-      _previewGen++;
-      _activePreviewId = null;
-      _itemStates.remove(id);
+    if (_disposed) return;
+    if (_downloadAttempts.remove(id) != null) {
+      if (_itemStates[id]?.status == ExternalItemTaskStatus.downloading) {
+        _itemStates.remove(id);
+      }
       notifyListeners();
-    } else if (current.status == ExternalItemTaskStatus.downloading) {
-      _downloadCancelled[id] = true;
-      _itemStates.remove(id);
-      notifyListeners();
+    } else {
+      cancelPreview(id);
     }
+  }
+
+  void cancelPreview(String id) {
+    if (_disposed || _activePreviewId != id) return;
+    _previewGen++;
+    _activePreviewId = null;
+    _previewTask = null;
+    notifyListeners();
   }
 
   void _playLocal(
@@ -521,9 +625,8 @@ final class ExternalSearchController extends ChangeNotifier {
     _proxyPrefs?.removeListener(_onProxyChanged);
     _searchGen++;
     _previewGen++;
-    for (final id in _downloadCancelled.keys.toList(growable: false)) {
-      _downloadCancelled[id] = true;
-    }
+    _downloadAttempts.clear();
+    _availabilityChecks.clear();
     _client.dispose();
     for (final path in _previewPaths.values) {
       try {

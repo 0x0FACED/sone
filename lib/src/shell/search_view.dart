@@ -7,8 +7,7 @@ import 'components.dart';
 import 'design.dart';
 import 'lyrics_view.dart' show SoneSegmentedTabs;
 
-/// Desktop discovery surface backed by `yt-dlp` search, temporary preview
-/// playback, and explicit library downloads.
+/// Online discovery, temporary preview playback, and explicit library downloads.
 final class SearchView extends StatefulWidget {
   const SearchView({
     required this.compact,
@@ -76,38 +75,14 @@ final class _SearchViewState extends State<SearchView> {
         compact: widget.compact,
         title: l10n.search,
         icon: Icons.desktop_windows_outlined,
-        headline: l10n.searchDesktopOnlyTitle,
-        body: l10n.searchDesktopOnlyHint,
+        headline: l10n.searchUnavailableTitle,
+        body: l10n.searchUnavailableHint,
       );
     }
 
     return ListenableBuilder(
       listenable: controller,
       builder: (context, _) {
-        final status = controller.toolStatus;
-        if (status == ExternalToolStatus.unsupported) {
-          return _SearchNotice(
-            pad: pad,
-            compact: widget.compact,
-            title: l10n.search,
-            icon: Icons.desktop_windows_outlined,
-            headline: l10n.searchDesktopOnlyTitle,
-            body: l10n.searchDesktopOnlyHint,
-          );
-        }
-        if (status == ExternalToolStatus.missing) {
-          return _SearchNotice(
-            pad: pad,
-            compact: widget.compact,
-            title: l10n.search,
-            icon: Icons.terminal_rounded,
-            headline: l10n.searchMissingToolTitle,
-            body: l10n.searchMissingToolHint,
-            actionLabel: l10n.searchCheckAgain,
-            onAction: controller.checkAvailability,
-          );
-        }
-
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -181,7 +156,13 @@ final class _SearchViewState extends State<SearchView> {
                                     ),
                                 ],
                                 selected: controller.source,
-                                onSelect: controller.setSource,
+                                onSelect: (source) {
+                                  _focusNode.unfocus();
+                                  controller.setSource(
+                                    source,
+                                    query: _textController.text,
+                                  );
+                                },
                               ),
                             ),
                         ],
@@ -196,12 +177,14 @@ final class _SearchViewState extends State<SearchView> {
                           key: const ValueKey('external-search-field'),
                           controller: _textController,
                           focusNode: _focusNode,
-                          hint: l10n.searchExternalHint,
+                          hint: l10n.searchExternalHint(
+                            _sourceLabel(l10n, controller.source),
+                          ),
                           label: l10n.search,
                           clearLabel: l10n.clearSearch,
                           onChanged: (value) {
                             if (value.trim().isEmpty &&
-                                controller.results.isNotEmpty) {
+                                controller.query.isNotEmpty) {
                               controller.clearSearch();
                             }
                           },
@@ -246,7 +229,28 @@ final class _SearchViewState extends State<SearchView> {
     ExternalSearchController controller,
     double pad,
   ) {
-    if (controller.isSearching && controller.results.isEmpty) {
+    final status = controller.toolStatus;
+    if (status == ExternalToolStatus.missing ||
+        status == ExternalToolStatus.unavailable) {
+      final missingTool = status == ExternalToolStatus.missing;
+      return _CenteredInfo(
+        icon: missingTool ? Icons.terminal_rounded : Icons.cloud_off_rounded,
+        headline: missingTool
+            ? l10n.searchMissingToolTitle
+            : l10n.searchUnavailableTitle,
+        body: missingTool
+            ? l10n.searchMissingToolHint
+            : l10n.searchAvailabilityFailed,
+        actionLabel: l10n.searchCheckAgain,
+        onAction: () {
+          _focusNode.unfocus();
+          controller.checkAvailability(query: _textController.text);
+        },
+      );
+    }
+
+    final checking = status == ExternalToolStatus.checking;
+    if (checking || (controller.isSearching && controller.results.isEmpty)) {
       return Center(
         child: Padding(
           padding: EdgeInsets.all(pad),
@@ -259,7 +263,12 @@ final class _SearchViewState extends State<SearchView> {
                 height: 24,
                 child: CircularProgressIndicator(strokeWidth: 2.2),
               ),
-              Text(l10n.searchSearching, style: SoneType.metadata),
+              Text(
+                checking
+                    ? l10n.searchCheckingAvailability
+                    : l10n.searchSearching,
+                style: SoneType.metadata,
+              ),
             ],
           ),
         ),
@@ -281,7 +290,7 @@ final class _SearchViewState extends State<SearchView> {
     }
 
     if (controller.results.isEmpty) {
-      if (controller.query.trim().isNotEmpty && !controller.isSearching) {
+      if (controller.hasSearched) {
         return _CenteredInfo(
           icon: Icons.search_off_rounded,
           headline: l10n.searchNoResults,
@@ -291,7 +300,7 @@ final class _SearchViewState extends State<SearchView> {
       return _CenteredInfo(
         icon: Icons.travel_explore_rounded,
         headline: l10n.searchEmptyPromptTitle,
-        body: l10n.searchEmptyPromptHint,
+        body: l10n.searchEmptyPromptHint(_sourceLabel(l10n, controller.source)),
       );
     }
 
@@ -308,16 +317,18 @@ final class _SearchViewState extends State<SearchView> {
           key: ValueKey('external-result-${item.id}'),
           item: item,
           task: task,
+          preview: controller.previewStateFor(item.id),
           active: isPlayingThis,
           onPlay: () {
-            if (task.status == ExternalItemTaskStatus.preparingPreview) {
-              controller.cancelItem(item.id);
+            if (controller.previewStateFor(item.id) != null) {
+              controller.cancelPreview(item.id);
             } else {
               controller.playResult(item);
             }
           },
           onDownload: () {
-            if (task.status == ExternalItemTaskStatus.downloading) {
+            if (controller.stateFor(item.id).status ==
+                ExternalItemTaskStatus.downloading) {
               controller.cancelItem(item.id);
             } else {
               controller.downloadResult(item);
@@ -329,10 +340,17 @@ final class _SearchViewState extends State<SearchView> {
   }
 }
 
+String _sourceLabel(AppLocalizations l10n, ExternalSearchSource source) =>
+    switch (source) {
+      ExternalSearchSource.youtube => l10n.searchSourceYoutube,
+      ExternalSearchSource.soundcloud => l10n.searchSourceSoundcloud,
+    };
+
 final class _ExternalResultRow extends StatefulWidget {
   const _ExternalResultRow({
     required this.item,
     required this.task,
+    required this.preview,
     required this.active,
     required this.onPlay,
     required this.onDownload,
@@ -341,6 +359,7 @@ final class _ExternalResultRow extends StatefulWidget {
 
   final ExternalTrackResult item;
   final ExternalItemTaskState task;
+  final ExternalItemTaskState? preview;
   final bool active;
   final VoidCallback onPlay;
   final VoidCallback onDownload;
@@ -358,14 +377,12 @@ final class _ExternalResultRowState extends State<_ExternalResultRow> {
     final accent = SonePalette.of(context);
     final item = widget.item;
     final task = widget.task;
-    final isPreviewLoading =
-        task.status == ExternalItemTaskStatus.preparingPreview;
+    final preview = widget.preview;
+    final isPreviewLoading = preview != null;
     final isDownloading = task.status == ExternalItemTaskStatus.downloading;
     final isDownloaded = task.status == ExternalItemTaskStatus.downloaded;
     final isFailed = task.status == ExternalItemTaskStatus.failed;
-    final sourceLabel = item.source == ExternalSearchSource.soundcloud
-        ? l10n.searchSourceSoundcloud
-        : l10n.searchSourceYoutube;
+    final sourceLabel = _sourceLabel(l10n, item.source);
 
     return MouseRegion(
       onEnter: (_) => setState(() => _hovered = true),
@@ -388,7 +405,7 @@ final class _ExternalResultRowState extends State<_ExternalResultRow> {
                   url: item.thumbnailUrl,
                   hovered: _hovered,
                   loading: isPreviewLoading,
-                  progress: isPreviewLoading ? task.progress : null,
+                  progress: preview?.progress,
                   active: widget.active,
                 ),
                 Expanded(
@@ -586,8 +603,6 @@ final class _SearchNotice extends StatelessWidget {
     required this.icon,
     required this.headline,
     required this.body,
-    this.actionLabel,
-    this.onAction,
   });
 
   final double pad;
@@ -596,8 +611,6 @@ final class _SearchNotice extends StatelessWidget {
   final IconData icon;
   final String headline;
   final String body;
-  final String? actionLabel;
-  final VoidCallback? onAction;
 
   @override
   Widget build(BuildContext context) {
@@ -618,13 +631,7 @@ final class _SearchNotice extends StatelessWidget {
         ),
         const Divider(height: 1),
         Expanded(
-          child: _CenteredInfo(
-            icon: icon,
-            headline: headline,
-            body: body,
-            actionLabel: actionLabel,
-            onAction: onAction,
-          ),
+          child: _CenteredInfo(icon: icon, headline: headline, body: body),
         ),
       ],
     );
@@ -656,7 +663,7 @@ final class _CenteredInfo extends StatelessWidget {
     final hasSecondary =
         secondaryActionLabel != null && onSecondaryAction != null;
     return Center(
-      child: Padding(
+      child: SingleChildScrollView(
         padding: const EdgeInsets.all(SoneSpace.xl),
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 420),

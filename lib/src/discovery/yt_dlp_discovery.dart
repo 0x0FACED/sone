@@ -4,12 +4,31 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
+import '../local/audio_metadata.dart' show isSupportedAudioPath;
 import '../network_proxy.dart';
 
-/// Supported external discovery sources backed by `yt-dlp`.
-enum ExternalSearchSource { youtube, soundcloud }
+enum ExternalSearchSource {
+  youtube,
+  soundcloud;
 
-/// Progress phases reported while fetching audio via `yt-dlp`.
+  static ExternalSearchSource? fromUrl(String query) {
+    final uri = Uri.tryParse(query.trim());
+    if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
+      return null;
+    }
+    final host = uri.host;
+    bool matches(String domain) => host == domain || host.endsWith('.$domain');
+    if (matches('youtube.com') ||
+        matches('youtu.be') ||
+        matches('youtube-nocookie.com')) {
+      return youtube;
+    }
+    if (matches('soundcloud.com')) return soundcloud;
+    return null;
+  }
+}
+
+/// Progress phases reported while fetching audio.
 enum ExternalDownloadPhase { resolving, downloading, converting }
 
 /// One search or URL lookup result returned by [ExternalDiscoveryClient].
@@ -70,10 +89,14 @@ final class ExternalDiscoveryException implements Exception {
   const ExternalDiscoveryException(
     this.message, {
     this.isMissingBinary = false,
+    this.canFallback = false,
   });
 
   final String message;
   final bool isMissingBinary;
+
+  /// Only extractor/transport failures qualify, never input, disk or cancellation errors.
+  final bool canFallback;
 
   @override
   String toString() => message;
@@ -85,7 +108,10 @@ abstract interface class ExternalDiscoveryClient {
 
   Set<ExternalSearchSource> get supportedSources;
 
-  Future<bool> checkAvailable({String? customBinaryPath});
+  Future<bool> checkAvailable({
+    required ExternalSearchSource source,
+    String? customBinaryPath,
+  });
 
   Future<List<ExternalTrackResult>> search(
     String query, {
@@ -133,16 +159,26 @@ final class YtDlpDiscoveryClient implements ExternalDiscoveryClient {
     ExternalSearchSource.soundcloud,
   };
 
-  Map<String, String> get _env => _environment ?? Platform.environment;
-
   @override
-  Future<bool> checkAvailable({String? customBinaryPath}) async {
+  Future<bool> checkAvailable({
+    required ExternalSearchSource source,
+    String? customBinaryPath,
+  }) async {
     if (_disposed || !isSupported) return false;
-    return (await _resolveBinary('yt-dlp', customPath: customBinaryPath)) !=
+    return (await _resolveBinary(
+          'yt-dlp',
+          customPath: customBinaryPath,
+          environment: _environment,
+        )) !=
         null;
   }
 
-  Future<String?> _resolveBinary(String name, {String? customPath}) async {
+  static Future<String?> _resolveBinary(
+    String name, {
+    String? customPath,
+    Map<String, String>? environment,
+  }) async {
+    final env = environment ?? Platform.environment;
     if (customPath != null && customPath.trim().isNotEmpty) {
       final candidate = File(customPath.trim());
       if (await candidate.exists()) return candidate.path;
@@ -150,7 +186,7 @@ final class YtDlpDiscoveryClient implements ExternalDiscoveryClient {
 
     final sep = Platform.pathSeparator;
     final exe = Platform.isWindows ? '$name.exe' : name;
-    final pathEnv = _env['PATH'] ?? '';
+    final pathEnv = env['PATH'] ?? '';
     final pathSep = Platform.isWindows ? ';' : ':';
     for (final dir in pathEnv.split(pathSep)) {
       if (dir.isEmpty) continue;
@@ -158,7 +194,7 @@ final class YtDlpDiscoveryClient implements ExternalDiscoveryClient {
       if (await file.exists()) return file.path;
     }
 
-    final home = _env['HOME'] ?? _env['USERPROFILE'];
+    final home = env['HOME'] ?? env['USERPROFILE'];
     final fallbacks = <String>[
       if (home != null && home.isNotEmpty) ...[
         '$home/.local/bin/$exe',
@@ -246,7 +282,7 @@ final class YtDlpDiscoveryClient implements ExternalDiscoveryClient {
 
       results.add(
         ExternalTrackResult(
-          id: id.isNotEmpty ? '$source:$id' : webpageUrl,
+          id: id.isNotEmpty ? '${source.name}:$id' : webpageUrl,
           title: parsed.title,
           artist: parsed.artist,
           duration: duration,
@@ -421,7 +457,9 @@ final class YtDlpDiscoveryClient implements ExternalDiscoveryClient {
     '20',
     if (proxyUri != null) ...['--proxy', proxyUri.toString()],
     '-f',
-    'bestaudio[ext=m4a]/bestaudio[acodec=opus]/bestaudio/best',
+    ffmpegPath == null
+        ? 'bestaudio[ext=m4a]/bestaudio[ext=opus]/bestaudio[ext=webm]/bestaudio[ext=ogg]/bestaudio[ext=mp3]/bestaudio[ext=aac]'
+        : 'bestaudio[ext=m4a]/bestaudio[acodec=opus]/bestaudio/best',
     if (ffmpegPath != null) ...[
       '--ffmpeg-location',
       ffmpegPath,
@@ -463,7 +501,11 @@ final class YtDlpDiscoveryClient implements ExternalDiscoveryClient {
   }) async {
     final trimmed = query.trim();
     if (_disposed || !isSupported || trimmed.isEmpty) return const [];
-    final binary = await _resolveBinary('yt-dlp', customPath: customBinaryPath);
+    final binary = await _resolveBinary(
+      'yt-dlp',
+      customPath: customBinaryPath,
+      environment: _environment,
+    );
     if (binary == null) {
       throw const ExternalDiscoveryException(
         'yt-dlp is not installed.',
@@ -537,7 +579,11 @@ final class YtDlpDiscoveryClient implements ExternalDiscoveryClient {
     if (_disposed || !isSupported) {
       throw const ExternalDiscoveryException('External download unavailable.');
     }
-    final binary = await _resolveBinary('yt-dlp', customPath: customBinaryPath);
+    final binary = await _resolveBinary(
+      'yt-dlp',
+      customPath: customBinaryPath,
+      environment: _environment,
+    );
     if (binary == null) {
       throw const ExternalDiscoveryException(
         'yt-dlp is not installed.',
@@ -555,99 +601,157 @@ final class YtDlpDiscoveryClient implements ExternalDiscoveryClient {
       const ExternalDownloadProgress(phase: ExternalDownloadPhase.resolving),
     );
 
-    final ffmpegPath = await _resolveBinary('ffmpeg');
-
-    final baseName = savePermanent
-        ? _sanitizeFilename(
-            item.artist.isNotEmpty
-                ? '${item.artist} - ${item.title}'
-                : item.title,
-          )
-        : _sanitizeFilename(item.id);
-    final uniqueBase = savePermanent
-        ? await _uniqueBaseName(targetDirectory, baseName)
-        : baseName;
-    final outputTemplate =
-        '${targetDirectory.path}${Platform.pathSeparator}$uniqueBase.%(ext)s';
-
-    final args = buildDownloadArgs(
-      item,
-      outputTemplate: outputTemplate,
-      savePermanent: savePermanent,
-      ffmpegPath: ffmpegPath,
-      proxyUri: proxyUri,
+    final ffmpegPath = await _resolveBinary(
+      'ffmpeg',
+      environment: _environment,
     );
 
-    final process = await _startYtDlp(binary, args);
-
-    String? finalPath;
-    final stderrLines = <String>[];
-
-    void handleLine(String line, {required bool isErr}) {
-      final trimmed = line.trim();
-      if (trimmed.isEmpty) return;
-      final progress = parseProgressLine(trimmed);
-      if (progress != null) {
-        onProgress?.call(progress);
-        return;
-      }
-      if (!isErr && !trimmed.startsWith('[')) {
-        finalPath = trimmed;
-      } else if (isErr) {
-        stderrLines.add(trimmed);
-      }
-    }
-
-    final stdoutSub = process.stdout
-        .transform(utf8.decoder)
-        .transform(const LineSplitter())
-        .listen((line) => handleLine(line, isErr: false));
-    final stderrSub = process.stderr
-        .transform(utf8.decoder)
-        .transform(const LineSplitter())
-        .listen((line) => handleLine(line, isErr: true));
-
-    Timer? cancelPoller;
-    var canceled = false;
-    if (isCancelled != null) {
-      cancelPoller = Timer.periodic(const Duration(milliseconds: 100), (_) {
-        if (_disposed || isCancelled()) {
-          canceled = true;
-          process.kill();
-        }
-      });
-    }
-
+    // Keep retries isolated: cancelling an extractor must never remove other
+    // downloads or user files that happen to have the same title prefix.
+    final stage = await targetDirectory.absolute.createTemp('.sone-download-');
     try {
-      final exitCode = await process.exitCode;
-      await Future.wait([stdoutSub.cancel(), stderrSub.cancel()]);
-      if (_disposed || canceled || (isCancelled?.call() ?? false)) {
-        await _cleanupPartialFiles(targetDirectory, uniqueBase);
+      if (_disposed || (isCancelled?.call() ?? false)) {
         throw const ExternalDiscoveryException('Download cancelled.');
       }
-      final resolved = finalPath;
-      if (exitCode != 0 ||
-          resolved == null ||
-          resolved.isEmpty ||
-          !await File(resolved).exists()) {
-        await _cleanupPartialFiles(targetDirectory, uniqueBase);
-        final rawErr = stderrLines.isNotEmpty
-            ? stderrLines.last
-            : 'yt-dlp failed with exit code $exitCode.';
-        throw ExternalDiscoveryException(
-          NetworkProxyPrefs.redactCredentials(rawErr, proxyUri: proxyUri),
+      final outputTemplate =
+          '${stage.path.replaceAll('%', '%%')}${Platform.pathSeparator}audio.%(ext)s';
+
+      final args = buildDownloadArgs(
+        item,
+        outputTemplate: outputTemplate,
+        savePermanent: savePermanent,
+        ffmpegPath: ffmpegPath,
+        proxyUri: proxyUri,
+      );
+
+      final process = await _startYtDlp(binary, args);
+
+      String? finalPath;
+      final stderrLines = <String>[];
+
+      void handleLine(String line, {required bool isErr}) {
+        final trimmed = line.trim();
+        if (trimmed.isEmpty) return;
+        final progress = parseProgressLine(trimmed);
+        if (progress != null) {
+          onProgress?.call(progress);
+          return;
+        }
+        if (!isErr && !trimmed.startsWith('[')) {
+          finalPath = trimmed;
+        } else if (isErr) {
+          stderrLines.add(trimmed);
+        }
+      }
+
+      final stdoutDone = process.stdout
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .forEach((line) => handleLine(line, isErr: false));
+      final stderrDone = process.stderr
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .forEach((line) => handleLine(line, isErr: true));
+
+      Timer? cancelPoller;
+      var canceled = false;
+      if (isCancelled != null) {
+        cancelPoller = Timer.periodic(const Duration(milliseconds: 100), (_) {
+          if (_disposed || isCancelled()) {
+            canceled = true;
+            process.kill();
+          }
+        });
+      }
+
+      try {
+        final (exitCode, _, _) = await (
+          process.exitCode,
+          stdoutDone,
+          stderrDone,
+        ).wait;
+        if (_disposed || canceled || (isCancelled?.call() ?? false)) {
+          throw const ExternalDiscoveryException('Download cancelled.');
+        }
+        final resolved = finalPath;
+        if (exitCode != 0 ||
+            resolved == null ||
+            resolved.isEmpty ||
+            File(resolved).absolute.parent.path != stage.path ||
+            !await File(resolved).exists()) {
+          final rawErr = stderrLines.isNotEmpty
+              ? stderrLines.last
+              : 'yt-dlp failed with exit code $exitCode.';
+          throw ExternalDiscoveryException(
+            NetworkProxyPrefs.redactCredentials(rawErr, proxyUri: proxyUri),
+          );
+        }
+        final dot = resolved.lastIndexOf('.');
+        final extension = dot == -1
+            ? ''
+            : resolved.substring(dot).toLowerCase();
+        return await publishDownload(
+          File(resolved),
+          item,
+          targetDirectory: targetDirectory,
+          extension: extension == '.webm' ? '.weba' : extension,
+          savePermanent: savePermanent,
+          cancelled: () => _disposed || (isCancelled?.call() ?? false),
+          ffmpegPath: ffmpegPath,
         );
+      } finally {
+        cancelPoller?.cancel();
+        _activeProcesses.remove(process);
       }
-      if (savePermanent &&
-          ffmpegPath != null &&
-          (item.title.trim().isNotEmpty || item.artist.trim().isNotEmpty)) {
-        await _applyCleanTags(ffmpegPath, resolved, item);
-      }
-      return resolved;
     } finally {
-      cancelPoller?.cancel();
-      _activeProcesses.remove(process);
+      await stage.delete(recursive: true);
     }
+  }
+
+  /// Both extractors publish only a completed audio file. The metadata
+  /// supplied to the catalog is independent of optional desktop tagging.
+  static Future<String> publishDownload(
+    File file,
+    ExternalTrackResult item, {
+    required Directory targetDirectory,
+    required String extension,
+    required bool savePermanent,
+    required bool Function() cancelled,
+    String? ffmpegPath,
+  }) async {
+    if (!isSupportedAudioPath('audio$extension')) {
+      throw const ExternalDiscoveryException('Unsupported audio container.');
+    }
+    if (savePermanent && !Platform.isAndroid && !cancelled()) {
+      final binary = ffmpegPath ?? await _resolveBinary('ffmpeg');
+      if (binary != null) {
+        await _applyCleanTags(binary, file.path, item, extension: extension);
+      }
+    }
+    final name = _sanitizeFilename(
+      !savePermanent
+          ? item.id
+          : item.artist.isEmpty
+          ? item.title
+          : '${item.artist} - ${item.title}',
+    );
+    final base = '${targetDirectory.path}${Platform.pathSeparator}$name';
+    var path = '$base$extension';
+    for (
+      var n = 2;
+      await FileSystemEntity.type(path, followLinks: false) !=
+          FileSystemEntityType.notFound;
+      n++
+    ) {
+      if (cancelled()) {
+        throw const ExternalDiscoveryException('Download cancelled.');
+      }
+      path = '$base ($n)$extension';
+    }
+    if (cancelled()) {
+      throw const ExternalDiscoveryException('Download cancelled.');
+    }
+    return (await file.rename(path)).path;
   }
 
   @visibleForTesting
@@ -682,22 +786,23 @@ final class YtDlpDiscoveryClient implements ExternalDiscoveryClient {
       '-metadata:s:a',
       'artist=$artist',
     ],
+    if (targetPath.toLowerCase().endsWith('.weba')) ...['-f', 'webm'],
     targetPath,
   ];
 
   static Future<void> _applyCleanTags(
     String ffmpegPath,
     String filePath,
-    ExternalTrackResult item,
-  ) async {
+    ExternalTrackResult item, {
+    required String extension,
+  }) async {
     final cleanTitle = item.title.trim();
     final cleanArtist = item.artist.trim();
     if (cleanTitle.isEmpty && cleanArtist.isEmpty) return;
 
     final dot = filePath.lastIndexOf('.');
-    final ext = dot > 0 ? filePath.substring(dot) : '.m4a';
     final stem = dot > 0 ? filePath.substring(0, dot) : filePath;
-    final tempPath = '$stem.sone_tag$ext';
+    final tempPath = '$stem.sone_tag$extension';
     final tempFile = File(tempPath);
 
     try {
@@ -725,43 +830,6 @@ final class YtDlpDiscoveryClient implements ExternalDiscoveryClient {
       } on FileSystemException {
         // Ignore temp cleanup failures.
       }
-    }
-  }
-
-  static Future<String> _uniqueBaseName(Directory dir, String base) async {
-    Future<bool> hasBase(String name) async {
-      await for (final entity in dir.list(followLinks: false)) {
-        final filename = entity.path.split(Platform.pathSeparator).last;
-        final dot = filename.lastIndexOf('.');
-        final stem = dot > 0 ? filename.substring(0, dot) : filename;
-        if (stem == name) return true;
-      }
-      return false;
-    }
-
-    if (!await hasBase(base)) return base;
-    for (var i = 2; i < 100; i++) {
-      final candidate = '$base ($i)';
-      if (!await hasBase(candidate)) return candidate;
-    }
-    return '${base}_${DateTime.now().millisecondsSinceEpoch}';
-  }
-
-  static Future<void> _cleanupPartialFiles(Directory dir, String base) async {
-    if (!await dir.exists()) return;
-    try {
-      await for (final entity in dir.list(followLinks: false)) {
-        final filename = entity.path.split(Platform.pathSeparator).last;
-        if (filename.startsWith('$base.')) {
-          try {
-            await entity.delete();
-          } on FileSystemException {
-            // Ignore locked or already deleted partial files.
-          }
-        }
-      }
-    } on FileSystemException {
-      // Ignore cleanup failures.
     }
   }
 

@@ -7,16 +7,11 @@ import 'package:youtube_explode_dart/youtube_explode_dart.dart' as yt;
 import '../network_proxy.dart';
 import 'yt_dlp_discovery.dart';
 
-/// Android YouTube discovery/download adapter backed by pure Dart
-/// `youtube_explode_dart`. Desktop builds keep using the external `yt-dlp`
-/// binary through [YtDlpDiscoveryClient].
+/// Built-in YouTube adapter for Android and desktop.
 final class YoutubeExplodeDiscoveryClient implements ExternalDiscoveryClient {
-  YoutubeExplodeDiscoveryClient({
-    bool? isSupportedOverride,
-    this.timeout = const Duration(seconds: 25),
-  }) : _isSupportedOverride = isSupportedOverride;
+  YoutubeExplodeDiscoveryClient({this.timeout = const Duration(seconds: 25)});
 
-  final bool? _isSupportedOverride;
+  static int _nextDownload = 0;
   final Duration timeout;
   final Set<yt.YoutubeExplode> _activeClients = {};
   bool _disposed = false;
@@ -43,7 +38,11 @@ final class YoutubeExplodeDiscoveryClient implements ExternalDiscoveryClient {
   }, 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false');
 
   @override
-  bool get isSupported => _isSupportedOverride ?? Platform.isAndroid;
+  bool get isSupported =>
+      Platform.isAndroid ||
+      Platform.isLinux ||
+      Platform.isMacOS ||
+      Platform.isWindows;
 
   @override
   Set<ExternalSearchSource> get supportedSources => const {
@@ -51,11 +50,13 @@ final class YoutubeExplodeDiscoveryClient implements ExternalDiscoveryClient {
   };
 
   @override
-  Future<bool> checkAvailable({String? customBinaryPath}) async =>
-      !_disposed && isSupported;
+  Future<bool> checkAvailable({
+    required ExternalSearchSource source,
+    String? customBinaryPath,
+  }) async => !_disposed && isSupported && supportedSources.contains(source);
 
-  yt.YoutubeExplode _openClient() {
-    final client = yt.YoutubeExplode();
+  yt.YoutubeExplode _openClient(Uri? proxyUri) {
+    final client = withDiscoveryProxy(proxyUri, () => yt.YoutubeExplode());
     _activeClients.add(client);
     return client;
   }
@@ -81,17 +82,19 @@ final class YoutubeExplodeDiscoveryClient implements ExternalDiscoveryClient {
     if (_disposed || !isSupported) return const [];
     if (source != ExternalSearchSource.youtube) {
       throw const ExternalDiscoveryException(
-        'SoundCloud is not available on Android.',
+        'SoundCloud is not supported by the YouTube client.',
       );
     }
     final trimmed = query.trim();
     if (trimmed.isEmpty) return const [];
     if (isCancelled?.call() ?? false) return const [];
 
-    final client = _openClient();
+    final client = _openClient(proxyUri);
     try {
       if (YtDlpDiscoveryClient.isDirectUrl(trimmed)) {
-        if (yt.VideoId.parseVideoId(trimmed) == null) {
+        if (ExternalSearchSource.fromUrl(trimmed) !=
+                ExternalSearchSource.youtube ||
+            yt.VideoId.parseVideoId(trimmed) == null) {
           throw const ExternalDiscoveryException('Enter a valid YouTube link.');
         }
         final video = await client.videos.get(trimmed).timeout(timeout);
@@ -110,9 +113,8 @@ final class YoutubeExplodeDiscoveryClient implements ExternalDiscoveryClient {
     } on ExternalDiscoveryException {
       rethrow;
     } catch (error) {
-      throw ExternalDiscoveryException(
-        _describeError(error, proxyUri: proxyUri),
-      );
+      if (_disposed || (isCancelled?.call() ?? false)) return const [];
+      throw _failure(error, proxyUri);
     } finally {
       _closeClient(client);
     }
@@ -133,14 +135,16 @@ final class YoutubeExplodeDiscoveryClient implements ExternalDiscoveryClient {
     }
     if (item.source != ExternalSearchSource.youtube) {
       throw const ExternalDiscoveryException(
-        'SoundCloud is not available on Android.',
+        'SoundCloud is not supported by the YouTube client.',
       );
     }
     bool cancelled() => _disposed || (isCancelled?.call() ?? false);
 
-    final client = _openClient();
+    if (cancelled()) {
+      throw const ExternalDiscoveryException('Download cancelled.');
+    }
+    final client = _openClient(proxyUri);
     File? tempFile;
-    File? finalFile;
     try {
       onProgress?.call(
         const ExternalDownloadProgress(phase: ExternalDownloadPhase.resolving),
@@ -160,21 +164,13 @@ final class YoutubeExplodeDiscoveryClient implements ExternalDiscoveryClient {
       final stream = selectAudioStream(manifest);
       final extension = extensionForStream(stream);
       await targetDirectory.create(recursive: true);
-      final baseName = savePermanent
-          ? await _uniqueBaseName(
-              targetDirectory,
-              _sanitizeFilename(
-                item.artist.isNotEmpty
-                    ? '${item.artist} - ${item.title}'
-                    : item.title,
-              ),
-              extension,
-            )
-          : _sanitizeFilename(videoId);
-      final path = _join(targetDirectory.path, '$baseName$extension');
-      final target = finalFile = File(path);
-      final temp = tempFile = File('$path.sone-part');
-      if (await temp.exists()) await temp.delete();
+      // Separate partials even if the user cancels and immediately retries.
+      final temp = tempFile = File(
+        _join(
+          targetDirectory.path,
+          '$videoId-$pid-${_nextDownload++}.sone-part',
+        ),
+      );
 
       final totalBytes = stream.size.totalBytes;
       var receivedBytes = 0;
@@ -186,7 +182,8 @@ final class YoutubeExplodeDiscoveryClient implements ExternalDiscoveryClient {
       );
       final sink = temp.openWrite(mode: FileMode.writeOnly);
       try {
-        await for (final chunk in client.videos.streamsClient.get(stream)) {
+        await for (final chunk
+            in client.videos.streamsClient.get(stream).timeout(timeout)) {
           if (cancelled()) {
             throw const ExternalDiscoveryException('Download cancelled.');
           }
@@ -208,17 +205,30 @@ final class YoutubeExplodeDiscoveryClient implements ExternalDiscoveryClient {
       if (cancelled()) {
         throw const ExternalDiscoveryException('Download cancelled.');
       }
-      if (await target.exists()) await target.delete();
-      await temp.rename(target.path);
+      if (receivedBytes == 0 ||
+          (totalBytes > 0 && receivedBytes != totalBytes)) {
+        throw const ExternalDiscoveryException(
+          'Incomplete YouTube audio stream.',
+          canFallback: true,
+        );
+      }
+      final path = await YtDlpDiscoveryClient.publishDownload(
+        temp,
+        item,
+        targetDirectory: targetDirectory,
+        extension: extension,
+        savePermanent: savePermanent,
+        cancelled: cancelled,
+      );
       tempFile = null;
-      finalFile = null;
-      return target.path;
+      return path;
     } on ExternalDiscoveryException {
       rethrow;
     } catch (error) {
-      throw ExternalDiscoveryException(
-        _describeError(error, proxyUri: proxyUri),
-      );
+      if (cancelled()) {
+        throw const ExternalDiscoveryException('Download cancelled.');
+      }
+      throw _failure(error, proxyUri);
     } finally {
       _closeClient(client);
       if (tempFile != null) {
@@ -226,13 +236,6 @@ final class YoutubeExplodeDiscoveryClient implements ExternalDiscoveryClient {
           if (await tempFile.exists()) await tempFile.delete();
         } on FileSystemException {
           // Ignore partial cleanup failures.
-        }
-      }
-      if (finalFile != null) {
-        try {
-          if (await finalFile.exists()) await finalFile.delete();
-        } on FileSystemException {
-          // Ignore incomplete target cleanup failures.
         }
       }
     }
@@ -261,85 +264,51 @@ final class YoutubeExplodeDiscoveryClient implements ExternalDiscoveryClient {
     );
   }
 
-  /// Prefers non-throttled audio-only streams, then MP4/m4a for reliable
-  /// Android playback/metadata, then the highest bitrate candidate.
+  /// Never save muxed video as audio. Prefer the default language, then
+  /// M4A, then the best bitrate within that group.
   @visibleForTesting
-  static yt.AudioStreamInfo selectAudioStream(yt.StreamManifest manifest) {
-    final audioOnly = manifest.audioOnly;
-    if (audioOnly.isNotEmpty) {
-      final defaultTracks = audioOnly
-          .where(
-            (stream) =>
-                stream.audioTrack == null || stream.audioTrack!.audioIsDefault,
-          )
-          .toList(growable: false);
-      final pool = defaultTracks.isNotEmpty
-          ? defaultTracks
-          : audioOnly.toList(growable: false);
-      final mp4 = pool
-          .where((stream) => stream.container == yt.StreamContainer.mp4)
-          .toList(growable: false);
-      return _highestBitrate(mp4.isNotEmpty ? mp4 : pool);
+  static yt.AudioOnlyStreamInfo selectAudioStream(yt.StreamManifest manifest) {
+    yt.AudioOnlyStreamInfo? best;
+    var bestRank = -1;
+    for (final stream in manifest.audioOnly) {
+      final mp4 = stream.container == yt.StreamContainer.mp4;
+      if (!mp4 && stream.container != yt.StreamContainer.webM) continue;
+      final rank =
+          ((stream.audioTrack?.audioIsDefault ?? true) ? 2 : 0) + (mp4 ? 1 : 0);
+      if (rank > bestRank ||
+          (rank == bestRank &&
+              stream.bitrate.bitsPerSecond > best!.bitrate.bitsPerSecond)) {
+        best = stream;
+        bestRank = rank;
+      }
     }
-    if (manifest.audio.isNotEmpty) {
-      return _highestBitrate(manifest.audio.toList(growable: false));
-    }
-    throw const ExternalDiscoveryException(
-      'This YouTube video has no playable audio stream.',
-    );
+    return best ??
+        (throw const ExternalDiscoveryException(
+          'This YouTube video has no supported audio-only stream.',
+          canFallback: true,
+        ));
   }
 
-  static yt.AudioStreamInfo _highestBitrate(List<yt.AudioStreamInfo> streams) {
-    streams.sort(
-      (a, b) => b.bitrate.bitsPerSecond.compareTo(a.bitrate.bitsPerSecond),
-    );
-    return streams.first;
-  }
-
-  @visibleForTesting
-  static String extensionForStream(yt.AudioStreamInfo stream) {
-    return switch (stream.container) {
-      yt.StreamContainer.mp4 => '.m4a',
-      yt.StreamContainer.webM => '.opus',
-      yt.StreamContainer.tgpp => '.aac',
-      _ => '.${stream.container.name}',
-    };
-  }
-
-  static String _sanitizeFilename(String raw) {
-    final cleaned = raw
-        .replaceAll(RegExp(r'[<>:"/\\|?*\x00-\x1F]'), ' ')
-        .replaceAll(RegExp(r'\s+'), ' ')
-        .trim();
-    if (cleaned.isEmpty) return 'track';
-    return cleaned.length > 96 ? cleaned.substring(0, 96).trim() : cleaned;
-  }
-
-  static Future<String> _uniqueBaseName(
-    Directory dir,
-    String base,
-    String extension,
-  ) async {
-    Future<bool> exists(String name) async =>
-        await FileSystemEntity.type(
-          _join(dir.path, '$name$extension'),
-          followLinks: false,
-        ) !=
-        FileSystemEntityType.notFound;
-    if (!await exists(base)) return base;
-    for (var i = 2; i < 100; i++) {
-      final candidate = '$base ($i)';
-      if (!await exists(candidate)) return candidate;
-    }
-    return '${base}_${DateTime.now().millisecondsSinceEpoch}';
-  }
+  static String extensionForStream(yt.AudioOnlyStreamInfo stream) =>
+      stream.container == yt.StreamContainer.mp4 ? '.m4a' : '.weba';
 
   static String _join(String dir, String name) =>
       '$dir${Platform.pathSeparator}$name';
 
+  ExternalDiscoveryException _failure(Object error, Uri? proxyUri) =>
+      ExternalDiscoveryException(
+        _describeError(error, proxyUri: proxyUri),
+        canFallback:
+            error is! FileSystemException &&
+            error is! yt.VideoRequiresPurchaseException &&
+            error is! yt.VideoUnavailableException &&
+            error is! yt.RequestLimitExceededException,
+      );
+
   String _describeError(Object error, {Uri? proxyUri}) {
     final message = switch (error) {
       TimeoutException() => 'YouTube request timed out.',
+      FileSystemException() => 'Could not save YouTube audio.',
       SocketException() => 'Network error while contacting YouTube.',
       yt.RequestLimitExceededException() =>
         'YouTube rate limit exceeded. Try again later.',

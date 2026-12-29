@@ -274,6 +274,265 @@ void main() {
     });
   });
 
+  group('withDiscoveryProxy', () {
+    const user = 'test@user';
+    const password = 'test;:pass';
+    final authorization =
+        'proxy-authorization: Basic '
+        '${base64Encode(utf8.encode('$user:$password'))}';
+
+    Uri proxyUri(String scheme, int port, {bool authenticate = true}) => Uri(
+      scheme: scheme,
+      host: InternetAddress.loopbackIPv4.address,
+      port: port,
+      userInfo: authenticate
+          ? '${Uri.encodeComponent(user)}:${Uri.encodeComponent(password)}'
+          : null,
+    );
+
+    for (final scheme in ['socks5h', 'socks5']) {
+      test(
+        '$scheme sends the target hostname and decoded credentials',
+        () async {
+          await _withProxy(
+            (socket) async {
+              final reader = _FrameReader(socket);
+              expect(await reader.readExact(4), [0x05, 0x02, 0x00, 0x02]);
+              socket.add([0x05, 0x02]);
+              await socket.flush();
+              expect(await reader.readExact(2), [0x01, user.length]);
+              expect(utf8.decode(await reader.readExact(user.length)), user);
+              expect(await reader.readExact(1), [password.length]);
+              expect(
+                utf8.decode(await reader.readExact(password.length)),
+                password,
+              );
+              socket.add([0x01, 0x00]);
+              await socket.flush();
+
+              await _acceptDiscoverySocksTunnel(socket, reader, port: 8765);
+              final headers = await reader.readHttpHead();
+              expect(headers.first, 'GET /lookup HTTP/1.1');
+              expect(headers, contains('host: discovery.invalid:8765'));
+              _respondOk(socket);
+              await socket.flush();
+            },
+            (port) async {
+              final client = withDiscoveryProxy(
+                proxyUri(scheme, port),
+                HttpClient.new,
+              );
+              addTearDown(() => client.close(force: true));
+              final request = await client.getUrl(
+                Uri.parse('http://discovery.invalid:8765/lookup'),
+              );
+              expect(
+                await utf8.decoder.bind(await request.close()).join(),
+                'ok',
+              );
+            },
+          );
+        },
+      );
+    }
+
+    test('rejects SOCKS5 authentication without retrying direct', () async {
+      final origin = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => origin.close(force: true));
+      origin.listen((request) async {
+        request.response.write('direct connection');
+        await request.response.close();
+      });
+      await _withProxy(
+        (socket) async {
+          expect(await _FrameReader(socket).readExact(4), [5, 2, 0, 2]);
+          socket.add([0x05, 0xff]);
+          await socket.flush();
+        },
+        (port) async {
+          final client = withDiscoveryProxy(
+            proxyUri('socks5h', port),
+            HttpClient.new,
+          );
+          addTearDown(() => client.close(force: true));
+          await expectLater(
+            client.getUrl(Uri.parse('http://127.0.0.1:${origin.port}/')),
+            throwsA(
+              isA<SocketException>()
+                  .having(
+                    (error) => error.message,
+                    'message',
+                    contains('authFailed'),
+                  )
+                  .having(
+                    (error) => error.message,
+                    'message',
+                    isNot(contains(password)),
+                  ),
+            ),
+          );
+        },
+      );
+    });
+
+    test(
+      'sends absolute-form plain HTTP requests with proxy credentials',
+      () async {
+        await _withProxy(
+          (socket) async {
+            final headers = await _FrameReader(socket).readHttpHead();
+            expect(
+              headers.first,
+              'GET http://discovery.invalid/lookup HTTP/1.1',
+            );
+            expect(headers, contains(authorization));
+            _respondOk(socket);
+            await socket.flush();
+          },
+          (port) async {
+            final client = withDiscoveryProxy(
+              proxyUri('http', port),
+              HttpClient.new,
+            );
+            addTearDown(() => client.close(force: true));
+            final request = await client.getUrl(
+              Uri.parse('http://discovery.invalid/lookup'),
+            );
+            expect(await utf8.decoder.bind(await request.close()).join(), 'ok');
+          },
+        );
+      },
+    );
+
+    for (final scheme in ['http', 'socks5h']) {
+      test('validates TLS for the target through $scheme', () async {
+        final certificate = utf8.encode(_testCertificate);
+        final serverContext = SecurityContext()
+          ..useCertificateChainBytes(certificate)
+          ..usePrivateKeyBytes(utf8.encode(_testPrivateKey));
+        final clientContext = SecurityContext()
+          ..setTrustedCertificatesBytes(certificate);
+        await _withProxy(
+          (socket) async {
+            final reader = _FrameReader(socket);
+            if (scheme == 'http') {
+              final headers = await reader.readHttpHead();
+              expect(headers.first, 'CONNECT discovery.invalid:443 HTTP/1.1');
+              expect(headers, contains(authorization));
+              socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+              await socket.flush();
+            } else {
+              expect(await reader.readExact(3), [5, 1, 0]);
+              socket.add([5, 0]);
+              await socket.flush();
+              await _acceptDiscoverySocksTunnel(socket, reader, port: 443);
+            }
+
+            final tls = await SecureSocket.secureServer(socket, serverContext);
+            addTearDown(tls.destroy);
+            final headers = await _FrameReader(tls).readHttpHead();
+            expect(headers.first, 'GET /lookup HTTP/1.1');
+            expect(
+              headers,
+              isNot(contains(startsWith('proxy-authorization:'))),
+            );
+            _respondOk(tls);
+            await tls.flush();
+          },
+          (port) async {
+            final client = withDiscoveryProxy(
+              proxyUri(scheme, port, authenticate: scheme == 'http'),
+              () => HttpClient(context: clientContext),
+            );
+            addTearDown(() => client.close(force: true));
+            final request = await client.getUrl(
+              Uri.parse('https://discovery.invalid/lookup'),
+            );
+            expect(await utf8.decoder.bind(await request.close()).join(), 'ok');
+          },
+        );
+      });
+    }
+
+    test('closing the client cancels a stalled SOCKS handshake', () async {
+      final greeting = Completer<void>();
+      await _withProxy(
+        (socket) async {
+          final reader = _FrameReader(socket);
+          expect(await reader.readExact(3), [5, 1, 0]);
+          greeting.complete();
+          expect(await reader.readByte(), isNull);
+        },
+        (port) async {
+          final client = withDiscoveryProxy(
+            proxyUri('socks5h', port, authenticate: false),
+            HttpClient.new,
+          );
+          addTearDown(() => client.close(force: true));
+          final failure = expectLater(
+            client.getUrl(Uri.parse('https://discovery.invalid')),
+            throwsA(isA<SocketException>()),
+          );
+          await greeting.future;
+          client.close(force: true);
+          await failure;
+        },
+      );
+    });
+
+    test('connection timeout closes a tunnel stalled during TLS', () async {
+      await _withProxy(
+        (socket) async {
+          final reader = _FrameReader(socket);
+          expect(await reader.readExact(3), [5, 1, 0]);
+          socket.add([5, 0]);
+          await socket.flush();
+          await _acceptDiscoverySocksTunnel(socket, reader, port: 443);
+          expect(await reader.readByte(), 0x16); // TLS handshake record.
+          while (await reader.readByte() != null) {}
+        },
+        (port) async {
+          final client = withDiscoveryProxy(
+            proxyUri('socks5h', port, authenticate: false),
+            HttpClient.new,
+          )..connectionTimeout = const Duration(seconds: 2);
+          addTearDown(() => client.close(force: true));
+          await expectLater(
+            client.getUrl(Uri.parse('https://discovery.invalid')),
+            throwsA(
+              isA<SocketException>().having(
+                (error) => error.message,
+                'message',
+                contains('timed out'),
+              ),
+            ),
+          );
+        },
+      );
+    });
+
+    test('only overrides the eagerly created discovery client', () async {
+      final surrounding = _CountingHttpOverrides();
+      await HttpOverrides.runWithHttpOverrides(() async {
+        withDiscoveryProxy(null, HttpClient.new).close();
+        expect(surrounding.creations, 1);
+
+        late Future<HttpClient> deferred;
+        withDiscoveryProxy(proxyUri('socks5h', 1080), () {
+          final discovery = HttpClient();
+          HttpClient().close();
+          deferred = Future.microtask(HttpClient.new);
+          return discovery;
+        }).close();
+
+        expect(HttpOverrides.current, same(surrounding));
+        (await deferred).close();
+        HttpClient().close();
+        expect(surrounding.creations, 4);
+      }, surrounding);
+    });
+  });
+
   group('LocalLibraryController proxy persistence & Settings UI', () {
     test(
       'LocalLibraryController persists NetworkProxyPrefs across reopen',
@@ -407,6 +666,73 @@ void main() {
   });
 }
 
+Future<void> _withProxy(
+  Future<void> Function(Socket) serve,
+  Future<void> Function(int) use,
+) async {
+  final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+  addTearDown(server.close);
+  final port = server.port;
+  await Future.wait([
+    server.first.then((socket) {
+      addTearDown(socket.destroy);
+      return serve(socket);
+    }),
+    use(port),
+  ], eagerError: true);
+}
+
+Future<void> _acceptDiscoverySocksTunnel(
+  Socket socket,
+  _FrameReader reader, {
+  required int port,
+}) async {
+  final request = await reader.readExact(5);
+  expect(request.sublist(0, 4), [5, 1, 0, 3]);
+  expect(
+    utf8.decode(await reader.readExact(request.last)),
+    'discovery.invalid',
+  );
+  expect(await reader.readExact(2), [port >> 8, port & 0xff]);
+  socket.add([5, 0, 0, 1, 127, 0, 0, 1, 0, 0]);
+  await socket.flush();
+}
+
+void _respondOk(Socket socket) =>
+    socket.write('HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok');
+
+final class _CountingHttpOverrides extends HttpOverrides {
+  int creations = 0;
+
+  @override
+  HttpClient createHttpClient(SecurityContext? context) {
+    ++creations;
+    return super.createHttpClient(context);
+  }
+}
+
+// Local test fixture only, not a credential used outside this loopback server.
+const _testPrivateKey = '''
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgZS+Bu9hIuZRnLFpt
+HokQV5nvXsGIM2u7qqxrvjKQ22KhRANCAAQdhuG9CkjX7TYQDWO8SgUbJy0msiln
+IHxgZ1yT4yfsRmFbWP1Wf4CA6ZHRZZU1QfVVuSB8+jp7IXZAkUcLp7z6
+-----END PRIVATE KEY-----
+''';
+
+const _testCertificate = '''
+-----BEGIN CERTIFICATE-----
+MIIBVjCB/qADAgECAgEBMAoGCCqGSM49BAMCMBwxGjAYBgNVBAMMEWRpc2NvdmVy
+eS5pbnZhbGlkMB4XDTIwMDEwMTAwMDAwMFoXDTQ2MDEwMTAwMDAwMFowHDEaMBgG
+A1UEAwwRZGlzY292ZXJ5LmludmFsaWQwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC
+AAQdhuG9CkjX7TYQDWO8SgUbJy0msilnIHxgZ1yT4yfsRmFbWP1Wf4CA6ZHRZZU1
+QfVVuSB8+jp7IXZAkUcLp7z6ozEwLzAcBgNVHREEFTATghFkaXNjb3ZlcnkuaW52
+YWxpZDAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0cAMEQCIElb6AcFmXKL
+IJzo/xBN1ewYTw9RVxxhZgXX1/1NWCj6AiBB/u2VtVahQopJLhpfmda3ZDgOizET
+e+0Iiyv9tXjtNw==
+-----END CERTIFICATE-----
+''';
+
 final class _FrameReader {
   _FrameReader(Stream<Uint8List> stream)
     : _it = StreamIterator<Uint8List>(stream);
@@ -415,17 +741,43 @@ final class _FrameReader {
   Uint8List _chunk = Uint8List(0);
   int _offset = 0;
 
+  Future<int?> readByte() async {
+    while (_offset >= _chunk.length) {
+      if (!await _it.moveNext()) return null;
+      _chunk = _it.current;
+      _offset = 0;
+    }
+    return _chunk[_offset++];
+  }
+
+  Future<List<String>> readHttpHead() async {
+    final headers = <String>[];
+    final line = <int>[];
+    while (true) {
+      final byte = await readByte();
+      if (byte == null) throw StateError('Unexpected HTTP EOF');
+      if (byte == 0x0a) {
+        if (line.isEmpty) return headers;
+        final decoded = utf8.decode(line);
+        final colon = headers.isEmpty ? -1 : decoded.indexOf(':');
+        headers.add(
+          colon <= 0
+              ? decoded
+              : '${decoded.substring(0, colon).toLowerCase()}${decoded.substring(colon)}',
+        );
+        line.clear();
+      } else if (byte != 0x0d) {
+        line.add(byte);
+      }
+    }
+  }
+
   Future<List<int>> readExact(int count) async {
     final out = Uint8List(count);
     for (var i = 0; i < count; i++) {
-      while (_offset >= _chunk.length) {
-        if (!await _it.moveNext()) {
-          throw StateError('Unexpected EOF');
-        }
-        _chunk = _it.current;
-        _offset = 0;
-      }
-      out[i] = _chunk[_offset++];
+      final byte = await readByte();
+      if (byte == null) throw StateError('Unexpected EOF');
+      out[i] = byte;
     }
     return out;
   }
