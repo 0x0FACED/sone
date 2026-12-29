@@ -172,29 +172,69 @@ void main() {
     expect(playback.state.status, PlaybackStatus.playing);
   });
 
-  test('shuffle reorders only upcoming tracks and drives next', () async {
-    await playback.setQueue(
-      [_firstFile, _secondFile, _thirdFile, _otherChatFile],
-      index: 1,
-      play: false,
-    );
-    final session = engine.session;
-    playback.setShuffle(true);
-    final order = playback.state.upcoming;
-    expect(playback.state.shuffle, isTrue);
-    expect(order, unorderedEquals([_third, _otherChat]));
-    expect(playback.state.track, _second);
-    expect(engine.session, session);
-    playback.setShuffle(false);
-    expect(playback.state.shuffle, isFalse);
-    expect(playback.state.upcoming, same(order));
-    await playback.next();
-    expect(playback.state.track, order.first);
-    await playback.previous();
-    expect(playback.state.track, _second);
-    await playback.previous();
-    expect(playback.state.track, _first);
-  });
+  test(
+    'shuffle includes all other tracks and restores original order when disabled',
+    () async {
+      await playback.setQueue(
+        [_firstFile, _secondFile, _thirdFile, _otherChatFile],
+        index: 1,
+        play: false,
+      );
+      final session = engine.session;
+      playback.setShuffle(true);
+      final order = playback.state.upcoming;
+      expect(playback.state.shuffle, isTrue);
+      expect(order, unorderedEquals([_first, _third, _otherChat]));
+      expect(playback.state.track, _second);
+      expect(playback.state.canPrevious, isFalse);
+      expect(engine.session, session);
+
+      await playback.next();
+      final playedSecond = playback.state.track!;
+      expect(playback.state.canPrevious, isTrue);
+      await playback.previous();
+      expect(playback.state.track, _second);
+
+      await playback.next();
+      expect(playback.state.track, playedSecond);
+      final sessionBeforeUnshuffle = engine.session;
+
+      playback.setShuffle(false);
+      expect(playback.state.shuffle, isFalse);
+      expect(playback.state.track, playedSecond);
+      expect(engine.session, sessionBeforeUnshuffle);
+      final linearAll = [_first, _second, _third, _otherChat];
+      final restoredPos = linearAll.indexOf(playedSecond);
+      expect(playback.state.upcoming, linearAll.sublist(restoredPos + 1));
+      expect(playback.state.canPrevious, restoredPos > 0);
+    },
+  );
+
+  test(
+    'starting a queue at a middle index while shuffle is on includes preceding tracks',
+    () async {
+      playback.setShuffle(true);
+      await playback.setQueue(
+        [_firstFile, _secondFile, _thirdFile, _otherChatFile],
+        index: 2,
+        play: false,
+      );
+      expect(playback.state.track, _third);
+      expect(
+        playback.state.upcoming,
+        unorderedEquals([_first, _second, _otherChat]),
+      );
+      expect(playback.state.canPrevious, isFalse);
+
+      playback.setShuffle(false);
+      expect(playback.state.track, _third);
+      expect(playback.state.upcoming, [_otherChat]);
+      await playback.previous();
+      expect(playback.state.track, _second);
+      await playback.previous();
+      expect(playback.state.track, _first);
+    },
+  );
 
   test('next and previous preserve transport intent', () async {
     var secondDownloads = 0;

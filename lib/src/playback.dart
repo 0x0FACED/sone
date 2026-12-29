@@ -205,6 +205,7 @@ final class PlaybackController {
   Stream<Duration> get seeked => _seeked.stream;
 
   List<PlayableTrack> _queue = [];
+  List<PlayableTrack>? _unshuffledQueue;
   int _index = -1;
   int _sessionCounter = 0;
   int _session = 0;
@@ -377,7 +378,12 @@ final class PlaybackController {
     final queue = List<PlayableTrack>.of(tracks);
     if (queue.isNotEmpty) RangeError.checkValidIndex(index, queue);
     _queue = queue;
-    if (state.shuffle && queue.isNotEmpty) _shuffleAfter(index);
+    if (state.shuffle && queue.isNotEmpty) {
+      _unshuffledQueue = List.of(queue);
+      index = _shuffleAround(index);
+    } else {
+      _unshuffledQueue = null;
+    }
     await _select(
       queue.isEmpty ? -1 : index,
       play ? PlaybackStatus.playing : PlaybackStatus.paused,
@@ -402,6 +408,7 @@ final class PlaybackController {
     if (_disposed) return;
     RangeError.checkValidIndex(index, queue);
     _queue = List.of(queue);
+    _unshuffledQueue = null;
     final restoring = _select(
       index,
       PlaybackStatus.paused,
@@ -435,6 +442,26 @@ final class PlaybackController {
       return;
     }
     _queue.insert(playNext ? start : _queue.length, entry);
+    if (_unshuffledQueue case final original?) {
+      final alreadyOriginal = original.any(
+        (existing) => _sameTrack(existing.track, track),
+      );
+      if (!alreadyOriginal) {
+        if (playNext && _index >= 0 && _index < _queue.length) {
+          final current = _queue[_index];
+          final originalIndex = original.indexWhere(
+            (existing) => identical(existing, current),
+          );
+          if (originalIndex >= 0) {
+            original.insert(originalIndex + 1, entry);
+          } else {
+            original.add(entry);
+          }
+        } else {
+          original.add(entry);
+        }
+      }
+    }
     _queueVersion++;
     _cancelCrossfadePrep();
     if (_index < 0) {
@@ -457,7 +484,8 @@ final class PlaybackController {
 
   void removeUpcoming(int index) {
     if (_disposed || !_isUpcoming(index)) return;
-    _queue.removeAt(_index + 1 + index);
+    final removed = _queue.removeAt(_index + 1 + index);
+    _unshuffledQueue?.removeWhere((entry) => identical(entry, removed));
     _queueVersion++;
     _cancelCrossfadePrep();
     _publish(upcoming: _upcoming());
@@ -478,6 +506,8 @@ final class PlaybackController {
     }
     if (count == oldLength) return;
     _queue.length = count;
+    _unshuffledQueue?.removeWhere((entry) => remove(entry.track));
+    if (count == 0) _unshuffledQueue = null;
     _queueVersion++;
     _cancelCrossfadePrep();
     if (selected != -1) {
@@ -525,6 +555,15 @@ final class PlaybackController {
       if (i == _index) current = next;
       changed = true;
     }
+    if (_unshuffledQueue case final original?) {
+      for (var i = 0; i < original.length; i++) {
+        final entry = original[i];
+        final key = entry.track.identity;
+        final next = updates?[key] ?? (key == identity ? updated : null);
+        if (next == null || identical(entry.track, next)) continue;
+        original[i] = PlayableTrack(next, entry.localPath);
+      }
+    }
     if (changed) {
       _publish(
         replaceTrack: current != null,
@@ -534,14 +573,40 @@ final class PlaybackController {
     }
   }
 
-  /// Shuffles the unplayed suffix while preserving the track and history.
-  /// Turning it off continues linearly through the displayed order.
+  /// Shuffles all other tracks after the current track while keeping it
+  /// playing, and restores the original order when shuffle is turned off.
   void setShuffle(bool shuffle) {
     if (_disposed || shuffle == state.shuffle) return;
-    if (shuffle) _shuffleAfter(_index);
+    var upcomingChanged = false;
+    if (shuffle) {
+      if (_queue.isNotEmpty && _index >= 0) {
+        _unshuffledQueue = List.of(_queue);
+        _index = _shuffleAround(_index);
+        upcomingChanged = true;
+      }
+    } else {
+      final original = _unshuffledQueue;
+      _unshuffledQueue = null;
+      if (original != null && _index >= 0 && _index < _queue.length) {
+        final current = _queue[_index];
+        var restoredIndex = original.indexWhere(
+          (entry) => identical(entry, current),
+        );
+        if (restoredIndex < 0) {
+          restoredIndex = original.indexWhere(
+            (entry) => _sameTrack(entry.track, current.track),
+          );
+        }
+        if (restoredIndex >= 0) {
+          _queue = original;
+          _index = restoredIndex;
+          upcomingChanged = true;
+        }
+      }
+    }
     _queueVersion++;
     _cancelCrossfadePrep();
-    _publish(shuffle: shuffle, upcoming: shuffle ? _upcoming() : null);
+    _publish(shuffle: shuffle, upcoming: upcomingChanged ? _upcoming() : null);
   }
 
   void setRepeat(RepeatMode repeat) {
@@ -560,15 +625,23 @@ final class PlaybackController {
   static bool _sameTrack(Track? first, Track second) =>
       first?.chatId == second.chatId && first?.messageId == second.messageId;
 
-  void _shuffleAfter(int index) {
-    if (_queue.length - index < 3) return;
-    final random = _random ??= Random();
-    for (var i = _queue.length - 1; i > index + 1; i--) {
-      final j = index + 1 + random.nextInt(i - index);
-      final swap = _queue[i];
-      _queue[i] = _queue[j];
-      _queue[j] = swap;
+  int _shuffleAround(int index) {
+    final current = _queue[index];
+    final others = [
+      for (var i = 0; i < _queue.length; i++)
+        if (i != index) _queue[i],
+    ];
+    if (others.length > 1) {
+      final random = _random ??= Random();
+      for (var i = others.length - 1; i > 0; i--) {
+        final j = random.nextInt(i + 1);
+        final swap = others[i];
+        others[i] = others[j];
+        others[j] = swap;
+      }
     }
+    _queue = [current, ...others];
+    return 0;
   }
 
   Future<void> play() async {

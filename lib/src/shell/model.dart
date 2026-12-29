@@ -493,17 +493,13 @@ final class ShellController extends ChangeNotifier {
     final tracks = playlistTracks(playlistId);
     if (tracks.isEmpty) return;
     _activePlaylistId = playlistId;
-    if (shuffle && initialIndex == null) {
-      final shuffled = List<ShellTrack>.of(tracks)..shuffle(_random);
-      _run(_playback.setQueue(shuffled.map(_playable), index: 0));
-      _playback.setShuffle(true);
-      return;
-    }
-    final index = (initialIndex ?? 0).clamp(0, tracks.length - 1);
-    _run(_playback.setQueue(tracks.map(_playable), index: index));
     if (shuffle) {
       _playback.setShuffle(true);
     }
+    final index = initialIndex == null
+        ? (_playback.state.shuffle ? _random.nextInt(tracks.length) : 0)
+        : initialIndex.clamp(0, tracks.length - 1);
+    _run(_playback.setQueue(tracks.map(_playable), index: index));
   }
 
   bool get hasTracks => _tracks.isNotEmpty;
