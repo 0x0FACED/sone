@@ -7,6 +7,7 @@ import 'package:flutter/widgets.dart' show Locale;
 import '../artist_parser.dart';
 import '../equalizer.dart';
 import '../library.dart';
+import '../local/audio_tag_writer.dart';
 import '../local/local_library.dart';
 import '../local/remote_lyrics.dart';
 import '../lyrics.dart';
@@ -219,6 +220,7 @@ final class ShellController extends ChangeNotifier {
     _localLibrary?.addListener(_onLibraryChanged);
     _localLibrary?.addFilesDeletedListener(_onLocalFilesDeleted);
     _lyricsResolver?.addListener(_onLyricsConfigChanged);
+    _lastLyricsRevision = localLibrary?.lyricsRevision ?? 0;
     _session?.addListener(_onLibraryChanged);
   }
 
@@ -301,6 +303,7 @@ final class ShellController extends ChangeNotifier {
   Timer? _eqSaveTimer;
   String? _activeLyricsKey;
   int _lyricsRequestGen = 0;
+  int _lastLyricsRevision = 0;
 
   bool get isPlaying => _state.status == PlaybackStatus.playing;
   bool get isLoading => _state.isLoading;
@@ -664,26 +667,67 @@ final class ShellController extends ChangeNotifier {
       return (ok: false, copiedText: null);
     }
     final isTelegramCache = !track._track.isLocal;
-    final shared = await shareFile(
-      path,
-      title: track.title,
-      artist: track.artist,
-      forceCleanCopy: isTelegramCache,
-    );
-    if (!shared) return (ok: false, copiedText: null);
-    if (defaultTargetPlatform == TargetPlatform.android) {
-      return (ok: true, copiedText: null);
+    String? stagedTaggedPath;
+    try {
+      final local = _localLibrary;
+      final customArtwork = local != null && local.hasCustomArtwork(path)
+          ? await local.readCustomArtwork(path)
+          : null;
+      final stripArtwork =
+          customArtwork == null && local != null && local.isCoverCleared(path);
+      var artworkToBake = customArtwork;
+      if (artworkToBake == null &&
+          !stripArtwork &&
+          local != null &&
+          local.isKnownNoEmbedded(path)) {
+        artworkToBake = await local.readCachedRemoteArtwork(
+          title: track.title,
+          artist: track.artist,
+          album: track.album,
+        );
+      }
+      final hasOverride = local != null && local.hasTrackOverride(path);
+      if (hasOverride ||
+          artworkToBake != null ||
+          stripArtwork ||
+          isTelegramCache) {
+        stagedTaggedPath = await stageTaggedAudioCopy(
+          path,
+          title: track.title.isEmpty ? null : track.title,
+          artist: track.artist.isEmpty ? null : track.artist,
+          album: track.album.isEmpty ? null : track.album,
+          artworkBytes: artworkToBake,
+          stripArtwork: stripArtwork,
+        );
+      }
+      if (_disposed) return (ok: false, copiedText: null);
+      final sharePath = stagedTaggedPath ?? path;
+      final useCleanCopy = isTelegramCache || stagedTaggedPath != null;
+      final shared = await shareFile(
+        sharePath,
+        title: track.title,
+        artist: track.artist,
+        forceCleanCopy: useCleanCopy,
+      );
+      if (!shared) return (ok: false, copiedText: null);
+      if (defaultTargetPlatform == TargetPlatform.android) {
+        return (ok: true, copiedText: null);
+      }
+      final basename = _fileBasename(path);
+      final label = (useCleanCopy || basename.startsWith('sone-transfer-'))
+          ? buildReadableAudioFileName(
+              extension: _fileExtension(basename),
+              title: track.title,
+              artist: track.artist,
+              fallbackStem: _fileStem(basename),
+            )
+          : basename;
+      return (ok: true, copiedText: label);
+    } finally {
+      if (stagedTaggedPath != null) {
+        await deleteTempTaggedFile(stagedTaggedPath);
+      }
     }
-    final basename = _fileBasename(path);
-    final label = (isTelegramCache || basename.startsWith('sone-transfer-'))
-        ? buildReadableAudioFileName(
-            extension: _fileExtension(basename),
-            title: track.title,
-            artist: track.artist,
-            fallbackStem: _fileStem(basename),
-          )
-        : basename;
-    return (ok: true, copiedText: label);
   }
 
   static String _fileBasename(String path) {
@@ -1387,7 +1431,14 @@ final class ShellController extends ChangeNotifier {
     );
   }
 
-  void _onLibraryChanged() => _rebuildLibrary(notify: true);
+  void _onLibraryChanged() {
+    _rebuildLibrary(notify: true);
+    final nextLyricsRevision = _localLibrary?.lyricsRevision ?? 0;
+    if (nextLyricsRevision != _lastLyricsRevision) {
+      _lastLyricsRevision = nextLyricsRevision;
+      _resolveCurrentLyrics(forceRefresh: false, ignoreSameKey: true);
+    }
+  }
 
   void _rebuildLibrary({required bool notify}) {
     if (demo) {

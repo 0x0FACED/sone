@@ -409,6 +409,15 @@ implemented in `lib/src/transfer/lan_sync.dart` and
   queue row; acknowledgements remove only the row IDs sent. Upgrading a paired
   library queues previously unversioned manual covers whose last text edit
   originated locally. Embedded artwork and online lookup caches are not edits.
+- **LRC sidecar replication:** Adjacent `.lrc` sidecars (`<= 512 KB`) replicate
+  as `track_meta` operations on `lrc:sig:<audio_sig>` carrying UTF-8 text and
+  its SHA-256 digest. Peers materialize winning `.lrc` files atomically beside
+  matching local tracks on commit/rescan/import, with LWW-state fallback in
+  `resolveLyrics` when the local folder is read-only.
+- **Portable tag baking on share:** `writeAudioTagsToFile` (`audio_tag_writer.dart`)
+  embeds edited title, artist, album, and custom/stripped cover art into a
+  staged MP3 (ID3v2.3), FLAC, Ogg Vorbis/Opus, or MP4/M4A copy during track
+  sharing without modifying original library files or their `audio_sig`.
 - **Legacy title recovery (2.1.2):** If a visible, registered track has its exact
   old `sone-transfer-<nonce>-<index>` basename as title, an empty artist and no
   override, discovery can trigger an exchange even with equal version vectors.

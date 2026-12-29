@@ -8,6 +8,8 @@ import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sone/src/local/audio_metadata.dart';
 import 'package:sone/src/local/local_library.dart';
+import 'package:sone/src/local/remote_lyrics.dart';
+import 'package:sone/src/lyrics.dart';
 import 'package:sone/src/transfer/lan_sync.dart';
 import 'package:sone/src/transfer/lan_sync_controller.dart';
 
@@ -1089,6 +1091,95 @@ void main() {
         );
         expect(receiver.tracks.single.localPath, match);
         expect(sinceImport.elapsed, lessThan(rapidWindow));
+      },
+    );
+  });
+
+  group('Live LAN LRC sidecar sync', () {
+    test(
+      'replicates local .lrc sidecars on scan and saveSidecarLyrics',
+      () async {
+        final root = Directory.systemTemp.createTempSync('sone_live_lrc_');
+        addTearDown(() => root.deleteSync(recursive: true));
+
+        LocalLibraryController open(String side) {
+          final library = LocalLibraryController.openSync(
+            databasePath: '${root.path}/$side/local.sqlite',
+            defaultFolders: const [],
+            readMetadata: (_) async => const AudioMetadata(
+              title: 'Lyrics Song',
+              artist: 'Lyrics Artist',
+              album: '',
+              duration: Duration(minutes: 2),
+            ),
+          );
+          addTearDown(library.close);
+          return library;
+        }
+
+        final sender = open('sender');
+        final receiver = open('receiver');
+        final musicA = Directory('${root.path}/musicA')..createSync();
+        final musicB = Directory('${root.path}/musicB')..createSync();
+        final payload = List<int>.generate(512, (i) => (i * 19 + 3) & 0xFF);
+        final songA = File('${musicA.path}/song-a.mp3')
+          ..writeAsBytesSync(payload);
+        final songB = File('${musicB.path}/song-b.mp3')
+          ..writeAsBytesSync(payload);
+        File(
+          '${musicA.path}/song-a.lrc',
+        ).writeAsStringSync('[00:01.00]First line\n[00:05.00]Second line\n');
+
+        await sender.addFolder(musicA.path, label: 'Music A');
+        await receiver.addFolder(musicB.path, label: 'Music B');
+        await sender.rescan();
+        await receiver.rescan();
+        await _pairLoopbackLibraries(sender, receiver);
+
+        final lrcB = File(sidecarLrcPathFor(songB.path));
+        await _waitForSync(
+          'receiver to receive synced .lrc sidecar',
+          () =>
+              lrcB.existsSync() &&
+              lrcB.readAsStringSync().contains('First line'),
+        );
+        final resolved = await receiver.resolveLyrics(
+          title: 'Lyrics Song',
+          artist: 'Lyrics Artist',
+          album: '',
+          duration: const Duration(minutes: 2),
+          localPath: songB.path,
+        );
+        expect(resolved.status, LyricsOutcomeStatus.found);
+        expect(resolved.lyrics?.source, LyricsSource.sidecar);
+        expect(resolved.lyrics?.syncedLines.first.text, 'First line');
+
+        // Updating sidecar via saveSidecarLyrics replicates to the peer.
+        expect(
+          await sender.saveSidecarLyrics(
+            songA.path,
+            '[00:02.00]Updated line\n',
+          ),
+          isTrue,
+        );
+        await _waitForSync(
+          'receiver to receive updated .lrc sidecar',
+          () => lrcB.readAsStringSync().contains('Updated line'),
+        );
+
+        // Even if disk sidecar is missing (e.g. read-only storage), readSyncedLrc
+        // and resolveLyrics still serve the synced LWW sidecar.
+        lrcB.deleteSync();
+        expect(receiver.readSyncedLrc(songB.path), '[00:02.00]Updated line\n');
+        final fallbackResolved = await receiver.resolveLyrics(
+          title: 'Lyrics Song',
+          artist: 'Lyrics Artist',
+          album: '',
+          duration: const Duration(minutes: 2),
+          localPath: songB.path,
+        );
+        expect(fallbackResolved.lyrics?.source, LyricsSource.sidecar);
+        expect(fallbackResolved.lyrics?.syncedLines.first.text, 'Updated line');
       },
     );
   });

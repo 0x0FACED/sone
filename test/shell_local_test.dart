@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 import 'dart:ui' show PointerDeviceKind;
 
 import 'package:flutter/foundation.dart';
@@ -1670,6 +1671,89 @@ void main() {
         unawaited(playback.dispose());
         await tester.pump();
       }
+    },
+  );
+
+  test(
+    'shareTrack bakes edited title, artist, and custom cover into shared copy',
+    () async {
+      final dir = Directory.systemTemp.createTempSync('sone_share_baked_');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final musicDir = Directory('${dir.path}/Music')..createSync();
+      // Valid minimal MP3 stream (12 MPEG-1 Layer III 128kbps 44.1kHz frames).
+      final mp3Frame = Uint8List(417)
+        ..[0] = 0xFF
+        ..[1] = 0xFB
+        ..[2] = 0x90;
+      final mp3Bytes = BytesBuilder();
+      for (var i = 0; i < 12; i++) {
+        mp3Bytes.add(mp3Frame);
+      }
+      final songFile = File('${musicDir.path}/raw-track.mp3')
+        ..writeAsBytesSync(mp3Bytes.takeBytes());
+      final pngCover = base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAwAAAAMCAIAAADZF8uwAAABmklEQVQY0wXBy47SUBgA4P9cei8gKZcOGY3E0Yw6a5fO3qVb'
+        'X8A3c+UbmGiMGyeROBoGhIIBpnJpej8tnF79PvQlHV8rmuso+s6XFDy9yMJfdrvXfWZeAuTsYLNWSd6+u5pA1J8wq3B0Xqxu'
+        'fopR+ScNGy7jfPYtLImcUf9DEryxt/6oIi/H1voVk6JcTMzF104Na5Mfp1slwO3L5ug2nAvqnkaacY4Fzk+ERAZL1urB1nC'
+        'gLypa3Me8WZ+lQzd1vxdW7tGVJlP5UWkJf6umIZKsjUhlPF+6pXSzKT7hze/yozTfm/Fny7IvMrufH8tTP7olL15f4ya2'
+        'VjGgE35K4HEtOVupltieNUSn4cw8lNHkNF4STO3zXZSXND3CJPV0Ac06g16ww/Oh8KTw0PuHMCLGSCwUsd/dVH4o5FBImp'
+        'SJMTeHQldTzH/0MDB9EZFAj+VAhSsftgCUJcoAMsO+r9oieD3SaZV3P3yuqkoQB8SGRBNhUQLS6+yAmLeMaRQgHT8wqnAF'
+        'tQCgQYsBKoDLcIaAH6nWknCYTP8Dyqje6s5/+nMAAAAASUVORK5CYII=',
+      );
+
+      final local = LocalLibraryController.openSync(
+        databasePath: '${dir.path}/local.sqlite',
+        defaultFolders: [
+          LocalFolder(path: musicDir.path, label: 'Music', addedAtMs: 0),
+        ],
+      );
+      await local.rescan();
+      await local.updateTrackMetadata(
+        path: songFile.path,
+        title: 'Поделиться Треком',
+        artist: 'Сонэ',
+        artworkBytes: pngCover,
+      );
+
+      final playback = PlaybackController(_FakeAudioEngine());
+      late AudioMetadata sharedMeta;
+      Uint8List? sharedArtwork;
+      bool? passedCleanCopy;
+      late String stagedPathSeen;
+      final model = ShellController(
+        playback: playback,
+        localLibrary: local,
+        onShareFile: (path, {title, artist, forceCleanCopy = false}) async {
+          stagedPathSeen = path;
+          passedCleanCopy = forceCleanCopy;
+          sharedMeta = await readAudioMetadata(path);
+          sharedArtwork = await readAudioArtwork(path);
+          return true;
+        },
+      );
+      addTearDown(() async {
+        model.dispose();
+        await playback.dispose();
+        await local.close();
+      });
+
+      debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+      try {
+        final outcome = await model.shareTrack(model.allTracks.single);
+        expect(outcome.ok, isTrue);
+        expect(outcome.copiedText, 'Сонэ - Поделиться Треком.mp3');
+      } finally {
+        debugDefaultTargetPlatformOverride = null;
+      }
+      expect(passedCleanCopy, isTrue);
+      expect(stagedPathSeen, isNot(songFile.path));
+      expect(File(stagedPathSeen).existsSync(), isFalse);
+      expect(sharedMeta.title, 'Поделиться Треком');
+      expect(sharedMeta.artist, 'Сонэ');
+      expect(sharedArtwork, pngCover);
+      // Original library file stays unedited.
+      expect((await readAudioMetadata(songFile.path)).title, 'raw-track');
+      expect(await readAudioArtwork(songFile.path), isNull);
     },
   );
 }

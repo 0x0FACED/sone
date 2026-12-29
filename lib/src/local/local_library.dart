@@ -788,6 +788,7 @@ final class LocalLibraryController extends ChangeNotifier
   String? _error;
   int _generation = 0;
   int _artworkRevision = 0;
+  int _lyricsRevision = 0;
   int _playlistSeq = 0;
   Future<void>? _activeScan;
   _LibraryTransferStore? _activeImport;
@@ -830,6 +831,9 @@ final class LocalLibraryController extends ChangeNotifier
   );
   @override
   int get artworkRevision => _artworkRevision;
+
+  /// Monotonic counter incremented when synced `.lrc` sidecars change.
+  int get lyricsRevision => _lyricsRevision;
 
   /// Stable content digest of the visible local media set: audio signatures
   /// plus custom-cover content hashes. Paths and tag edits are deliberately
@@ -1125,6 +1129,18 @@ final class LocalLibraryController extends ChangeNotifier
     return null;
   }
 
+  /// Whether [path] has persisted title, artist, or custom artwork overrides.
+  bool hasTrackOverride(String path) => _trackOverrides.containsKey(path);
+
+  /// Whether the user explicitly cleared custom/embedded cover art for [path].
+  bool isCoverCleared(String path) {
+    if (_disposed) return false;
+    final override = _trackOverrides[path];
+    if (override != null && override.artworkPath.isNotEmpty) return false;
+    final sig = _audioSigByPath[path] ?? '';
+    return sig.isNotEmpty && _coverHash(sig) == '';
+  }
+
   /// Resolves the highest-priority artwork bytes for [track] across custom
   /// overrides, embedded tags, and remote artwork caches.
   Future<Uint8List?> resolveTrackArtwork(
@@ -1189,6 +1205,106 @@ final class LocalLibraryController extends ChangeNotifier
       entityId: 'art:sig:$audioSig',
       payload: {'audioSig': audioSig, 'artworkHash': hash},
     );
+  }
+
+  ({String lrc, String hash})? _lrcState(String audioSig) {
+    if (audioSig.isEmpty) return null;
+    final entry = syncEngine.stateFor(
+      SyncOpKind.trackMeta,
+      'lrc:sig:$audioSig',
+    );
+    final lrc = entry?.payload['lrc'];
+    final hash = entry?.payload['lrcHash'];
+    if (lrc is String && hash is String) {
+      return (lrc: lrc, hash: hash);
+    }
+    return null;
+  }
+
+  /// Returns the synced `.lrc` content for [audioPath], if available in LAN LWW state.
+  String? readSyncedLrc(String audioPath) {
+    if (_disposed || audioPath.isEmpty) return null;
+    final sig = _audioSigByPath[audioPath] ?? _audioSigForPath(audioPath);
+    final state = _lrcState(sig);
+    if (state == null || state.lrc.isEmpty) return null;
+    return state.lrc;
+  }
+
+  /// Saves [lrcContent] to the adjacent `.lrc` file (best-effort) and
+  /// replicates it across paired LAN peers.
+  Future<bool> saveSidecarLyrics(String audioPath, String lrcContent) async {
+    if (_disposed || audioPath.isEmpty || lrcContent.isEmpty) return false;
+    final bytes = utf8.encode(lrcContent);
+    if (bytes.length > 512 * 1024) return false;
+    if (parseLrc(lrcContent, source: LyricsSource.sidecar) == null) {
+      return false;
+    }
+    final audioSig = _audioSigForPath(audioPath);
+    final hash = sha256.convert(bytes).toString();
+    if (audioSig.isNotEmpty) {
+      syncEngine.store.runInTransaction(() {
+        syncEngine.recordLocal(
+          kind: SyncOpKind.trackMeta,
+          entityId: 'lrc:sig:$audioSig',
+          payload: {'audioSig': audioSig, 'lrc': lrcContent, 'lrcHash': hash},
+        );
+      });
+    }
+    final wrote = writeSidecarLrcSync(audioPath, lrcContent);
+    _lyricsRevision++;
+    notifyListeners();
+    return wrote || audioSig.isNotEmpty;
+  }
+
+  void _applyWinningSyncedLrcForPaths(Iterable<String> paths) {
+    for (final path in paths) {
+      final sig = _audioSigByPath[path] ?? _audioSigForPath(path);
+      if (sig.isEmpty) continue;
+      final state = _lrcState(sig);
+      if (state == null) continue;
+      if (state.lrc.isEmpty) {
+        deleteSidecarLrcSync(path);
+      } else {
+        final existing = readRawSidecarLrcSync(path);
+        final existingHash = existing == null
+            ? ''
+            : sha256.convert(utf8.encode(existing)).toString();
+        if (existingHash != state.hash) {
+          writeSidecarLrcSync(path, state.lrc);
+        }
+      }
+    }
+  }
+
+  void _syncLocalSidecarLrcForPaths(Iterable<String> paths) {
+    final toRecord = <({String audioSig, String lrc, String hash})>[];
+    final seenSigs = <String>{};
+    for (final path in paths) {
+      final sig = _audioSigByPath[path] ?? _audioSigForPath(path);
+      if (sig.isEmpty || !seenSigs.add(sig)) continue;
+      final raw = readRawSidecarLrcSync(path);
+      if (raw == null) continue;
+      final bytes = utf8.encode(raw);
+      final hash = sha256.convert(bytes).toString();
+      final existing = _lrcState(sig);
+      if (existing == null || existing.hash != hash) {
+        toRecord.add((audioSig: sig, lrc: raw, hash: hash));
+      }
+    }
+    if (toRecord.isEmpty) return;
+    syncEngine.store.runInTransaction(() {
+      for (final item in toRecord) {
+        syncEngine.recordLocal(
+          kind: SyncOpKind.trackMeta,
+          entityId: 'lrc:sig:${item.audioSig}',
+          payload: {
+            'audioSig': item.audioSig,
+            'lrc': item.lrc,
+            'lrcHash': item.hash,
+          },
+        );
+      }
+    });
   }
 
   // Pre-versioning edits could be acknowledged without installing the image.
@@ -2178,6 +2294,9 @@ final class LocalLibraryController extends ChangeNotifier
             }
             continue;
           }
+          if (op.entityId.startsWith('lrc:sig:')) {
+            continue;
+          }
           final title = op.payload['title'];
           final artist = op.payload['artist'];
           if (title is String && artist is String) {
@@ -2279,8 +2398,15 @@ final class LocalLibraryController extends ChangeNotifier
     if (_disposed || ops.isEmpty) return;
     final previousRemoved = Set<String>.of(_removedPaths);
     final removedCovers = <String>{};
+    final syncedLrcSigs = <String>{};
     for (final op in ops) {
-      if (op.kind != SyncOpKind.trackMeta || op.payload['artworkHash'] != '') {
+      if (op.kind != SyncOpKind.trackMeta) continue;
+      if (op.entityId.startsWith('lrc:sig:')) {
+        final sig = op.entityId.substring('lrc:sig:'.length);
+        if (sig.isNotEmpty) syncedLrcSigs.add(sig);
+        continue;
+      }
+      if (op.payload['artworkHash'] != '') {
         continue;
       }
       for (final path in _resolveSyncTrackTargets(op)) {
@@ -2292,6 +2418,20 @@ final class LocalLibraryController extends ChangeNotifier
     if (removedCovers.isNotEmpty) {
       _artworkRevision++;
       _deleteUnusedCovers(removedCovers);
+    }
+    if (syncedLrcSigs.isNotEmpty) {
+      for (final sig in syncedLrcSigs) {
+        final state = _lrcState(sig);
+        if (state == null) continue;
+        for (final path in _allLocalPathsForAudioSig(sig)) {
+          if (state.lrc.isEmpty) {
+            deleteSidecarLrcSync(path);
+          } else {
+            writeSidecarLrcSync(path, state.lrc);
+          }
+        }
+      }
+      _lyricsRevision++;
     }
     final restoredAny = previousRemoved.any(
       (path) => !_removedPaths.contains(path),
@@ -2407,16 +2547,34 @@ final class LocalLibraryController extends ChangeNotifier
     String? localPath,
     bool forceRefresh = false,
     bool Function()? isCancelled,
-  }) => _remoteLyrics.resolve(
-    title: title,
-    artist: artist,
-    album: album,
-    duration: duration,
-    localPath: localPath,
-    allowNetwork: _remoteLyricsEnabled,
-    forceRefresh: forceRefresh,
-    isCancelled: isCancelled,
-  );
+  }) async {
+    if (localPath != null && localPath.isNotEmpty) {
+      final diskSidecar = await readSidecarLyrics(localPath);
+      if (_disposed || (isCancelled?.call() ?? false)) {
+        return const LyricsLookupResult.notFound();
+      }
+      if (diskSidecar != null) {
+        return LyricsLookupResult.found(diskSidecar);
+      }
+      final syncedLrc = readSyncedLrc(localPath);
+      if (syncedLrc != null) {
+        final parsed = parseLrc(syncedLrc, source: LyricsSource.sidecar);
+        if (parsed != null) {
+          return LyricsLookupResult.found(parsed);
+        }
+      }
+    }
+    return _remoteLyrics.resolve(
+      title: title,
+      artist: artist,
+      album: album,
+      duration: duration,
+      localPath: null,
+      allowNetwork: _remoteLyricsEnabled,
+      forceRefresh: forceRefresh,
+      isCancelled: isCancelled,
+    );
+  }
 
   void _ensureSchema() {
     _db.execute('''
@@ -3257,6 +3415,10 @@ final class LocalLibraryController extends ChangeNotifier
     _generation++;
     _refreshClearedCovers(oldArt);
     _reloadFromDb();
+    if (!tombstoned.contains(file.path)) {
+      _applyWinningSyncedLrcForPaths([file.path]);
+      _syncLocalSidecarLrcForPaths([file.path]);
+    }
     if (!isTransferredMedia && !tombstoned.contains(file.path)) {
       _enqueuePendingSyncMedia([file.path]);
     }
@@ -4237,6 +4399,15 @@ final class LocalLibraryController extends ChangeNotifier
     }
 
     _refreshClearedCovers(oldArt);
+    if (toUpsert.isNotEmpty || toBackfillSig.isNotEmpty) {
+      final activeReconciled = [
+        for (final item in toUpsert)
+          if (!tombstoned.contains(item.path)) item.path,
+        for (final item in toBackfillSig)
+          if (!tombstoned.contains(item.path)) item.path,
+      ];
+      _applyWinningSyncedLrcForPaths(activeReconciled);
+    }
     if (!isManaged && changedMediaPaths.isNotEmpty) {
       _enqueuePendingSyncMedia([
         for (final path in changedMediaPaths)
@@ -4246,6 +4417,9 @@ final class LocalLibraryController extends ChangeNotifier
     if (toDelete.isNotEmpty) _removePendingSyncMedia(toDelete);
     if (!_disposed && generation == _generation) {
       _reloadFromDb();
+      _syncLocalSidecarLrcForPaths([
+        for (final track in _tracks) ?track.localPath,
+      ]);
       notifyListeners();
     }
   }

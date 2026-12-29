@@ -2125,6 +2125,9 @@ final class _LibraryTransferStore {
         _library._reconcileSyncLwwForPaths(touched, oldArt);
       }
       _db.execute('COMMIT');
+      if (preserveSyncState && touched.isNotEmpty) {
+        _library._applyWinningSyncedLrcForPaths(touched);
+      }
       return (
         touchedTracks: touched.toList(),
         favorites: favorites.toList(),

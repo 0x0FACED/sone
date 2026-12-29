@@ -24,6 +24,52 @@ String sidecarLrcPathFor(String audioPath) {
   return '$audioPath.lrc';
 }
 
+/// Reads and validates an adjacent `.lrc` file synchronously, returning its raw
+/// UTF-8 text or `null` when missing, oversized, or unparseable.
+String? readRawSidecarLrcSync(String audioPath) {
+  final file = File(sidecarLrcPathFor(audioPath));
+  try {
+    if (!file.existsSync()) return null;
+    final len = file.lengthSync();
+    if (len <= 0 || len > _maxSidecarBytes) return null;
+    final raw = utf8.decode(file.readAsBytesSync(), allowMalformed: true);
+    if (parseLrc(raw, source: LyricsSource.sidecar) == null) return null;
+    return raw;
+  } on FileSystemException {
+    return null;
+  }
+}
+
+/// Atomically writes [lrcContent] to the `.lrc` sidecar alongside [audioPath].
+/// Returns `false` if the target directory is not writable.
+bool writeSidecarLrcSync(String audioPath, String lrcContent) {
+  final target = File(sidecarLrcPathFor(audioPath));
+  final temp = File('${target.path}.tmp');
+  try {
+    temp.writeAsStringSync(lrcContent, flush: true);
+    temp.renameSync(target.path);
+    return true;
+  } on FileSystemException {
+    try {
+      if (temp.existsSync()) temp.deleteSync();
+    } on FileSystemException {
+      // Ignore temp cleanup failure.
+    }
+    return false;
+  }
+}
+
+/// Quietly removes the `.lrc` sidecar alongside [audioPath], if present.
+bool deleteSidecarLrcSync(String audioPath) {
+  final target = File(sidecarLrcPathFor(audioPath));
+  try {
+    if (target.existsSync()) target.deleteSync();
+    return true;
+  } on FileSystemException {
+    return false;
+  }
+}
+
 /// Reads and parses an adjacent `.lrc` file for a local audio track, if present.
 Future<TrackLyrics?> readSidecarLyrics(String audioPath) async {
   final file = File(sidecarLrcPathFor(audioPath));

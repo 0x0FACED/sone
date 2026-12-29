@@ -538,6 +538,11 @@ final class LanSyncController extends ChangeNotifier {
   void _handlePeerPaired(SyncPeer peer) {
     _metadataRequests.remove(peer.deviceId);
     localLibrary.upsertSyncPeer(peer);
+    if (peer.syncEnabled && peer.hasEndpoint) {
+      _syncOps(peer).ignore();
+      unawaited(_pushPendingMedia(peer));
+    }
+    _maybeAutoSync();
   }
 
   void _handlePeerSeen(
