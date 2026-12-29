@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 
+#include "audio_ducking.h"
 #include "flutter/generated_plugin_registrant.h"
 #include <flutter/method_channel.h>
 #include <flutter/standard_method_codec.h>
@@ -77,6 +78,8 @@ bool FlutterWindow::OnCreate() {
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
   media_controls_ = std::make_unique<MediaControls>(
       GetHandle(), flutter_controller_->engine()->messenger());
+  audio_ducking_ = std::make_unique<AudioDucking>(
+      GetHandle(), flutter_controller_->engine()->messenger());
 
   auto share_channel =
       std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
@@ -113,6 +116,7 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  audio_ducking_.reset();
   media_controls_.reset();
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
@@ -126,6 +130,9 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
   if (media_controls_ && media_controls_->HandleMessage(message, wparam)) {
+    return 0;
+  }
+  if (audio_ducking_ && audio_ducking_->HandleMessage(message, wparam, lparam)) {
     return 0;
   }
   // Give Flutter, including plugins, an opportunity to handle window messages.

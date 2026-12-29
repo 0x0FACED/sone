@@ -171,6 +171,7 @@ enum PlaybackFocusEvent {
 }
 
 abstract interface class PlaybackFocus {
+  double get duckVolumeFactor;
   Stream<PlaybackFocusEvent> get interruptions;
   Future<bool> request(bool Function() canStart);
   Future<void> abandon();
@@ -183,7 +184,8 @@ final class PlaybackController {
     bool advanceOnEnd = false,
     PlaybackFocus? focus,
   }) : _advanceOnEnd = advanceOnEnd,
-       _focus = focus {
+       _focus = focus,
+       _duckVolumeFactor = focus?.duckVolumeFactor {
     _events = _engine.events.listen(_onAudioEvent);
     _interruptions = focus?.interruptions.listen(_onFocusEvent);
   }
@@ -211,6 +213,7 @@ final class PlaybackController {
   bool _disposed = false;
   bool _hasFocus = false;
   bool _ducked = false;
+  double? _duckVolumeFactor;
   bool _resumeAfterFocusGain = false;
   int _pauseGeneration = 0;
   PlaybackStatus _intent = PlaybackStatus.stopped;
@@ -227,10 +230,28 @@ final class PlaybackController {
   static const _maxCrossfade = Duration(seconds: 6);
   static const _prepareLead = Duration(seconds: 4);
   static const _minCrossfadeRemaining = Duration(milliseconds: 250);
-  static const double _duckVolumeFactor = 0.2;
 
-  double get _effectiveVolume =>
-      state.volume * (_ducked ? _duckVolumeFactor : 1.0);
+  double _effectiveVolume(double volume) =>
+      _ducked ? volume * _duckVolumeFactor! : volume;
+
+  /// The percentage of the user's volume kept while ducked, if supported.
+  int? get duckingVolumePercent {
+    final factor = _duckVolumeFactor;
+    return factor == null ? null : (factor * 100).round();
+  }
+
+  Future<void> setDuckingVolumePercent(int percent) async {
+    final factor = percent.clamp(0, 100) / 100;
+    if (_disposed || _duckVolumeFactor == null || _duckVolumeFactor == factor) {
+      return;
+    }
+    _duckVolumeFactor = factor;
+    if (!_ducked) return;
+    await _serialize(() async {
+      if (_disposed || !_ducked || _duckVolumeFactor != factor) return;
+      await _applyFocusVolume();
+    });
+  }
 
   void _onFocusEvent(PlaybackFocusEvent event) {
     switch (event) {
@@ -285,15 +306,18 @@ final class PlaybackController {
   Future<void> _setDucked(bool ducked) async {
     if (_disposed || _ducked == ducked) return;
     _ducked = ducked;
-    final volume = _effectiveVolume;
     await _serialize(() async {
       if (_disposed || _ducked != ducked) return;
-      try {
-        await _engine.setVolume(volume);
-      } catch (_) {
-        // Focus ducking is best-effort; retain playback state.
-      }
+      await _applyFocusVolume();
     });
+  }
+
+  Future<void> _applyFocusVolume() async {
+    try {
+      await _engine.setVolume(_effectiveVolume(state.volume));
+    } catch (_) {
+      // Focus volume changes are best-effort; retain playback state.
+    }
   }
 
   Future<void> _handleFocusRestore() async {
@@ -636,7 +660,7 @@ final class PlaybackController {
     await _serialize(() async {
       if (_disposed || value == state.volume) return;
       try {
-        await _engine.setVolume(value * (_ducked ? _duckVolumeFactor : 1.0));
+        await _engine.setVolume(_effectiveVolume(value));
       } catch (_) {
         if (!_disposed) {
           throw const PlaybackException('Could not change playback volume.');
@@ -860,11 +884,7 @@ final class PlaybackController {
   Future<void> _releaseFocus() async {
     if (_ducked) {
       _ducked = false;
-      try {
-        await _engine.setVolume(state.volume);
-      } catch (_) {
-        // Ignore volume restoration failure while releasing focus.
-      }
+      await _applyFocusVolume();
     }
     if (!_hasFocus) return;
     _hasFocus = false;

@@ -173,6 +173,30 @@ stream moves between healthy outputs. MPRIS advertises the controller
 state; the compositor or keyboard daemon chooses which player receives
 global media keys.
 
+Desktop ducking is advisory: `DesktopAudioFocus` sends duck/restore events to
+the same controller without requesting exclusive access or changing the mixer.
+`ducking_volume_percent` in device-local `local_meta` controls how much of
+the current master volume is retained (0–100%, default 70% on desktop,
+20% on Android). These are libmpv slider units, not linear amplitude.
+Android requests duck callbacks instead of automatic attenuation so Sone
+can apply the same preference. Changes during an interruption update the
+engine immediately; the master volume and MPRIS stay unchanged.
+
+On Linux the route monitor
+checks for active, unmuted Telegram, event, notification or communication
+streams on Sone's actual sink. Windows and macOS publish aggregate activity
+over `dev.sone.sone/audio_ducking` only while playback holds focus:
+
+- Windows Core Audio watches Telegram.exe and system-sounds sessions across
+  render endpoints, using peak meters to distinguish silence from playback.
+- macOS 14.2+ uses Core Audio process output state for Telegram and known
+  system sound/notification services. Older versions play without ducking.
+
+These are stream signals, not an Android-style focus grant: Telegram video
+can also trigger ducking, a running silent stream may count on Linux/macOS,
+and very short or unlabelled notifications can be missed. No audio capture
+or message access is needed.
+
 On macOS, the same MIT `audio_service` dependency exposes Now Playing and
 receives commands from `MPRemoteCommandCenter`. It does not use Android's
 foreground/focus handshake. On Windows, the runner uses

@@ -3,6 +3,8 @@ import Darwin
 import FlutterMacOS
 
 class MainFlutterWindow: NSWindow {
+  private var audioDuckingChannel: FlutterEventChannel?
+
   override func awakeFromNib() {
     // On failed exec, Dart can write to a closed exit pipe. Let it handle
     // EPIPE instead of terminating Sone (dart-lang/sdk#62679).
@@ -14,6 +16,13 @@ class MainFlutterWindow: NSWindow {
     self.setFrame(windowFrame, display: true)
 
     RegisterGeneratedPlugins(registry: flutterViewController)
+
+    let audioDuckingChannel = FlutterEventChannel(
+      name: "dev.sone.sone/audio_ducking",
+      binaryMessenger: flutterViewController.engine.binaryMessenger
+    )
+    audioDuckingChannel.setStreamHandler(AudioDuckingStreamHandler())
+    self.audioDuckingChannel = audioDuckingChannel
 
     let shareChannel = FlutterMethodChannel(
       name: "dev.sone.sone/desktop_share",
@@ -32,5 +41,9 @@ class MainFlutterWindow: NSWindow {
     }
 
     super.awakeFromNib()
+  }
+
+  deinit {
+    audioDuckingChannel?.setStreamHandler(nil)
   }
 }

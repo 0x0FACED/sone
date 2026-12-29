@@ -247,6 +247,13 @@ final class _SettingsViewState extends State<SettingsView> {
                   onChanged: (seconds) =>
                       model.setCrossfade(durationSeconds: seconds),
                 ),
+                if (model.duckingVolumePercent case final percent?)
+                  _DuckingVolumePanel(
+                    percent: percent,
+                    onChanged: (value) =>
+                        model.setDuckingVolumePercent(value, persist: false),
+                    onChangeEnd: model.setDuckingVolumePercent,
+                  ),
                 _NavigationRow(
                   key: const ValueKey('settings-eq-row'),
                   icon: Icons.equalizer_rounded,
@@ -911,21 +918,97 @@ final class _CrossfadeDurationPanel extends StatelessWidget {
                     s <= CrossfadePrefs.maxDurationSeconds;
                     s++
                   )
-                    Text(
-                      l10n.crossfadeSeconds(s),
-                      style: SoneType.time.copyWith(
-                        fontWeight: s == seconds
-                            ? FontWeight.w700
-                            : FontWeight.w500,
-                        color: s == seconds && enabled
-                            ? palette.accent
-                            : SonePalette.dim,
+                    Flexible(
+                      child: Text(
+                        l10n.crossfadeSeconds(s),
+                        textAlign: TextAlign.center,
+                        style: SoneType.time.copyWith(
+                          fontWeight: s == seconds
+                              ? FontWeight.w700
+                              : FontWeight.w500,
+                          color: s == seconds && enabled
+                              ? palette.accent
+                              : SonePalette.dim,
+                        ),
                       ),
                     ),
                 ],
               ),
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+final class _DuckingVolumePanel extends StatelessWidget {
+  const _DuckingVolumePanel({
+    required this.percent,
+    required this.onChanged,
+    required this.onChangeEnd,
+  });
+
+  final int percent;
+  final ValueChanged<int> onChanged;
+  final ValueChanged<int> onChangeEnd;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final title = l10n.duckingVolumeTitle;
+    final hint = l10n.duckingVolumeHint;
+    return MergeSemantics(
+      child: Semantics(
+        label: title,
+        hint: hint,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(
+            horizontal: SoneSpace.lg,
+            vertical: SoneSpace.md,
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              ExcludeSemantics(
+                child: Row(
+                  spacing: SoneSpace.sm,
+                  children: [
+                    Expanded(
+                      child: Text(
+                        title,
+                        style: SoneType.body.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    Text(
+                      l10n.percent(percent),
+                      style: SoneType.time.copyWith(
+                        color: SonePalette.of(context).accent,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              SliderTheme(
+                data: SliderTheme.of(
+                  context,
+                ).copyWith(tickMarkShape: SliderTickMarkShape.noTickMark),
+                child: Slider(
+                  key: const ValueKey('ducking-volume-slider'),
+                  value: percent.toDouble(),
+                  max: 100,
+                  divisions: 100,
+                  semanticFormatterCallback: (value) =>
+                      l10n.percent(value.round()),
+                  onChanged: (value) => onChanged(value.round()),
+                  onChangeEnd: (value) => onChangeEnd(value.round()),
+                ),
+              ),
+              ExcludeSemantics(child: Text(hint, style: SoneType.caption)),
+            ],
+          ),
         ),
       ),
     );
@@ -1578,11 +1661,20 @@ final class _BrandIdentityHeader extends StatelessWidget {
         horizontal: SoneSpace.lg,
         vertical: SoneSpace.md,
       ),
-      child: Row(
+      child: Wrap(
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        runSpacing: SoneSpace.sm,
         spacing: SoneSpace.md,
         children: [
-          const SoneMark(size: 36),
-          const Expanded(child: Text('Sone', style: SoneType.wordmark)),
+          const Row(
+            mainAxisSize: MainAxisSize.min,
+            spacing: SoneSpace.md,
+            children: [
+              SoneMark(size: 36),
+              Text('Sone', style: SoneType.wordmark),
+            ],
+          ),
           Column(
             crossAxisAlignment: CrossAxisAlignment.end,
             spacing: 2,

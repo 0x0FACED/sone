@@ -102,6 +102,11 @@ from Telegram. Local files need no account and play offline.
   loss and resumes when focus returns, pauses when another app takes focus or
   headphones are unplugged, and pauses on Linux when the active audio output
   disappears.
+- **Audio ducking.** In **Settings → Playback**, choose how much of the
+  current volume to keep during interruptions (0% mutes music, 100% disables
+  ducking). The setting stays on this device. Android uses audio focus.
+  Linux, Windows and macOS 14.2+ detect Telegram audio (including videos)
+  and system sounds; unlabelled notifications may be missed.
 - **Share tracks.** The track menu can open the Android system share sheet, copy
   the audio file to the desktop clipboard under a readable name, or send a local
   track directly to another Sone device on the local network.

@@ -148,6 +148,9 @@ final class ShellController extends ChangeNotifier {
         equalizerOverride ?? localLibrary?.equalizerPrefs ?? EqualizerPrefs();
     _playback.setEqualizer(equalizer.value);
     if (localLibrary != null) {
+      if (localLibrary.duckingVolumePercent case final percent?) {
+        _run(_playback.setDuckingVolumePercent(percent));
+      }
       _playback.setShuffle(localLibrary.shuffle);
       _playback.setRepeat(localLibrary.repeat);
       final rate = normalizePlaybackRate(localLibrary.playbackRate);
@@ -268,6 +271,7 @@ final class ShellController extends ChangeNotifier {
   bool get shuffle => _state.shuffle;
   RepeatMode get repeat => _state.repeat;
   double get volume => _state.volume;
+  int? get duckingVolumePercent => _playback.duckingVolumePercent;
   double get playbackRate => _state.playbackRate;
   ShellTrack? get current => _current;
   bool get miniPlayerVisible => _current != null && !_miniPlayerDismissed;
@@ -728,6 +732,17 @@ final class ShellController extends ChangeNotifier {
       unawaited(_localLibrary?.setCrossfadePrefs(next));
     }
     notifyListeners();
+  }
+
+  void setDuckingVolumePercent(int percent, {bool persist = true}) {
+    final previous = duckingVolumePercent;
+    if (previous == null) return;
+    final next = percent.clamp(0, 100);
+    if (previous != next) {
+      _run(_playback.setDuckingVolumePercent(next));
+      notifyListeners();
+    }
+    if (persist) _localLibrary?.setDuckingVolumePercent(next);
   }
 
   void setNetworkProxy(NetworkProxyPrefs prefs) {

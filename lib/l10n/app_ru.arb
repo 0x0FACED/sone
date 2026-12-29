@@ -337,6 +337,8 @@
   "crossfadeDuration": "Длительность перехода",
   "crossfadeSeconds": "{seconds} с",
   "@crossfadeSeconds": {"placeholders": {"seconds": {"type": "int"}}},
+  "duckingVolumeTitle": "Громкость при приглушении",
+  "duckingVolumeHint": "Сколько оставить от текущей громкости во время уведомлений и голосовых. 0% — тишина, 100% — без приглушения.",
   "equalizerTitle": "Эквалайзер",
   "equalizerHint": "5 полос на телефоне, 10 на десктопе и свои пресеты.",
   "equalizerOff": "Выкл",

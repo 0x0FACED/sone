@@ -363,6 +363,8 @@
   "crossfadeDuration": "Transition duration",
   "crossfadeSeconds": "{seconds} s",
   "@crossfadeSeconds": {"placeholders": {"seconds": {"type": "int"}}},
+  "duckingVolumeTitle": "Volume while ducked",
+  "duckingVolumeHint": "How much of your current volume to keep during notifications and voice messages. 0% mutes music, 100% disables ducking.",
   "equalizerTitle": "Equalizer",
   "equalizerHint": "5 bands on phone, 10 bands on desktop with presets.",
   "equalizerOff": "Off",

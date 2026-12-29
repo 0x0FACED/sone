@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sone/src/library.dart';
+import 'package:sone/src/platform/desktop_audio_focus.dart';
 import 'package:sone/src/playback.dart';
 import 'package:sone/src/playback_rate.dart';
 
@@ -248,6 +249,38 @@ void main() {
     expect(playback.state.status, PlaybackStatus.paused);
   });
 
+  test(
+    'desktop ducking cannot survive pause or a lost activity stream',
+    () async {
+      await playback.dispose();
+      engine = _FakeAudio();
+      final activity = StreamController<bool>.broadcast(sync: true);
+      addTearDown(activity.close);
+      playback = PlaybackController(
+        engine,
+        focus: DesktopAudioFocus(activity: activity.stream),
+      );
+      expect(playback.duckingVolumePercent, 70);
+      await playback.setQueue([_firstFile]);
+      activity.add(true);
+      await waitFor(() => engine.volume < 1);
+      expect(engine.volume, closeTo(0.7, 1e-9));
+      await playback.pause();
+      expect(engine.volume, 1);
+      expect(activity.hasListener, isFalse);
+      activity.add(true);
+      await playback.play();
+      expect(engine.volume, 1);
+      final change = playback.setVolume(0.5);
+      activity.add(true);
+      await change;
+      await waitFor(() => engine.volume < 0.5);
+      await activity.close();
+      await waitFor(() => engine.volume == 0.5);
+      expect(playback.state.status, PlaybackStatus.playing);
+    },
+  );
+
   group('platform audio focus', () {
     late _FakeFocus focus;
 
@@ -333,6 +366,7 @@ void main() {
     test(
       'ducking lowers engine volume and restore keeps the user volume',
       () async {
+        expect(playback.duckingVolumePercent, 20);
         await playback.setVolume(0.8);
         await playback.setQueue([_firstFile]);
         expect(playback.state.status, PlaybackStatus.playing);
@@ -355,11 +389,51 @@ void main() {
     );
 
     test(
+      'ducking uses the latest remaining volume without changing user volume',
+      () async {
+        await playback.setVolume(0.8);
+        await playback.setQueue([_firstFile]);
+        await playback.setDuckingVolumePercent(25);
+        expect(engine.volume, 0.8);
+
+        focus.duck();
+        await playback.setVolume(0.8);
+        expect(engine.volume, closeTo(0.2, 1e-9));
+
+        await playback.setDuckingVolumePercent(0);
+        expect(engine.volume, 0);
+        await playback.setVolume(0.6);
+        expect(playback.state.volume, 0.6);
+        expect(engine.volume, 0);
+        expect(playback.state.status, PlaybackStatus.playing);
+
+        await playback.setDuckingVolumePercent(100);
+        expect(engine.volume, 0.6);
+        await playback.setDuckingVolumePercent(50);
+        expect(engine.volume, closeTo(0.3, 1e-9));
+
+        final change = playback.setDuckingVolumePercent(40);
+        focus.restore();
+        await change;
+        await playback.setVolume(0.6);
+        expect(engine.volume, 0.6);
+        expect(playback.state.volume, 0.6);
+
+        focus.duck();
+        await playback.setVolume(0.6);
+        expect(engine.volume, closeTo(0.24, 1e-9));
+      },
+    );
+
+    test(
       'transient focus loss pauses without releasing focus and resumes on gain',
       () async {
         await playback.setQueue([_firstFile]);
         expect(focus.requests, 1);
         expect(engine.playing, isTrue);
+        focus.duck();
+        await playback.setVolume(1);
+        expect(engine.volume, closeTo(0.2, 1e-9));
 
         focus.transientInterrupt();
         await waitFor(
@@ -375,6 +449,7 @@ void main() {
         );
         expect(focus.releases, 0);
         expect(engine.playCount, 2);
+        expect(engine.volume, 1);
       },
     );
 
@@ -795,6 +870,9 @@ final class _FakeFocus implements PlaybackFocus {
   Completer<bool>? pending;
   Completer<void>? requested;
   Completer<void>? released;
+
+  @override
+  double get duckVolumeFactor => 0.2;
 
   @override
   Stream<PlaybackFocusEvent> get interruptions => _interruptions.stream;

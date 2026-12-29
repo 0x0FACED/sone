@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sone/src/library.dart';
+import 'package:sone/src/platform/desktop_audio_focus.dart';
 import 'package:sone/src/platform/linux_audio_route.dart';
 import 'package:sone/src/playback.dart';
 
@@ -11,11 +12,13 @@ void main() {
     late Directory directory;
     late PlaybackController playback;
     late _Audio engine;
+    late DesktopAudioFocus focus;
 
     setUp(() async {
       directory = await Directory.systemTemp.createTemp('sone-route-test-');
       engine = _Audio();
-      playback = PlaybackController(engine);
+      focus = DesktopAudioFocus();
+      playback = PlaybackController(engine, focus: focus);
       addTearDown(() => directory.deleteSync(recursive: true));
       addTearDown(playback.dispose);
     });
@@ -33,7 +36,11 @@ esac
 ''');
       snapshot.writeAsStringSync(_pulse(10, [10, 11, 12, 13]));
       await _play(playback);
-      final monitor = LinuxAudioRouteMonitor.start(playback, pactl: pactl);
+      final monitor = LinuxAudioRouteMonitor.start(
+        playback,
+        onDucking: focus.update,
+        pactl: pactl,
+      );
       addTearDown(monitor.close);
       await _until(() => lists.lengthSync() >= 2);
 
@@ -57,6 +64,89 @@ esac
       await _until(() => playback.state.status == PlaybackStatus.paused);
       expect(engine.pauses, 1);
     });
+
+    test(
+      'only audible interruptions on the same output duck until the last ends',
+      () async {
+        final events = _file(directory, 'events')..createSync();
+        final snapshot = _file(directory, 'snapshot');
+        final pactl = await _executable(directory, 'pactl', r'''
+case "$1" in
+  subscribe) exec tail -n +1 -s .01 -f "${0%/*}/events" ;;
+  -f) cat "${0%/*}/snapshot" ;;
+  *) exit 1 ;;
+esac
+''');
+        void update({bool voice = false, bool notification = false}) {
+          snapshot.writeAsStringSync(
+            _pulse(
+              10,
+              [10, 11],
+              extra: [
+                {
+                  'sink': 10,
+                  'corked': !voice,
+                  'properties': {'application.name': 'Telegram Desktop'},
+                },
+                if (notification)
+                  {
+                    'sink': 10,
+                    'corked': false,
+                    'properties': {'media.role': 'event'},
+                  },
+                {
+                  'sink': 11,
+                  'corked': false,
+                  'properties': {'media.role': 'phone'},
+                },
+                {
+                  'sink': 10,
+                  'corked': false,
+                  'mute': true,
+                  'properties': {'media.role': 'event'},
+                },
+                {
+                  'sink': 10,
+                  'corked': false,
+                  'properties': {'media.role': 'music'},
+                },
+              ],
+            ),
+          );
+          events.writeAsStringSync(
+            "Event 'change' on sink-input #21\n",
+            mode: FileMode.append,
+          );
+        }
+
+        update(voice: true, notification: true);
+        await _play(playback);
+        var observations = 0;
+        final monitor = LinuxAudioRouteMonitor.start(
+          playback,
+          onDucking: (duck) {
+            observations++;
+            focus.update(duck);
+          },
+          pactl: pactl,
+        );
+        addTearDown(monitor.close);
+        await _until(() => engine.volume < 1);
+        final before = observations;
+        update(voice: true);
+        await _until(() => observations > before);
+        await playback.setVolume(0.6);
+        expect(engine.volume, closeTo(0.42, 0.001));
+        expect(playback.state.volume, 0.6);
+        update();
+        await _until(() => engine.volume == 0.6);
+        update(notification: true);
+        await _until(() => engine.volume < 0.6);
+        await monitor.close();
+        await _until(() => engine.volume == 0.6);
+        expect(playback.state.status, PlaybackStatus.playing);
+      },
+    );
 
     test('native PipeWire jack loss survives an active port switch', () async {
       final events = _file(directory, 'events')..createSync();
@@ -104,6 +194,7 @@ exec tail -n +1 -s .01 -f "$root/events"
       await _play(playback);
       final monitor = LinuxAudioRouteMonitor.start(
         playback,
+        onDucking: focus.update,
         pactl: _file(directory, 'missing-pactl').path,
         pwDump: pwDump,
       );
@@ -161,7 +252,11 @@ esac
           }),
         );
         await _play(playback);
-        final monitor = LinuxAudioRouteMonitor.start(playback, pactl: pactl);
+        final monitor = LinuxAudioRouteMonitor.start(
+          playback,
+          onDucking: focus.update,
+          pactl: pactl,
+        );
         addTearDown(monitor.close);
         await _until(() => lists.lengthSync() >= 2);
 
@@ -202,7 +297,11 @@ Future<void> _until(bool Function() predicate) async {
   }
 }
 
-String _pulse(int sink, List<int> sinks) => jsonEncode({
+String _pulse(
+  int sink,
+  List<int> sinks, {
+  List<Map<String, Object?>> extra = const [],
+}) => jsonEncode({
   'sinks': [
     for (final id in sinks) {'index': id, 'name': 'output-$id'},
   ],
@@ -214,6 +313,7 @@ String _pulse(int sink, List<int> sinks) => jsonEncode({
   ],
   'cards': [],
   'sink_inputs': [
+    ...extra,
     {
       'index': 20,
       'sink': 11,
@@ -285,6 +385,7 @@ Future<void> _play(PlaybackController playback) => playback.setQueue([
 
 final class _Audio implements AudioEngine {
   var pauses = 0;
+  double volume = 1;
 
   @override
   Stream<AudioEvent> get events => const Stream.empty();
@@ -308,7 +409,9 @@ final class _Audio implements AudioEngine {
   Future<Duration?> seek(Duration position) async => position;
 
   @override
-  Future<void> setVolume(double volume) async {}
+  Future<void> setVolume(double volume) async {
+    this.volume = volume;
+  }
 
   @override
   void cancelPending() {}

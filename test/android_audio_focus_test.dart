@@ -26,7 +26,7 @@ void main() {
         {
           'gainType': 1,
           'audioAttributes': {'contentType': 2, 'flags': 0, 'usage': 1},
-          'willPauseWhenDucked': false,
+          'willPauseWhenDucked': true,
         },
       ]);
       // The pinned Android plugin returns true if a request is already cached,

@@ -12,15 +12,19 @@ import 'package:sone/l10n/generated/app_localizations.dart';
 import 'package:sone/src/library.dart';
 import 'package:sone/src/local/audio_metadata.dart';
 import 'package:sone/src/local/local_library.dart';
+import 'package:sone/src/platform/android_audio_focus.dart';
+import 'package:sone/src/platform/desktop_audio_focus.dart';
 import 'package:sone/src/playback.dart';
 import 'package:sone/src/session/session.dart';
 import 'package:sone/src/shell/components.dart';
+import 'package:sone/src/shell/design.dart';
 import 'package:sone/src/shell/duplicates_sheet.dart';
 import 'package:sone/src/shell/library_view.dart';
 import 'package:sone/src/shell/model.dart';
 import 'package:sone/src/shell/player_view.dart';
 import 'package:sone/src/shell/playlist_view.dart';
 import 'package:sone/src/shell/search_view.dart';
+import 'package:sone/src/shell/settings_view.dart';
 import 'package:sone/src/shell/workspace.dart';
 import 'package:sone/src/update/github_release.dart';
 import 'package:sone/src/update/update_controller.dart';
@@ -781,6 +785,149 @@ void main() {
     },
   );
 
+  testWidgets('ducking volume previews live and persists on release', (
+    tester,
+  ) async {
+    final dir = Directory.systemTemp.createTempSync('sone_ducking_');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final dbPath = '${dir.path}/local.sqlite';
+    final local = LocalLibraryController.openSync(databasePath: dbPath);
+    final engine = _FakeAudioEngine();
+    final focus = DesktopAudioFocus();
+    final playback = PlaybackController(engine, focus: focus);
+    final model = ShellController(playback: playback, localLibrary: local);
+
+    await playback.setVolume(0.8);
+    await playback.setQueue([
+      PlayableTrack(
+        const Track(
+          chatId: -1,
+          messageId: 1,
+          title: 'Ducking Test',
+          artist: 'Tester',
+          duration: Duration(minutes: 2),
+        ),
+        () async => '/tmp/ducking_test.mp3',
+      ),
+    ]);
+    focus.update(true);
+    await tester.pumpWidget(
+      MaterialApp(
+        locale: const Locale('en'),
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        theme: buildSoneTheme(),
+        home: Scaffold(
+          body: SettingsView(model: model, localLibrary: local, compact: false),
+        ),
+      ),
+    );
+    final slider = find.byKey(const ValueKey('ducking-volume-slider'));
+    await tester.ensureVisible(slider);
+    await tester.pumpAndSettle();
+    final control = tester.widget<Slider>(slider);
+    expect(control.value, 70);
+    expect(control.min, 0);
+    expect(control.max, 100);
+    expect(local.duckingVolumePercent, isNull);
+    expect(engine.volume, closeTo(0.56, 1e-9));
+
+    final bounds = tester.getRect(slider);
+    final drag = await tester.startGesture(bounds.center);
+    await drag.moveBy(const Offset(-40, 0));
+    await drag.moveTo(Offset(bounds.left + 1, bounds.center.dy));
+    await tester.pump();
+    expect(tester.widget<Slider>(slider).value, 0);
+    expect(engine.volume, 0);
+    expect(playback.state.volume, 0.8);
+    expect(local.duckingVolumePercent, isNull);
+
+    await drag.up();
+    await tester.pumpAndSettle();
+    expect(local.duckingVolumePercent, 0);
+
+    final actions = find.descendant(
+      of: slider,
+      matching: find.byType(FocusableActionDetector),
+    );
+    tester.widget<FocusableActionDetector>(actions).focusNode!.requestFocus();
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pumpAndSettle();
+    expect(tester.widget<Slider>(slider).value, 1);
+    expect(local.duckingVolumePercent, 1);
+    expect(engine.volume, closeTo(0.008, 1e-9));
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+    await tester.pumpAndSettle();
+    expect(tester.widget<Slider>(slider).value, 0);
+    expect(local.duckingVolumePercent, 0);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    model.dispose();
+    unawaited(playback.dispose());
+    await tester.pump();
+    await local.close();
+    final reopened = LocalLibraryController.openSync(databasePath: dbPath);
+    final restarted = PlaybackController(
+      _FakeAudioEngine(),
+      focus: DesktopAudioFocus(),
+    );
+    final restartedModel = ShellController(
+      playback: restarted,
+      localLibrary: reopened,
+    );
+    expect(restarted.duckingVolumePercent, 0);
+    restartedModel.dispose();
+    unawaited(restarted.dispose());
+    await tester.pump();
+    await reopened.close();
+  });
+
+  testWidgets('ducking slider exposes the Android default in Russian', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(320, 640);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final playback = PlaybackController(
+      _FakeAudioEngine(),
+      focus: AndroidAudioFocus(),
+    );
+    final model = ShellController(playback: playback);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        locale: const Locale('ru'),
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        theme: buildSoneTheme(),
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(
+            context,
+          ).copyWith(textScaler: const TextScaler.linear(1.5)),
+          child: child!,
+        ),
+        home: Scaffold(body: SettingsView(model: model, compact: true)),
+      ),
+    );
+    final slider = find.byKey(const ValueKey('ducking-volume-slider'));
+    await tester.ensureVisible(slider);
+    await tester.pumpAndSettle();
+
+    expect(tester.widget<Slider>(slider).value, 20);
+    final label = find.bySemanticsLabel(
+      AppLocalizations.of(tester.element(slider)).duckingVolumeTitle,
+    );
+    expect(label, findsOneWidget);
+    expect(tester.getSemantics(label).getSemanticsData().value, '20%');
+    await tester.pumpWidget(const SizedBox.shrink());
+    model.dispose();
+    unawaited(playback.dispose());
+    await tester.pump();
+  });
+
   testWidgets(
     'seek bar holds target position across delayed seek without jumping back',
     (tester) async {
@@ -1530,6 +1677,7 @@ final class _DelayedSeekAudioEngine extends _FakeAudioEngine {
 final class _FakeAudioEngine implements AudioEngine {
   final _events = StreamController<AudioEvent>.broadcast();
   final openedPaths = <String>[];
+  double volume = 1;
   bool disposed = false;
 
   @override
@@ -1559,7 +1707,9 @@ final class _FakeAudioEngine implements AudioEngine {
   Future<Duration?> seek(Duration position) async => position;
 
   @override
-  Future<void> setVolume(double volume) async {}
+  Future<void> setVolume(double value) async {
+    volume = value;
+  }
 
   @override
   void cancelPending() {}

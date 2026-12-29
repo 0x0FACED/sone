@@ -20,6 +20,9 @@ final class AndroidAudioFocus implements PlaybackFocus {
   void unbindForeground() => _foreground = null;
 
   @override
+  double get duckVolumeFactor => 0.2;
+
+  @override
   Stream<PlaybackFocusEvent> get interruptions =>
       Stream<PlaybackFocusEvent>.multi((events) {
         final changes = _events.stream.listen(events.addSync);
@@ -48,9 +51,9 @@ final class AndroidAudioFocus implements PlaybackFocus {
             usage: session.AndroidAudioUsage.media,
             contentType: session.AndroidAudioContentType.music,
           ),
-          // Let Android deliver LOSS_TRANSIENT_CAN_DUCK instead of treating
-          // notification sounds as a full transient loss.
-          willPauseWhenDucked: false,
+          // Opt out of Android 8+'s automatic ducking so our listener gets
+          // LOSS_TRANSIENT_CAN_DUCK and can apply the chosen volume instead.
+          willPauseWhenDucked: true,
           onAudioFocusChanged: (focus) {
             _events.add(switch (focus) {
               session.AndroidAudioFocus.gain => PlaybackFocusEvent.restore,

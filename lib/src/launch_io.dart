@@ -13,6 +13,7 @@ import 'network_proxy.dart';
 import 'platform/android_audio_focus.dart';
 import 'platform/android_storage.dart';
 import 'platform/audio_service_media.dart';
+import 'platform/desktop_audio_focus.dart';
 import 'platform/desktop_share.dart';
 import 'platform/linux_audio_route.dart';
 import 'platform/linux_window.dart';
@@ -34,10 +35,19 @@ Future<bool> launchNativeApp() async {
   if (!supported) return false;
 
   final androidFocus = Platform.isAndroid ? AndroidAudioFocus() : null;
+  final desktopFocus = Platform.isAndroid
+      ? null
+      : DesktopAudioFocus(
+          activity: Platform.isLinux
+              ? null
+              : const EventChannel(
+                  'dev.sone.sone/audio_ducking',
+                ).receiveBroadcastStream().cast<bool>(),
+        );
   final playback = PlaybackController(
     MediaKitAudioEngine(deferInitialization: !Platform.isAndroid),
     advanceOnEnd: true,
-    focus: androidFocus,
+    focus: androidFocus ?? desktopFocus,
   );
   final localLibrary = await LocalLibraryController.open(
     deleteSharedFiles: Platform.isAndroid ? requestAndroidAudioDeletion : null,
@@ -54,7 +64,9 @@ Future<bool> launchNativeApp() async {
   final android = Platform.isAndroid;
   final window = linux ? LinuxWindowController(localLibrary) : null;
   await window?.restore();
-  final audioRoute = linux ? LinuxAudioRouteMonitor.start(playback) : null;
+  final audioRoute = linux
+      ? LinuxAudioRouteMonitor.start(playback, onDucking: desktopFocus!.update)
+      : null;
   final youtube = YoutubeExplodeDiscoveryClient();
   runApp(
     SoneApp(

@@ -6,17 +6,28 @@ import '../playback.dart';
 
 /// Watches the audio server's route for this process, never its default sink.
 final class LinuxAudioRouteMonitor {
-  LinuxAudioRouteMonitor._(this._playback, this._pactl, this._pwDump);
+  LinuxAudioRouteMonitor._(
+    this._playback,
+    this._onDucking,
+    this._pactl,
+    this._pwDump,
+  );
 
   /// Set libmpv's audio-client-name before opening the first track.
   static const clientName = 'Sone';
 
   static LinuxAudioRouteMonitor start(
     PlaybackController playback, {
+    required void Function(bool) onDucking,
     String pactl = 'pactl',
     String pwDump = 'pw-dump',
   }) {
-    final monitor = LinuxAudioRouteMonitor._(playback, pactl, pwDump);
+    final monitor = LinuxAudioRouteMonitor._(
+      playback,
+      onDucking,
+      pactl,
+      pwDump,
+    );
     if (Platform.isLinux) {
       monitor._status = playback.state.status;
       monitor._playbackChanges = playback.changes.listen(monitor._onPlayback);
@@ -29,6 +40,7 @@ final class LinuxAudioRouteMonitor {
   static final _pulseEvent = RegExp(r' on (sink-input|sink|card) #\d+$');
 
   final PlaybackController _playback;
+  final void Function(bool) _onDucking;
   final String _pactl;
   final String _pwDump;
   final _children = <Process>{};
@@ -60,6 +72,7 @@ final class LinuxAudioRouteMonitor {
     await _watchPulse();
     if (_closed) return;
     _route = null;
+    _onDucking(false);
     await _watchPipeWire();
   }
 
@@ -143,7 +156,10 @@ final class LinuxAudioRouteMonitor {
   }
 
   Future<void> _refreshPulse() async {
-    if (!await _readPulse()) _route = null;
+    if (!await _readPulse()) {
+      _route = null;
+      _onDucking(false);
+    }
     _pulseRead = null;
     if (_pulseDirty) {
       _pulseDirty = false;
@@ -176,6 +192,7 @@ final class LinuxAudioRouteMonitor {
       _timer?.cancel();
       _timer = null;
       _route = null;
+      _onDucking(false);
       child.kill();
       await child.exitCode;
     }
@@ -220,11 +237,13 @@ final class LinuxAudioRouteMonitor {
     final previous = _route;
     if (previous != null && snapshot.lost(previous)) {
       _route = null;
+      _onDucking(false);
       unawaited(_pause());
       return;
     }
     final next = snapshot.sinks[snapshot.routedSink];
     _route = next != null && !snapshot.portUnavailable(next) ? next : null;
+    _onDucking(_route != null && snapshot.duck);
   }
 
   Future<void> _pause() async {
@@ -239,6 +258,7 @@ final class LinuxAudioRouteMonitor {
 
   Future<void> _close() async {
     _closed = true;
+    _onDucking(false);
     _timer?.cancel();
     for (final child in _children) {
       child.kill();
@@ -252,9 +272,10 @@ final class LinuxAudioRouteMonitor {
 // even if the server already moved Sone to a fallback or switched active_port.
 // A plain move between healthy outputs never counts as a loss.
 final class _Snapshot {
-  const _Snapshot(this.routedSink, this.sinks, this.cardPorts);
+  const _Snapshot(this.routedSink, this.sinks, this.cardPorts, this.duck);
 
   final int? routedSink;
+  final bool duck;
   final Map<int, _Sink> sinks;
   final Map<String, Map<String, bool>> cardPorts;
 
@@ -304,6 +325,23 @@ bool _owns(_Json stream, _Json client) =>
             _id(client['pipewire.sec.pid'])) ==
         pid;
 
+// Telegram Desktop can use the same unlabelled OpenAL stream for voice
+// messages and other media. Never infer activity from an idle client alone.
+bool _interruptsMusic(_Json props, _Json client) {
+  String? field(String key) => _text(props[key] ?? client[key])?.toLowerCase();
+  switch (field('media.role')) {
+    case 'event' || 'notification' || 'phone' || 'communication':
+      return true;
+  }
+  final name = field('application.name');
+  final binary = field('application.process.binary');
+  return name == 'telegram' ||
+      name == 'telegram desktop' ||
+      field('application.id') == 'org.telegram.desktop' ||
+      binary == 'telegram-desktop' ||
+      binary == 'telegram';
+}
+
 _Snapshot? _pulseSnapshot(Object? json) {
   final root = _object(json);
   if (root['sinks'] is! List ||
@@ -318,10 +356,20 @@ _Snapshot? _pulseSnapshot(Object? json) {
   }
   int? routedSink;
   var foundInput = false;
+  final interruptions = <int>{};
   for (final input in _objects(root['sink_inputs'])) {
     final props = _object(input['properties']);
-    if (!_owns(props, clients[_id(input['client'])] ?? const {})) continue;
+    final client = clients[_id(input['client'])] ?? const <String, Object?>{};
     final sink = _id(input['sink']);
+    if (!_owns(props, client)) {
+      if (sink != null &&
+          input['corked'] == false &&
+          input['mute'] != true &&
+          _interruptsMusic(props, client)) {
+        interruptions.add(sink);
+      }
+      continue;
+    }
     if (!foundInput) {
       foundInput = true;
       routedSink = sink;
@@ -356,7 +404,12 @@ _Snapshot? _pulseSnapshot(Object? json) {
       ports: ports,
     );
   }
-  return _Snapshot(routedSink, sinks, cards);
+  return _Snapshot(
+    routedSink,
+    sinks,
+    cards,
+    interruptions.contains(routedSink),
+  );
 }
 
 final class _PipeWireGraph {
@@ -367,6 +420,8 @@ final class _PipeWireGraph {
 
   // Keep only route-relevant objects and fields from monitor updates.
   final _nodes = <int, _Json>{};
+  final _running = <int>{};
+  final _muted = <int>{};
   final _clients = <int, _Json>{};
   final _devices = <int, _Json>{};
   final _links = <int, (int, int)>{};
@@ -383,6 +438,18 @@ final class _PipeWireGraph {
           final kind = props['media.class'];
           if (kind == 'Audio/Sink' || kind == 'Stream/Output/Audio') {
             _nodes[id] = props;
+            if (info['state'] == 'running') {
+              _running.add(id);
+            } else {
+              _running.remove(id);
+            }
+            for (final param in _objects(_object(info['params'])['Props'])) {
+              if (param['mute'] == true) {
+                _muted.add(id);
+              } else if (param['mute'] == false) {
+                _muted.remove(id);
+              }
+            }
             changed = true;
           }
         case _client:
@@ -402,6 +469,8 @@ final class _PipeWireGraph {
           }
         case null when object['info'] == null:
           changed = (_nodes.remove(id) != null) || changed;
+          _running.remove(id);
+          _muted.remove(id);
           changed = (_clients.remove(id) != null) || changed;
           changed = (_devices.remove(id) != null) || changed;
           changed = (_links.remove(id) != null) || changed;
@@ -414,10 +483,17 @@ final class _PipeWireGraph {
     final cards = <String, Map<String, bool>>{};
     final sinks = <int, _Sink>{};
     final streams = <int>{};
+    final interruptions = <int>{};
     for (final MapEntry(key: id, value: props) in _nodes.entries) {
       if (props['media.class'] == 'Stream/Output/Audio') {
-        if (_owns(props, _clients[_id(props['client.id'])] ?? const {})) {
+        final client =
+            _clients[_id(props['client.id'])] ?? const <String, Object?>{};
+        if (_owns(props, client)) {
           streams.add(id);
+        } else if (_running.contains(id) &&
+            !_muted.contains(id) &&
+            _interruptsMusic(props, client)) {
+          interruptions.add(id);
         }
         continue;
       }
@@ -464,6 +540,12 @@ final class _PipeWireGraph {
         sink = to;
       }
     }
-    return _Snapshot(sink, sinks, cards);
+    final duck =
+        sink != null &&
+        interruptions.isNotEmpty &&
+        _links.values.any(
+          (link) => link.$2 == sink && interruptions.contains(link.$1),
+        );
+    return _Snapshot(sink, sinks, cards, duck);
   }
 }

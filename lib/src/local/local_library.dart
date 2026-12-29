@@ -774,6 +774,7 @@ final class LocalLibraryController extends ChangeNotifier
   CrossfadePrefs _crossfadePrefs = const CrossfadePrefs();
   EqualizerPrefs _equalizerPrefs = EqualizerPrefs();
   double _playbackRate = 1.0;
+  int? _duckingVolumePercent;
   bool _shuffle = false;
   RepeatMode _repeat = RepeatMode.off;
   bool _lanSyncEnabled = false;
@@ -811,6 +812,7 @@ final class LocalLibraryController extends ChangeNotifier
   CrossfadePrefs get crossfadePrefs => _crossfadePrefs;
   EqualizerPrefs get equalizerPrefs => _equalizerPrefs;
   double get playbackRate => _playbackRate;
+  int? get duckingVolumePercent => _duckingVolumePercent;
   bool get shuffle => _shuffle;
   RepeatMode get repeat => _repeat;
   bool get lanSyncEnabled => _lanSyncEnabled;
@@ -1698,11 +1700,13 @@ final class LocalLibraryController extends ChangeNotifier
     }
     final modes = _db.select(
       "SELECT key, value FROM local_meta WHERE key IN "
-      "('shuffle', 'repeat', 'lan_sync_enabled', 'title_bar_hidden')",
+      "('shuffle', 'repeat', 'lan_sync_enabled', 'title_bar_hidden', 'ducking_volume_percent')",
     );
     for (final row in modes) {
       final value = row['value'];
       switch (row['key']) {
+        case 'ducking_volume_percent':
+          _duckingVolumePercent = int.tryParse(value as String)?.clamp(0, 100);
         case 'shuffle':
           _shuffle = value == '1';
         case 'repeat':
@@ -1880,6 +1884,16 @@ final class LocalLibraryController extends ChangeNotifier
       [normalized.toStringAsFixed(2)],
     );
     notifyListeners();
+  }
+
+  void setDuckingVolumePercent(int percent) {
+    final normalized = percent.clamp(0, 100);
+    if (_disposed || _duckingVolumePercent == normalized) return;
+    _db.execute(
+      "INSERT OR REPLACE INTO local_meta (key, value) VALUES ('ducking_volume_percent', ?)",
+      [normalized.toString()],
+    );
+    _duckingVolumePercent = normalized;
   }
 
   // Playback publishes mode changes itself. Do not trigger a catalog refresh
