@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 
 import '../local/audio_metadata.dart';
@@ -90,24 +91,55 @@ final class TrackArtworkScope extends InheritedNotifier<RemoteArtworkResolver> {
       context.dependOnInheritedWidgetOfExactType<TrackArtworkScope>()?.notifier;
 }
 
+final class _ArtworkImage {
+  _ArtworkImage(this.bytes, this.revision);
+
+  final Uint8List bytes;
+  final key = Object();
+  int? revision;
+  Map<int, ImageProvider>? _providers;
+  Set<int>? _precachedWidths;
+
+  ImageProvider providerFor(int width) {
+    _ArtworkCache.ensureImageCacheCapacity();
+    return (_providers ??= {}).putIfAbsent(
+      width,
+      () => ResizeImage.resizeIfNeeded(width, null, MemoryImage(bytes)),
+    );
+  }
+
+  ImageProvider? fallbackProviderFor(int targetWidth) {
+    final providers = _providers;
+    if (providers == null) return null;
+    for (final entry in providers.entries) {
+      if (entry.key != targetWidth) return entry.value;
+    }
+    return null;
+  }
+
+  bool isPrecached(int width) => _precachedWidths?.contains(width) ?? false;
+
+  bool markPrecached(int width) => (_precachedWidths ??= {}).add(width);
+}
+
 final class _ArtworkRequest {
-  _ArtworkRequest(this.path, this.completer);
+  _ArtworkRequest(this.path);
 
   final String path;
-  final Completer<Uint8List?> completer;
+  final completer = Completer<_ArtworkImage?>();
   int activeWatchers = 0;
 }
 
 final class _ArtworkCache {
   static const _maxEntries = 1000;
   static const _maxCacheBytes = 96 * 1024 * 1024;
-  static const _maxNoEmbeddedPaths = 10000;
+  static const _maxNegativeEntries = 10000;
   static const _maxConcurrent = 4;
-  static final _entries = <String, Uint8List>{};
-  static final _noEmbeddedPaths = <String>{};
-  static final _providers = <(String, int), ImageProvider>{};
-  static final _precachedKeys = <(String, int)>{};
-  static final _widthsByKey = <String, List<int>>{};
+  static final _entries = <Object, _ArtworkImage>{};
+  static final _negativeEntries = <Object, int?>{};
+  static final _resolverKeys = Expando<Object>();
+  static final _customRequests =
+      <(Object, String, int), Future<_ArtworkImage?>>{};
   static final _inFlight = <String, _ArtworkRequest>{};
   static final _queue = Queue<_ArtworkRequest>();
   static int _totalBytes = 0;
@@ -124,87 +156,88 @@ final class _ArtworkCache {
     }
   }
 
-  static void store(String key, Uint8List? bytes) {
-    if (bytes == null) {
-      if (_noEmbeddedPaths.length >= _maxNoEmbeddedPaths) {
-        _noEmbeddedPaths.remove(_noEmbeddedPaths.first);
-      }
-      _noEmbeddedPaths.add(key);
-      return;
-    }
-    _noEmbeddedPaths.remove(key);
+  static _ArtworkImage? store(Object key, Uint8List? bytes, {int? revision}) {
     final previous = _entries.remove(key);
-    if (previous != null) {
-      _totalBytes -= previous.lengthInBytes;
+    if (bytes != null &&
+        previous != null &&
+        listEquals(previous.bytes, bytes)) {
+      previous.revision = revision;
+      _entries[key] = previous;
+      return previous;
     }
-    _entries[key] = bytes;
+    if (previous != null) _totalBytes -= previous.bytes.lengthInBytes;
+    if (bytes == null) {
+      _negativeEntries.remove(key);
+      if (_negativeEntries.length >= _maxNegativeEntries) {
+        _negativeEntries.remove(_negativeEntries.keys.first);
+      }
+      _negativeEntries[key] = revision;
+      return null;
+    }
+    _negativeEntries.remove(key);
+    final image = _ArtworkImage(bytes, revision);
+    _entries[key] = image;
     _totalBytes += bytes.lengthInBytes;
     while (_entries.length > _maxEntries ||
         (_totalBytes > _maxCacheBytes && _entries.length > 1)) {
-      final evicted = _entries.keys.first;
-      final removed = _entries.remove(evicted);
-      if (removed != null) {
-        _totalBytes -= removed.lengthInBytes;
-      }
-      _providers.removeWhere((entry, _) => entry.$1 == evicted);
-      _precachedKeys.removeWhere((entry) => entry.$1 == evicted);
-      _widthsByKey.remove(evicted);
+      final removed = _entries.remove(_entries.keys.first)!;
+      _totalBytes -= removed.bytes.lengthInBytes;
     }
+    return image;
   }
 
-  static ImageProvider providerFor(String key, Uint8List bytes, int width) {
-    ensureImageCacheCapacity();
-    final cacheKey = (key, width);
-    return _providers.putIfAbsent(cacheKey, () {
-      (_widthsByKey[key] ??= <int>[]).add(width);
-      return ResizeImage.resizeIfNeeded(width, null, MemoryImage(bytes));
-    });
+  static ({bool hit, _ArtworkImage? image}) peek(Object key, {int? revision}) {
+    final image = _entries[key];
+    if (image != null && image.revision == revision) {
+      _entries.remove(key);
+      _entries[key] = image;
+      return (hit: true, image: image);
+    }
+    return (
+      hit:
+          _negativeEntries.containsKey(key) &&
+          _negativeEntries[key] == revision,
+      image: null,
+    );
   }
 
-  static ImageProvider? fallbackProviderFor(String key, int targetWidth) {
-    final widths = _widthsByKey[key];
-    if (widths == null || widths.isEmpty) return null;
-    for (final width in widths) {
-      if (width != targetWidth) {
-        final provider = _providers[(key, width)];
-        if (provider != null) return provider;
-      }
-    }
-    return null;
+  // Only custom covers can change on an artwork edit. Keep the embedded and
+  // metadata-remote caches warm; revalidate custom entries lazily per resolver.
+  static ({bool hit, _ArtworkImage? image}) peekCustom(
+    RemoteArtworkResolver resolver,
+    String path,
+  ) => peek((
+    _resolverKeys[resolver] ??= Object(),
+    path,
+  ), revision: resolver.artworkRevision);
+
+  static Future<_ArtworkImage?> loadCustom(
+    RemoteArtworkResolver resolver,
+    String path,
+  ) {
+    final owner = _resolverKeys[resolver] ??= Object();
+    final revision = resolver.artworkRevision;
+    final requestKey = (owner, path, revision);
+    return _customRequests.putIfAbsent(
+      requestKey,
+      () => _readCustom(resolver, owner, path, revision).whenComplete(() {
+        _customRequests.remove(requestKey);
+      }),
+    );
   }
 
-  static ({bool hit, Uint8List? bytes}) peek(String key) {
-    final value = _entries.remove(key);
-    if (value != null) {
-      _entries[key] = value;
-      return (hit: true, bytes: value);
-    }
-    if (_noEmbeddedPaths.contains(key)) {
-      return (hit: true, bytes: null);
-    }
-    return (hit: false, bytes: null);
+  static Future<_ArtworkImage?> _readCustom(
+    RemoteArtworkResolver resolver,
+    Object owner,
+    String path,
+    int revision,
+  ) async {
+    final bytes = await resolver.readCustomArtwork(path);
+    if (resolver.artworkRevision != revision) return null;
+    return store((owner, path), bytes, revision: revision);
   }
 
-  static void invalidate(String key) {
-    final removed = _entries.remove(key);
-    if (removed != null) {
-      _totalBytes -= removed.lengthInBytes;
-    }
-    _noEmbeddedPaths.remove(key);
-    _precachedKeys.removeWhere((entry) => entry.$1 == key);
-    final widths = _widthsByKey.remove(key);
-    if (widths != null) {
-      final imageCache = PaintingBinding.instance.imageCache;
-      for (final width in widths) {
-        final provider = _providers.remove((key, width));
-        if (provider != null) {
-          imageCache.evict(provider);
-        }
-      }
-    }
-  }
-
-  static _ArtworkRequest? acquire(String path, {bool priority = false}) {
+  static _ArtworkRequest acquire(String path, {bool priority = false}) {
     final existing = _inFlight[path];
     if (existing != null) {
       existing.activeWatchers++;
@@ -213,8 +246,7 @@ final class _ArtworkCache {
       }
       return existing;
     }
-    final request = _ArtworkRequest(path, Completer<Uint8List?>())
-      ..activeWatchers = 1;
+    final request = _ArtworkRequest(path)..activeWatchers = 1;
     _inFlight[path] = request;
     if (priority) {
       _queue.addFirst(request);
@@ -250,16 +282,15 @@ final class _ArtworkCache {
   }
 
   static Future<void> _run(_ArtworkRequest request) async {
-    Uint8List? bytes;
+    _ArtworkImage? image;
     try {
-      bytes = await readAudioArtwork(request.path);
-      store(request.path, bytes);
+      image = store(request.path, await readAudioArtwork(request.path));
     } catch (_) {
-      bytes = null;
+      // Missing or unreadable embedded artwork falls through to remote art.
     } finally {
       _inFlight.remove(request.path);
       if (!request.completer.isCompleted) {
-        request.completer.complete(bytes);
+        request.completer.complete(image);
       }
       _running--;
       _drain();
@@ -273,12 +304,6 @@ typedef ArtworkWarmupEntry = ({
   String artist,
   String album,
 });
-
-/// Evicts cached artwork bytes and decoded image entries for [key].
-void invalidateTrackArtwork(String key) {
-  _ArtworkCache.invalidate(key);
-  _ArtworkAccentCache.invalidate(key);
-}
 
 /// Normalizes any candidate cover color into a readable dark-UI accent color.
 Color normalizeArtworkAccent(Color raw) {
@@ -396,24 +421,22 @@ Color? _pickAccentFromRgba(Uint8List rgba) {
 
 final class _ArtworkAccentCache {
   static const _maxEntries = 128;
-  static final _entries = <String, Color?>{};
+  static final _entries = <Object, Color?>{};
 
-  static ({bool hit, Color? color}) peek(String key) {
+  static ({bool hit, Color? color}) peek(Object key) {
     if (!_entries.containsKey(key)) return (hit: false, color: null);
     final value = _entries.remove(key);
     _entries[key] = value;
     return (hit: true, color: value);
   }
 
-  static void store(String key, Color? color) {
+  static void store(Object key, Color? color) {
     _entries.remove(key);
     _entries[key] = color;
     while (_entries.length > _maxEntries) {
       _entries.remove(_entries.keys.first);
     }
   }
-
-  static void invalidate(String key) => _entries.remove(key);
 }
 
 /// Pre-populates in-memory bytes and decoded row thumbnails from disk caches
@@ -425,7 +448,6 @@ Future<void> prewarmTrackArtworkList(
   required bool Function() shouldContinue,
 }) async {
   if (tracks.isEmpty || !shouldContinue() || !context.mounted) return;
-  _ArtworkCache.ensureImageCacheCapacity();
   final resolver = TrackArtworkScope.maybeOf(context);
   final dpr = MediaQuery.devicePixelRatioOf(context);
   final cacheWidth = math.max(1, (size * dpr).round());
@@ -434,24 +456,17 @@ Future<void> prewarmTrackArtworkList(
   Future<void> worker() async {
     while (nextIndex < tracks.length) {
       if (!shouldContinue() || !context.mounted) return;
-      final track = tracks[nextIndex++];
-      final resolved = await _resolveWarmupBytes(track, resolver);
+      final revision = resolver?.artworkRevision;
+      final image = await _resolveWarmupImage(tracks[nextIndex++], resolver);
       if (!shouldContinue() || !context.mounted) return;
-      if (resolved != null) {
-        final pair = (resolved.key, cacheWidth);
-        if (_ArtworkCache._precachedKeys.add(pair)) {
-          if (_ArtworkCache._precachedKeys.length > 2000) {
-            _ArtworkCache._precachedKeys.remove(
-              _ArtworkCache._precachedKeys.first,
-            );
-          }
-          final provider = _ArtworkCache.providerFor(
-            resolved.key,
-            resolved.bytes,
-            cacheWidth,
-          );
-          await precacheImage(provider, context, onError: (_, _) {});
-        }
+      if (revision == resolver?.artworkRevision &&
+          image != null &&
+          image.markPrecached(cacheWidth)) {
+        await precacheImage(
+          image.providerFor(cacheWidth),
+          context,
+          onError: (_, _) {},
+        );
       }
     }
   }
@@ -459,34 +474,32 @@ Future<void> prewarmTrackArtworkList(
   await Future.wait([worker(), worker()]);
 }
 
-Future<({String key, Uint8List bytes})?> _resolveWarmupBytes(
+Future<_ArtworkImage?> _resolveWarmupImage(
   ArtworkWarmupEntry track,
   RemoteArtworkResolver? resolver,
 ) async {
   final path = track.localPath;
   if (path != null) {
-    final cached = _ArtworkCache.peek(path);
-    if (cached.hit) {
-      if (cached.bytes != null) {
-        return (key: path, bytes: cached.bytes!);
-      }
-    } else if (resolver?.hasCustomArtwork(path) ?? false) {
-      final custom = await resolver!.readCustomArtwork(path);
-      if (custom != null) {
-        _ArtworkCache.store(path, custom);
-        return (key: path, bytes: custom);
-      }
-    } else if (resolver?.isKnownNoEmbedded(path) ?? false) {
-      _ArtworkCache.store(path, null);
-    } else {
-      final request = _ArtworkCache.acquire(path);
-      if (request != null) {
+    if (resolver != null && resolver.hasCustomArtwork(path)) {
+      final revision = resolver.artworkRevision;
+      final cached = _ArtworkCache.peekCustom(resolver, path);
+      final image = cached.hit
+          ? cached.image
+          : await _ArtworkCache.loadCustom(resolver, path);
+      if (resolver.artworkRevision != revision) return null;
+      if (image != null) return image;
+    }
+    final embedded = _ArtworkCache.peek(path);
+    if (embedded.image != null) return embedded.image;
+    if (!embedded.hit) {
+      if (resolver?.isKnownNoEmbedded(path) ?? false) {
+        _ArtworkCache.store(path, null);
+      } else {
+        final request = _ArtworkCache.acquire(path);
         try {
-          final bytes = await request.completer.future;
-          resolver?.markEmbeddedResult(path, hasEmbedded: bytes != null);
-          if (bytes != null) {
-            return (key: path, bytes: bytes);
-          }
+          final image = await request.completer.future;
+          resolver?.markEmbeddedResult(path, hasEmbedded: image != null);
+          if (image != null) return image;
         } finally {
           _ArtworkCache.release(request);
         }
@@ -502,18 +515,14 @@ Future<({String key, Uint8List bytes})?> _resolveWarmupBytes(
   if (remoteKey == null) return null;
   final fullKey = 'remote:$remoteKey';
   final cached = _ArtworkCache.peek(fullKey);
-  if (cached.hit) {
-    return cached.bytes == null ? null : (key: fullKey, bytes: cached.bytes!);
-  }
+  if (cached.hit) return cached.image;
   if (resolver == null) return null;
   final remoteBytes = await resolver.readCachedRemoteArtwork(
     title: track.title,
     artist: track.artist,
     album: track.album,
   );
-  if (remoteBytes == null) return null;
-  _ArtworkCache.store(fullKey, remoteBytes);
-  return (key: fullKey, bytes: remoteBytes);
+  return remoteBytes == null ? null : _ArtworkCache.store(fullKey, remoteBytes);
 }
 
 /// Renders embedded local cover art when available, falling back to cached or
@@ -555,8 +564,7 @@ final class _CancelToken {
 }
 
 mixin _ArtworkResolutionMixin<T extends StatefulWidget> on State<T> {
-  Uint8List? _bytes;
-  String? _loadedKey;
+  _ArtworkImage? _image;
   bool _resolving = false;
   bool _resolvingRemote = false;
   _ArtworkRequest? _request;
@@ -587,10 +595,8 @@ mixin _ArtworkResolutionMixin<T extends StatefulWidget> on State<T> {
     if (_artworkEpoch == 0 ||
         resolverChanged ||
         artworkRevised ||
-        (reenabled && _bytes == null)) {
-      _releaseRequest();
-      _cancelRemote();
-      _syncArtwork();
+        (reenabled && _image == null)) {
+      _resetArtworkResolution();
     }
   }
 
@@ -620,42 +626,29 @@ mixin _ArtworkResolutionMixin<T extends StatefulWidget> on State<T> {
 
   void _syncArtwork() {
     final epoch = ++_artworkEpoch;
-    _bytes = null;
-    _loadedKey = null;
+    _image = null;
     _resolving = false;
     _resolvingRemote = false;
     final path = _targetLocalPath;
-    if (path != null) {
-      final cached = _ArtworkCache.peek(path);
-      if (cached.hit) {
-        if (cached.bytes != null) {
-          _bytes = cached.bytes;
-          _loadedKey = path;
-          return;
-        }
-        _tryRemoteFallback(epoch);
-        return;
-      }
-      if (_resolver?.hasCustomArtwork(path) ?? false) {
-        _resolving = true;
-        unawaited(_awaitCustomArtwork(epoch, path, _resolver!));
-        return;
-      }
-      if (_resolver?.isKnownNoEmbedded(path) ?? false) {
-        _ArtworkCache.store(path, null);
-        _tryRemoteFallback(epoch);
-        return;
-      }
-      final request = _ArtworkCache.acquire(path, priority: _targetPriority);
-      _request = request;
-      if (request != null) {
-        _resolving = true;
-        unawaited(_awaitLocalRequest(epoch, path, request));
-      }
+    if (path == null) {
+      _tryRemoteFallback(epoch);
       return;
     }
+    final resolver = _resolver;
+    if (resolver != null && resolver.hasCustomArtwork(path)) {
+      final cached = _ArtworkCache.peekCustom(resolver, path);
+      if (!cached.hit) {
+        _resolving = true;
+        unawaited(_awaitCustomArtwork(epoch, path, resolver));
+        return;
+      }
+      if (cached.image != null) {
+        _image = cached.image;
+        return;
+      }
+    }
 
-    _tryRemoteFallback(epoch);
+    _tryEmbedded(epoch, path);
   }
 
   Future<void> _awaitCustomArtwork(
@@ -663,51 +656,56 @@ mixin _ArtworkResolutionMixin<T extends StatefulWidget> on State<T> {
     String path,
     RemoteArtworkResolver resolver,
   ) async {
-    final custom = await resolver.readCustomArtwork(path);
-    if (!mounted || epoch != _artworkEpoch) return;
-    if (custom != null) {
-      _resolving = false;
-      _ArtworkCache.store(path, custom);
-      setState(() {
-        _bytes = custom;
-        _loadedKey = path;
-      });
-      _onArtworkResolved();
-      return;
+    final image = await _ArtworkCache.loadCustom(resolver, path);
+    if (!_isCurrent(epoch)) return;
+    if (image != null) {
+      _showImage(image, notify: true);
+    } else {
+      _tryEmbedded(epoch, path, notify: true);
     }
-    if (resolver.isKnownNoEmbedded(path)) {
-      _ArtworkCache.store(path, null);
-      _tryRemoteFallback(epoch, notify: true);
-      return;
-    }
-    final request = _ArtworkCache.acquire(path, priority: _targetPriority);
-    _request = request;
-    if (request != null) {
-      _resolving = true;
-      unawaited(_awaitLocalRequest(epoch, path, request));
-      return;
-    }
-    _resolving = false;
-    _onArtworkResolved();
   }
 
-  Future<void> _awaitLocalRequest(
-    int epoch,
-    String path,
-    _ArtworkRequest request,
-  ) async {
-    final bytes = await request.completer.future;
-    if (!mounted || epoch != _artworkEpoch) return;
-    _resolver?.markEmbeddedResult(path, hasEmbedded: bytes != null);
-    _request = null;
-    _ArtworkCache.release(request);
-    if (bytes != null) {
-      _resolving = false;
-      setState(() {
-        _bytes = bytes;
-        _loadedKey = path;
-      });
+  bool _isCurrent(int epoch) =>
+      mounted &&
+      epoch == _artworkEpoch &&
+      _lastArtworkRevision == (_resolver?.artworkRevision ?? 0);
+
+  void _showImage(_ArtworkImage image, {required bool notify}) {
+    _resolving = false;
+    _resolvingRemote = false;
+    if (notify) {
+      setState(() => _image = image);
       _onArtworkResolved();
+    } else {
+      _image = image;
+    }
+  }
+
+  void _tryEmbedded(int epoch, String path, {bool notify = false}) {
+    final cached = _ArtworkCache.peek(path);
+    final image = cached.image;
+    if (image != null) {
+      _showImage(image, notify: notify);
+    } else if (cached.hit) {
+      _tryRemoteFallback(epoch, notify: notify);
+    } else if (_resolver?.isKnownNoEmbedded(path) ?? false) {
+      _ArtworkCache.store(path, null);
+      _tryRemoteFallback(epoch, notify: notify);
+    } else {
+      final request = _ArtworkCache.acquire(path, priority: _targetPriority);
+      _request = request;
+      _resolving = true;
+      unawaited(_awaitLocalRequest(epoch, request));
+    }
+  }
+
+  Future<void> _awaitLocalRequest(int epoch, _ArtworkRequest request) async {
+    final image = await request.completer.future;
+    if (!_isCurrent(epoch)) return;
+    _releaseRequest();
+    _resolver?.markEmbeddedResult(request.path, hasEmbedded: image != null);
+    if (image != null) {
+      _showImage(image, notify: true);
       return;
     }
     _tryRemoteFallback(epoch, notify: true);
@@ -729,20 +727,9 @@ mixin _ArtworkResolutionMixin<T extends StatefulWidget> on State<T> {
       return;
     }
     final fullKey = 'remote:$remoteKey';
-    final cached = _ArtworkCache.peek(fullKey);
-    if (cached.hit && cached.bytes != null) {
-      _resolving = false;
-      _resolvingRemote = false;
-      if (notify) {
-        setState(() {
-          _bytes = cached.bytes;
-          _loadedKey = fullKey;
-        });
-        _onArtworkResolved();
-      } else {
-        _bytes = cached.bytes;
-        _loadedKey = fullKey;
-      }
+    final image = _ArtworkCache.peek(fullKey).image;
+    if (image != null) {
+      _showImage(image, notify: notify);
       return;
     }
     _resolving = true;
@@ -766,25 +753,20 @@ mixin _ArtworkResolutionMixin<T extends StatefulWidget> on State<T> {
       priority: _targetPriority,
       isCancelled: () => token.cancelled,
     );
-    if (!mounted || token.cancelled || epoch != _artworkEpoch) return;
+    if (token.cancelled || !_isCurrent(epoch)) return;
     _resolving = false;
     _resolvingRemote = false;
     if (bytes != null) {
-      _ArtworkCache.store(fullKey, bytes);
-      setState(() {
-        _bytes = bytes;
-        _loadedKey = fullKey;
-      });
+      _showImage(_ArtworkCache.store(fullKey, bytes)!, notify: true);
+    } else {
+      _onArtworkResolved();
     }
-    _onArtworkResolved();
   }
 }
 
 final class _TrackArtworkState extends State<TrackArtwork>
     with _ArtworkResolutionMixin<TrackArtwork> {
   static const _crossfadeDuration = Duration(milliseconds: 180);
-
-  String? _precachedKey;
 
   @override
   String? get _targetLocalPath => widget.localPath;
@@ -807,11 +789,7 @@ final class _TrackArtworkState extends State<TrackArtwork>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    final previousRevision = _lastArtworkRevision;
     _syncDependencies();
-    if (_lastArtworkRevision != previousRevision) {
-      _precachedKey = null;
-    }
     _scheduleHiResPrecache();
   }
 
@@ -822,7 +800,6 @@ final class _TrackArtworkState extends State<TrackArtwork>
         oldWidget.title != widget.title ||
         oldWidget.artist != widget.artist ||
         oldWidget.album != widget.album) {
-      _precachedKey = null;
       _resetArtworkResolution();
     }
     _scheduleHiResPrecache();
@@ -836,14 +813,12 @@ final class _TrackArtworkState extends State<TrackArtwork>
 
   void _scheduleHiResPrecache() {
     if (!widget.precacheHiRes) return;
-    final bytes = _bytes;
-    final key = _loadedKey;
-    if (bytes == null || key == null || _precachedKey == key) return;
-    _precachedKey = key;
-    final provider = _ArtworkCache.providerFor(key, bytes, 512);
+    final image = _image;
+    if (image == null || image.isPrecached(512)) return;
+    final epoch = _artworkEpoch;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      unawaited(precacheImage(provider, context));
+      if (!_isCurrent(epoch) || !image.markPrecached(512)) return;
+      unawaited(precacheImage(image.providerFor(512), context));
     });
   }
 
@@ -864,17 +839,16 @@ final class _TrackArtworkState extends State<TrackArtwork>
       key: animate ? ValueKey('placeholder:${widget.artwork}') : null,
       child: CustomPaint(painter: _CoverPainter(widget.artwork)),
     );
-    final bytes = _bytes;
-    final cacheKey = _loadedKey;
+    final image = _image;
     final Widget visual;
-    if (bytes != null && cacheKey != null) {
+    if (image != null) {
       final edge = widget.size;
       final dpr = MediaQuery.devicePixelRatioOf(context);
       final cacheWidth = edge == null ? 512 : math.max(1, (edge * dpr).round());
-      final provider = _ArtworkCache.providerFor(cacheKey, bytes, cacheWidth);
-      final fallback = _ArtworkCache.fallbackProviderFor(cacheKey, cacheWidth);
+      final provider = image.providerFor(cacheWidth);
+      final fallback = image.fallbackProviderFor(cacheWidth);
       visual = SizedBox.expand(
-        key: animate ? ValueKey('image:$cacheKey:$cacheWidth') : null,
+        key: animate ? ValueKey((image.key, cacheWidth)) : null,
         child: Image(
           image: provider,
           width: double.infinity,
@@ -969,20 +943,22 @@ final class SoneAmbientBackdrop extends StatefulWidget {
   State<SoneAmbientBackdrop> createState() => _SoneAmbientBackdropState();
 }
 
+typedef _AmbientImageKey = (Object, AmbientBackdropPlacement);
+
 /// Bounded LRU cache of pre-blurred, pre-scrimmed ambient textures so UI frames
 /// render a single lightweight [RawImage] quad with zero runtime blur/mask cost.
 final class _AmbientImageCache {
   static const _maxEntries = 16;
-  static final _entries = <String, ui.Image>{};
+  static final _entries = <_AmbientImageKey, ui.Image>{};
 
-  static ui.Image? peekClone(String key) {
+  static ui.Image? peekClone(_AmbientImageKey key) {
     final existing = _entries.remove(key);
     if (existing == null) return null;
     _entries[key] = existing;
     return existing.clone();
   }
 
-  static void store(String key, ui.Image image) {
+  static void store(_AmbientImageKey key, ui.Image image) {
     final previous = _entries.remove(key);
     previous?.dispose();
     _entries[key] = image;
@@ -1158,9 +1134,9 @@ final class _SoneAmbientBackdropState extends State<SoneAmbientBackdrop>
   bool _initialized = false;
   bool _baking = false;
   int _bakeEpoch = 0;
-  String? _currentKey;
+  _AmbientImageKey? _currentKey;
   ui.Image? _currentImage;
-  String? _outgoingKey;
+  _AmbientImageKey? _outgoingKey;
   ui.Image? _outgoingImage;
 
   @override
@@ -1248,15 +1224,15 @@ final class _SoneAmbientBackdropState extends State<SoneAmbientBackdrop>
     _outgoingKey = null;
   }
 
-  ({String? key, ui.Image? image, bool pending}) _resolveTargetSync() {
+  ({_AmbientImageKey? key, ui.Image? image, bool pending})
+  _resolveTargetSync() {
     _baking = false;
     if (!widget.enabled) {
       return (key: null, image: null, pending: false);
     }
-    final bytes = _bytes;
-    final loadedKey = _loadedKey;
-    if (bytes != null && loadedKey != null) {
-      final key = 'bytes:$loadedKey:${widget.placement.name}';
+    final image = _image;
+    if (image != null) {
+      final key = (image.key, widget.placement);
       final cached = _AmbientImageCache.peekClone(key);
       if (cached != null) return (key: key, image: cached, pending: false);
       _baking = true;
@@ -1264,7 +1240,7 @@ final class _SoneAmbientBackdropState extends State<SoneAmbientBackdrop>
         _bakeBytesAndTransition(
           epoch: ++_bakeEpoch,
           key: key,
-          bytes: bytes,
+          bytes: image.bytes,
           placement: widget.placement,
         ),
       );
@@ -1273,13 +1249,14 @@ final class _SoneAmbientBackdropState extends State<SoneAmbientBackdrop>
     if (_resolving && !_resolvingRemote) {
       return (key: null, image: null, pending: true);
     }
-    if (widget.demo && widget.artwork != null) {
-      final key = 'demo:${widget.artwork}:${widget.placement.name}';
+    final demoArtwork = widget.artwork;
+    if (widget.demo && demoArtwork != null) {
+      final key = (demoArtwork, widget.placement);
       final cached = _AmbientImageCache.peekClone(key);
       if (cached != null) return (key: key, image: cached, pending: false);
       final baked = _AmbientImageCache.bake(
         placement: widget.placement,
-        demoArtwork: widget.artwork,
+        demoArtwork: demoArtwork,
       );
       _AmbientImageCache.store(key, baked);
       return (key: key, image: baked.clone(), pending: false);
@@ -1289,27 +1266,28 @@ final class _SoneAmbientBackdropState extends State<SoneAmbientBackdrop>
 
   Future<void> _bakeBytesAndTransition({
     required int epoch,
-    required String key,
+    required _AmbientImageKey key,
     required Uint8List bytes,
     required AmbientBackdropPlacement placement,
   }) async {
+    final artworkEpoch = _artworkEpoch;
     ui.Codec? codec;
     ui.Image? source;
     try {
       codec = await ui.instantiateImageCodec(bytes, targetWidth: 128);
       final frame = await codec.getNextFrame();
       source = frame.image;
+      if (epoch != _bakeEpoch || !_isCurrent(artworkEpoch)) return;
       final baked = _AmbientImageCache.bake(
         placement: placement,
         sourceImage: source,
       );
       _AmbientImageCache.store(key, baked);
-      if (!mounted || epoch != _bakeEpoch) return;
       _baking = false;
       final clone = baked.clone();
       setState(() => _applyTarget(key, clone));
     } on Object {
-      if (!mounted || epoch != _bakeEpoch) return;
+      if (epoch != _bakeEpoch || !_isCurrent(artworkEpoch)) return;
       _baking = false;
       setState(() => _applyTarget(null, null));
     } finally {
@@ -1329,7 +1307,7 @@ final class _SoneAmbientBackdropState extends State<SoneAmbientBackdrop>
     _applyTarget(target.key, target.image);
   }
 
-  void _applyTarget(String? key, ui.Image? image) {
+  void _applyTarget(_AmbientImageKey? key, ui.Image? image) {
     if (key == _currentKey) {
       image?.dispose();
       return;
@@ -1401,16 +1379,17 @@ final class _SoneAmbientBackdropState extends State<SoneAmbientBackdrop>
     return (low + high) * 0.5;
   }
 
-  static Widget _buildLayer(String key, ui.Image image) => KeyedSubtree(
-    key: ValueKey(key),
-    child: RawImage(
-      image: image,
-      fit: BoxFit.cover,
-      width: double.infinity,
-      height: double.infinity,
-      filterQuality: FilterQuality.low,
-    ),
-  );
+  static Widget _buildLayer(_AmbientImageKey key, ui.Image image) =>
+      KeyedSubtree(
+        key: ValueKey(key),
+        child: RawImage(
+          image: image,
+          fit: BoxFit.cover,
+          width: double.infinity,
+          height: double.infinity,
+          filterQuality: FilterQuality.low,
+        ),
+      );
 
   @override
   Widget build(BuildContext context) {
@@ -1729,15 +1708,14 @@ final class _ArtworkAccentObserverState extends State<ArtworkAccentObserver>
       _setArtworkAccent(null);
       return;
     }
-    final bytes = _bytes;
-    final loadedKey = _loadedKey;
-    if (bytes != null && loadedKey != null) {
-      final cached = _ArtworkAccentCache.peek(loadedKey);
+    final image = _image;
+    if (image != null) {
+      final cached = _ArtworkAccentCache.peek(image.key);
       if (cached.hit) {
         _setArtworkAccent(cached.color);
         return;
       }
-      unawaited(_extractFromBytes(epoch, loadedKey, bytes));
+      unawaited(_extractFromBytes(epoch, image));
       return;
     }
     if (widget.demo && widget.artwork != null) {
@@ -1749,10 +1727,11 @@ final class _ArtworkAccentObserverState extends State<ArtworkAccentObserver>
     _setArtworkAccent(null);
   }
 
-  Future<void> _extractFromBytes(int epoch, String key, Uint8List bytes) async {
-    final extracted = await extractArtworkAccent(bytes);
-    _ArtworkAccentCache.store(key, extracted);
-    if (!mounted || epoch != _extractEpoch) return;
+  Future<void> _extractFromBytes(int epoch, _ArtworkImage image) async {
+    final artworkEpoch = _artworkEpoch;
+    final extracted = await extractArtworkAccent(image.bytes);
+    if (epoch != _extractEpoch || !_isCurrent(artworkEpoch)) return;
+    _ArtworkAccentCache.store(image.key, extracted);
     _setArtworkAccent(extracted);
   }
 

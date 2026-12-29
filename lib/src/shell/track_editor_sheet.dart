@@ -191,15 +191,9 @@ final class _TrackEditorSheetState extends State<_TrackEditorSheet> {
     if (_saving) return;
     setState(() => _saving = true);
     try {
-      final changedArt = _pendingArtwork != null || _clearArtwork;
       if (!_isBatch) {
-        final track = _first;
-        final path = track.localPath;
-        if (changedArt && path != null) {
-          invalidateTrackArtwork(path);
-        }
         await widget.model.updateTrackMetadata(
-          track,
+          _first,
           title: _titleController.text,
           artist: _artistController.text,
           artworkBytes: _pendingArtwork,

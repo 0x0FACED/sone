@@ -227,7 +227,7 @@ void main() {
           hiddenCopy,
           removedCopy,
         ]);
-        expect(library.pendingSyncMediaForPeer('peer'), [activeCopy]);
+        expect(library.pendingSyncMediaForPeer('peer').keys, [activeCopy]);
         expect(library.isKnownNoEmbedded(activeCopy), isTrue);
         expect(await library.readCustomArtwork(activeCopy), png);
         final hiddenFiles = {

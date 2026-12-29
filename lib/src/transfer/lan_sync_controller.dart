@@ -84,10 +84,10 @@ final class LanSyncController extends ChangeNotifier {
   bool _scanning = false;
   String? _error;
   String? _lastStatus;
-  final Set<String> _inFlightSyncs = {};
+  final _inFlightSyncs = <String, Future<({int received, int sent})>>{};
   final Set<String> _inFlightMediaSyncs = {};
   final Map<String, DateTime> _lastSyncAttempt = {};
-  final Map<String, DateTime> _lastMediaAttempt = {};
+  final Map<String, DateTime> _mediaFailures = {};
   // Don't keep contacting an old peer (or one without the matching songs)
   // on every announcement when our operation vectors already agree.
   final _metadataRequests = <String, Set<String>>{};
@@ -107,7 +107,7 @@ final class LanSyncController extends ChangeNotifier {
   String get displayName => localLibrary.syncDisplayName;
   String? get error => _error;
   String? get lastStatus => _lastStatus;
-  bool isSyncingPeer(String deviceId) => _inFlightSyncs.contains(deviceId);
+  bool isSyncingPeer(String deviceId) => _inFlightSyncs.containsKey(deviceId);
   bool isMediaSyncingPeer(String deviceId) =>
       _inFlightMediaSyncs.contains(deviceId);
   SyncPairingRequest? get pendingPairing => _pendingPairing?.request;
@@ -202,6 +202,9 @@ final class LanSyncController extends ChangeNotifier {
     try {
       _service.displayName = localLibrary.syncDisplayName;
       await _service.start();
+      for (final peer in pairedPeers) {
+        if (peer.hasEndpoint) unawaited(_pushPendingMedia(peer));
+      }
     } catch (e) {
       _error = e is LanSyncException ? e.message : 'Could not start LAN sync.';
     } finally {
@@ -215,6 +218,7 @@ final class LanSyncController extends ChangeNotifier {
     _cancelPendingTrackOffer();
     await _service.stop();
     _metadataRequests.clear();
+    _mediaFailures.clear();
     _notifySafely();
   }
 
@@ -387,6 +391,32 @@ final class LanSyncController extends ChangeNotifier {
     localLibrary.removeSyncPeer(deviceId);
   }
 
+  // An artwork delta must not overtake the operation that identifies its
+  // winning hash. Share the exchange with discovery and concurrent edits.
+  Future<({int received, int sent})> _syncOps(SyncPeer peer) =>
+      _inFlightSyncs.putIfAbsent(peer.deviceId, () async {
+        var sent = 0;
+        var received = 0;
+        try {
+          do {
+            final before = _lastLocalSeq;
+            final result = await _service.syncWithPeer(peer);
+            sent += result.sent;
+            received += result.received;
+            if (before == _lastLocalSeq) break;
+          } while (_canSend(peer.deviceId));
+          return (sent: sent, received: received);
+        } finally {
+          _inFlightSyncs.remove(peer.deviceId);
+          _notifySafely();
+        }
+      });
+
+  bool _canSend(String id) =>
+      !_disposed &&
+      _service.isRunning &&
+      localLibrary.syncPeerById(id)?.syncEnabled == true;
+
   /// Exchanges missing operations with a paired, sync-enabled peer.
   Future<({int received, int sent})> syncWithPeer(String deviceId) async {
     final peer = localLibrary.syncPeerById(deviceId);
@@ -399,10 +429,10 @@ final class LanSyncController extends ChangeNotifier {
     _error = null;
     _lastStatus = null;
     _metadataRequests.remove(deviceId);
-    _inFlightSyncs.add(deviceId);
+    final sync = _syncOps(peer);
     _notifySafely();
     try {
-      final result = await _service.syncWithPeer(peer);
+      final result = await sync;
       _lastStatus =
           'Synced metadata with ${peer.displayName}: '
           '↓${result.received} ↑${result.sent}';
@@ -416,7 +446,6 @@ final class LanSyncController extends ChangeNotifier {
       _lastStatus = null;
       rethrow;
     } finally {
-      _inFlightSyncs.remove(deviceId);
       _notifySafely();
     }
   }
@@ -438,6 +467,8 @@ final class LanSyncController extends ChangeNotifier {
     _notifySafely();
     try {
       final pending = localLibrary.pendingSyncMediaForPeer(deviceId);
+      await _syncOps(peer);
+      if (!_canSend(deviceId)) throw const LanSyncException('Sync stopped.');
       await _service.pushMediaDeltaToPeer(peer);
       localLibrary.clearPendingSyncMediaForPeer(deviceId, pending);
       _lastStatus = 'Audio sync complete with ${peer.displayName}';
@@ -451,6 +482,9 @@ final class LanSyncController extends ChangeNotifier {
       rethrow;
     } finally {
       _inFlightMediaSyncs.remove(deviceId);
+      if (_error == null && _canSend(deviceId)) {
+        unawaited(_pushPendingMedia(peer));
+      }
       _notifySafely();
     }
   }
@@ -465,7 +499,7 @@ final class LanSyncController extends ChangeNotifier {
     for (final peer in pairedPeers) {
       if (!peer.syncEnabled || !peer.hasEndpoint) continue;
       try {
-        await _service.syncWithPeer(peer);
+        await _syncOps(peer);
       } catch (_) {
         // Offline or unreachable peers catch up on the next refresh/resume.
       }
@@ -518,6 +552,7 @@ final class LanSyncController extends ChangeNotifier {
     if (peer != null && (peer.lastHost != host || peer.lastPort != port)) {
       _metadataRequests.remove(deviceId);
       _lastSyncAttempt.remove(deviceId);
+      _mediaFailures.remove(deviceId);
     }
     localLibrary.updateSyncPeerEndpoint(
       deviceId: deviceId,
@@ -527,6 +562,10 @@ final class LanSyncController extends ChangeNotifier {
       port: port,
       lastSeenAt: seenAt,
     );
+    final current = localLibrary.syncPeerById(deviceId);
+    if (current != null && current.hasEndpoint) {
+      unawaited(_pushPendingMedia(current));
+    }
     _maybeAutoSync();
   }
 
@@ -564,59 +603,61 @@ final class LanSyncController extends ChangeNotifier {
       final needsRepair =
           missing.isNotEmpty &&
           (requested == null || !requested.containsAll(missing));
-      if ((vectorDiffers || needsRepair) &&
-          !_inFlightSyncs.contains(paired.deviceId)) {
+      if ((vectorDiffers || needsRepair) && !isSyncingPeer(paired.deviceId)) {
         final lastAttempt = _lastSyncAttempt[paired.deviceId];
         if (lastAttempt == null ||
             now.difference(lastAttempt) >= const Duration(seconds: 5)) {
-          _inFlightSyncs.add(paired.deviceId);
           _lastSyncAttempt[paired.deviceId] = now;
-          unawaited(
-            _service
-                .syncWithPeer(target)
-                .catchError((_) => (received: 0, sent: 0))
-                .whenComplete(() {
-                  _inFlightSyncs.remove(paired.deviceId);
-                  _notifySafely();
-                }),
-          );
+          _syncOps(target).ignore();
         }
       }
-      _maybePushPendingMediaToPeer(
-        peerId: paired.deviceId,
-        target: target,
-        now: now,
-      );
+      unawaited(_pushPendingMedia(target));
     }
   }
 
-  void _maybePushPendingMediaToPeer({
-    required String peerId,
-    required SyncPeer target,
-    required DateTime now,
-  }) {
-    if (_disposed || !_service.isRunning) return;
-    if (_inFlightMediaSyncs.contains(peerId)) return;
-    final pending = localLibrary.pendingSyncMediaForPeer(peerId);
-    if (pending.isEmpty) return;
-    final lastAttempt = _lastMediaAttempt[peerId];
-    if (lastAttempt != null &&
-        now.difference(lastAttempt) < const Duration(seconds: 5)) {
+  Future<void> _pushPendingMedia(SyncPeer target) async {
+    final id = target.deviceId;
+    if (!_canSend(id) || _inFlightMediaSyncs.contains(id)) return;
+    final failure = _mediaFailures[id];
+    if (failure != null &&
+        DateTime.now().difference(failure) < const Duration(seconds: 5)) {
       return;
     }
-    final paths = pending.toSet();
-    _inFlightMediaSyncs.add(peerId);
-    _lastMediaAttempt[peerId] = now;
-    unawaited(
-      _service
-          .pushMediaDeltaToPeer(target, trackPaths: paths)
-          .then((_) => localLibrary.clearPendingSyncMediaForPeer(peerId, paths))
-          .catchError((_) {})
-          .whenComplete(() {
-            _inFlightMediaSyncs.remove(peerId);
-            _notifySafely();
-          }),
-    );
+    var pending = localLibrary.pendingSyncMediaForPeer(id);
+    if (pending.isEmpty) return;
+    _inFlightMediaSyncs.add(id);
+    try {
+      while (pending.isNotEmpty && _canSend(id)) {
+        try {
+          if (pending.keys.any(localLibrary.hasCustomArtwork)) {
+            await _syncOps(target);
+            if (!_canSend(id)) return;
+          }
+          await _service.pushMediaDeltaToPeer(
+            target,
+            trackPaths: pending.keys.toSet(),
+          );
+          if (!_canSend(id)) return;
+          localLibrary.clearPendingSyncMediaForPeer(id, pending);
+          _mediaFailures.remove(id);
+        } catch (error) {
+          if (!_canSend(id)) return;
+          // A replaced cover can invalidate the file being streamed. Send
+          // the newer snapshot immediately; throttle only unchanged failures.
+          if (mapEquals(pending, localLibrary.pendingSyncMediaForPeer(id))) {
+            _mediaFailures[id] = DateTime.now();
+            _error = error is LanSyncException
+                ? error.message
+                : 'Audio sync failed with ${target.displayName}.';
+            return;
+          }
+        }
+        pending = localLibrary.pendingSyncMediaForPeer(id);
+      }
+    } finally {
+      _inFlightMediaSyncs.remove(id);
+      _notifySafely();
+    }
   }
 
   void _onLibraryChanged() {
@@ -635,50 +676,13 @@ final class LanSyncController extends ChangeNotifier {
       if (opsChanged || mediaChanged) {
         unawaited(_service.broadcastNow());
       }
-      unawaited(_pushLocalChanges(pushOps: opsChanged));
+      for (final peer in pairedPeers) {
+        if (!peer.syncEnabled || !peer.hasEndpoint) continue;
+        if (opsChanged) _syncOps(peer).ignore();
+        unawaited(_pushPendingMedia(peer));
+      }
     }
     _notifySafely();
-  }
-
-  Future<void> _pushLocalChanges({bool pushOps = true}) async {
-    for (final peer in pairedPeers) {
-      if (!peer.syncEnabled || !peer.hasEndpoint) continue;
-      if (pushOps && !_inFlightSyncs.contains(peer.deviceId)) {
-        _inFlightSyncs.add(peer.deviceId);
-        try {
-          while (!_disposed && _service.isRunning) {
-            final seqBefore = localLibrary.syncEngine.store.readLocalSeq(
-              localLibrary.syncDeviceId,
-            );
-            await _service.syncWithPeer(peer);
-            final seqAfter = localLibrary.syncEngine.store.readLocalSeq(
-              localLibrary.syncDeviceId,
-            );
-            if (seqAfter == seqBefore) break;
-          }
-        } catch (_) {
-          // Offline or unreachable peers catch up on the next discovery/sync.
-        } finally {
-          _inFlightSyncs.remove(peer.deviceId);
-        }
-      }
-      DiscoveredSyncPeer? discovered;
-      for (final candidate in _service.discoveredPeers) {
-        if (candidate.deviceId == peer.deviceId) {
-          discovered = candidate;
-          break;
-        }
-      }
-      if (discovered == null) continue;
-      _maybePushPendingMediaToPeer(
-        peerId: peer.deviceId,
-        target: peer.copyWith(
-          lastHost: discovered.host,
-          lastPort: discovered.port,
-        ),
-        now: DateTime.now(),
-      );
-    }
   }
 
   void _notifySafely() {

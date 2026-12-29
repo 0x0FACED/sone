@@ -152,8 +152,6 @@ final class _SoneAudioHandler extends BaseAudioHandler with SeekHandler {
   late final StreamSubscription<PlaybackSnapshot> _changes;
   late final StreamSubscription<Duration> _seeks;
   Track? _lastTrack;
-  String _lastTitle = '';
-  String _lastArtist = '';
   Duration _lastDuration = Duration.zero;
   bool? _lastPlaying;
   AudioProcessingState? _lastProcessingState;
@@ -203,19 +201,17 @@ final class _SoneAudioHandler extends BaseAudioHandler with SeekHandler {
   }) {
     final track = state.track;
 
-    final trackChanged = !identical(track, _lastTrack);
-    final metadataChanged =
-        (track?.title ?? '') != _lastTitle ||
-        (track?.artist ?? '') != _lastArtist;
-    if (trackChanged || metadataChanged || state.duration != _lastDuration) {
-      final pathChanged =
-          track?.localPath != _lastTrack?.localPath ||
-          track?.identity != _lastTrack?.identity;
+    final previous = _lastTrack;
+    final trackChanged = !identical(track, previous);
+    if (trackChanged || state.duration != _lastDuration) {
+      final artworkTargetChanged =
+          track?.identity != previous?.identity ||
+          track?.title != previous?.title ||
+          track?.artist != previous?.artist ||
+          track?.album != previous?.album;
       _lastTrack = track;
-      _lastTitle = track?.title ?? '';
-      _lastArtist = track?.artist ?? '';
       _lastDuration = state.duration;
-      if (trackChanged && pathChanged) {
+      if (artworkTargetChanged) {
         _lastArtUri = null;
         final generation = ++_artGeneration;
         if (track != null) {
@@ -318,32 +314,34 @@ final class _SoneAudioHandler extends BaseAudioHandler with SeekHandler {
       } else if (path != null) {
         bytes = await Isolate.run(() => readAudioArtwork(path));
       }
-      if (generation != _artGeneration || !identical(_lastTrack, track)) {
-        return;
-      }
+      if (generation != _artGeneration) return;
       if (bytes == null || bytes.isEmpty) return;
-      final previous = _lastArtFile;
       final file = File(
         '${Directory.systemTemp.path}/sone_art_${track.identity.hashCode}_$generation.img',
       );
       await file.writeAsBytes(bytes, flush: true);
-      if (previous != null && previous.path != file.path) {
-        unawaited(
-          previous.delete().catchError(
-            (_) => previous,
-            test: (error) => error is FileSystemException,
-          ),
-        );
-      }
-      _lastArtFile = file;
-      if (generation != _artGeneration || !identical(_lastTrack, track)) {
+      final current = _lastTrack;
+      if (generation != _artGeneration || current == null) {
+        _deleteArtworkFile(file);
         return;
       }
+      final previous = _lastArtFile;
+      _lastArtFile = file;
+      if (previous != null) _deleteArtworkFile(previous);
       _lastArtUri = Uri.file(file.path);
-      mediaItem.add(_toMediaItem(track, _lastDuration, _lastArtUri));
+      mediaItem.add(_toMediaItem(current, _lastDuration, _lastArtUri));
     } catch (_) {
       // Missing or unreadable artwork never blocks system media state.
     }
+  }
+
+  static void _deleteArtworkFile(File file) {
+    unawaited(
+      file.delete().catchError(
+        (_) => file,
+        test: (error) => error is FileSystemException,
+      ),
+    );
   }
 
   static MediaItem _toMediaItem(Track track, Duration duration, Uri? artUri) =>
@@ -422,14 +420,7 @@ final class _SoneAudioHandler extends BaseAudioHandler with SeekHandler {
     _artworkNotifier?.removeListener(_onArtworkNotifierChanged);
     final previous = _lastArtFile;
     _lastArtFile = null;
-    if (previous != null) {
-      unawaited(
-        previous.delete().catchError(
-          (_) => previous,
-          test: (error) => error is FileSystemException,
-        ),
-      );
-    }
+    if (previous != null) _deleteArtworkFile(previous);
     await _changes.cancel();
     await _seeks.cancel();
     _stopAdvertising();

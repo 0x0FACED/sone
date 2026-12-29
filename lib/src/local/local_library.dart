@@ -651,6 +651,7 @@ final class LocalLibraryController extends ChangeNotifier
     _seedIfNeeded(initialSeed);
     _reloadPreferences();
     _reloadFromDb();
+    _queueLegacyCoverEdits();
   }
 
   static LocalLibraryController openSync({
@@ -845,7 +846,10 @@ final class LocalLibraryController extends ChangeNotifier
       final artworkDigest = artworkPath.isEmpty
           ? ''
           : _customArtworkMediaDigest(artworkPath);
-      entries.add('$mediaId|$artworkDigest');
+      final shortHash = artworkDigest.isEmpty
+          ? ''
+          : artworkDigest.substring(0, 16);
+      entries.add('$mediaId|$shortHash');
     }
     if (entries.isEmpty) return '0';
     entries.sort();
@@ -853,22 +857,20 @@ final class LocalLibraryController extends ChangeNotifier
     return hash.toString().substring(0, 16);
   }
 
-  String _customArtworkMediaDigest(String path) {
+  String _customArtworkMediaDigest(String path, {Uint8List? bytes}) {
     try {
       final file = File(path);
       final stat = file.statSync();
       if (stat.type != FileSystemEntityType.file) return '';
       final mtimeMs = stat.modified.millisecondsSinceEpoch;
       final cached = _artworkDigestCache[path];
-      if (cached != null &&
+      if (bytes == null &&
+          cached != null &&
           cached.size == stat.size &&
           cached.mtimeMs == mtimeMs) {
         return cached.digest;
       }
-      final digest = sha256
-          .convert(file.readAsBytesSync())
-          .toString()
-          .substring(0, 16);
+      final digest = sha256.convert(bytes ?? file.readAsBytesSync()).toString();
       _artworkDigestCache[path] = (
         size: stat.size,
         mtimeMs: mtimeMs,
@@ -1145,6 +1147,87 @@ final class LocalLibraryController extends ChangeNotifier
     );
   }
 
+  void _deleteUnusedCovers(Iterable<String> paths) {
+    for (final path in paths) {
+      if (File(path).parent.absolute.path == _customArtworkDir.absolute.path &&
+          _db.select(
+            'SELECT 1 FROM local_track_override WHERE artwork_path = ? LIMIT 1',
+            [path],
+          ).isEmpty) {
+        _artworkDigestCache.remove(path);
+        _deleteFileQuietly(path);
+      }
+    }
+  }
+
+  void _refreshClearedCovers(Set<String> oldArt) {
+    if (oldArt.isEmpty) return;
+    _reloadPreferences();
+    _artworkRevision++;
+    _deleteUnusedCovers(oldArt);
+  }
+
+  // Keep the existing track_meta wire kind so older peers advance their
+  // contiguous vectors. A separate entity lets a rename and a cover edit win
+  // independently. Only the digest travels in the log, never the image.
+  String? _coverHash(String audioSig) {
+    if (audioSig.isEmpty) return null;
+    final entry = syncEngine.stateFor(
+      SyncOpKind.trackMeta,
+      'art:sig:$audioSig',
+    );
+    final hash = entry?.payload['artworkHash'];
+    return hash is String ? hash : null;
+  }
+
+  void _recordCoverEdit(String audioSig, String hash) {
+    if (audioSig.isEmpty) return;
+    syncEngine.recordLocal(
+      kind: SyncOpKind.trackMeta,
+      entityId: 'art:sig:$audioSig',
+      payload: {'audioSig': audioSig, 'artworkHash': hash},
+    );
+  }
+
+  // Pre-versioning edits could be acknowledged without installing the image.
+  // Only originate repairs for our own manual edits, never received snapshots.
+  void _queueLegacyCoverEdits() {
+    if (!_syncPeers.any((peer) => peer.syncEnabled)) return;
+    final candidates = _db.select(
+      '''
+      SELECT o.path, o.artwork_path, t.audio_sig
+      FROM local_track_override o
+      JOIN local_track t ON t.path = o.path
+      JOIN sync_lww_state m ON m.kind = 'track_meta' AND m.entity_id = 'sig:' || t.audio_sig
+      WHERE o.artwork_path <> '' AND t.audio_sig <> '' AND m.origin_device_id = ?
+        AND NOT EXISTS (
+          SELECT 1 FROM sync_lww_state a
+          WHERE a.kind = 'track_meta' AND a.entity_id = 'art:sig:' || t.audio_sig
+        )
+    ''',
+      [_syncDeviceId],
+    );
+    if (candidates.isEmpty) return;
+    final pending = <String>[];
+    final visible = {for (final track in _tracks) track.localPath};
+    syncEngine.store.runInTransaction(() {
+      for (final row in candidates) {
+        final path = row['path'] as String;
+        final art = row['artwork_path'] as String;
+        final sig = row['audio_sig'] as String;
+        if (!visible.contains(path) ||
+            _folderBasename(art).startsWith('transfer-')) {
+          continue;
+        }
+        final hash = _customArtworkMediaDigest(art);
+        if (hash.isEmpty) continue;
+        _recordCoverEdit(sig, hash);
+        pending.add(path);
+      }
+      _enqueuePendingSyncMedia(pending);
+    });
+  }
+
   /// Updates persisted user overrides for a local track's metadata and cover art.
   Future<void> updateTrackMetadata({
     required String path,
@@ -1174,11 +1257,14 @@ final class LocalLibraryController extends ChangeNotifier
     final normalizedTitle = title.trim();
     final normalizedArtist = artist.trim();
     final nowMs = DateTime.now().millisecondsSinceEpoch;
-    _trackOverrides[path] = (
-      title: normalizedTitle,
-      artist: normalizedArtist,
-      artworkPath: nextArtPath,
-    );
+    final coverEdited = newArtPath != null || clearArtwork;
+    final current = coverEdited ? trackForPath(path) : null;
+    final coverHash = newArtPath == null
+        ? ''
+        : _customArtworkMediaDigest(newArtPath, bytes: artworkBytes);
+    if (newArtPath != null && coverHash.isEmpty) {
+      throw FileSystemException('Could not read the saved cover.', newArtPath);
+    }
     syncEngine.store.runInTransaction(() {
       _db.execute(
         '''
@@ -1193,27 +1279,37 @@ final class LocalLibraryController extends ChangeNotifier
         [path, normalizedTitle, normalizedArtist, nextArtPath, nowMs],
       );
       final audioSig = _audioSigForPath(path);
-      syncEngine.recordLocal(
-        kind: SyncOpKind.trackMeta,
-        entityId: audioSig.isNotEmpty ? 'sig:$audioSig' : path,
-        payload: {
-          'title': normalizedTitle,
-          'artist': normalizedArtist,
-          'path': path,
-          'audioSig': audioSig,
-        },
-      );
+      if (!coverEdited ||
+          current?.title != normalizedTitle ||
+          current?.artist != normalizedArtist) {
+        syncEngine.recordLocal(
+          kind: SyncOpKind.trackMeta,
+          entityId: audioSig.isNotEmpty ? 'sig:$audioSig' : path,
+          payload: {
+            'title': normalizedTitle,
+            'artist': normalizedArtist,
+            'path': path,
+            'audioSig': audioSig,
+          },
+        );
+      }
+      if (coverEdited) {
+        _recordCoverEdit(audioSig, coverHash);
+        if (newArtPath != null) _enqueuePendingSyncMedia([path]);
+      }
     });
+    _trackOverrides[path] = (
+      title: normalizedTitle,
+      artist: normalizedArtist,
+      artworkPath: nextArtPath,
+    );
     if (previousArtPath.isNotEmpty && previousArtPath != nextArtPath) {
-      _deleteFileQuietly(previousArtPath);
+      _deleteUnusedCovers([previousArtPath]);
     }
-    if (artworkBytes != null || clearArtwork) {
+    if (coverEdited) {
       _artworkRevision++;
     }
     _reloadFromDb();
-    if (newArtPath != null) {
-      _enqueuePendingSyncMedia([path]);
-    }
     notifyListeners();
   }
 
@@ -1409,7 +1505,10 @@ final class LocalLibraryController extends ChangeNotifier
   /// Applies any winning LWW sync state to newly indexed or transferred tracks.
   /// Returns the subset of [paths] that were immediately moved back to
   /// `local_removed_track` because an active `trackDelete` tombstone won.
-  Set<String> _reconcileSyncLwwForPaths(Iterable<String> paths) {
+  Set<String> _reconcileSyncLwwForPaths(
+    Iterable<String> paths,
+    Set<String> oldArt,
+  ) {
     final now = DateTime.now().millisecondsSinceEpoch;
     final tombstoned = <String>{};
     final playlistEntries = syncEngine.allState(SyncOpKind.playlistTrack);
@@ -1470,6 +1569,14 @@ final class LocalLibraryController extends ChangeNotifier
             [path, title, artist, path, now],
           );
         }
+      }
+      final art = _trackOverrides[path]?.artworkPath;
+      if (art != null && art.isNotEmpty && _coverHash(audioSig) == '') {
+        oldArt.add(art);
+        _db.execute(
+          "UPDATE local_track_override SET artwork_path = '' WHERE path = ?",
+          [path],
+        );
       }
 
       final fav = syncEngine.stateFor(SyncOpKind.favorite, entityId);
@@ -1948,10 +2055,9 @@ final class LocalLibraryController extends ChangeNotifier
         if (peer.syncEnabled) peer.deviceId,
     ];
     if (peerIds.isEmpty) return;
-    _db.execute('BEGIN');
-    try {
+    syncEngine.store.runInTransaction(() {
       final insert = _db.prepare(
-        'INSERT OR IGNORE INTO sync_pending_media (peer_device_id, path) '
+        'INSERT OR REPLACE INTO sync_pending_media (peer_device_id, path) '
         'VALUES (?, ?)',
       );
       try {
@@ -1963,43 +2069,35 @@ final class LocalLibraryController extends ChangeNotifier
       } finally {
         insert.dispose();
       }
-      _db.execute('COMMIT');
-    } catch (_) {
-      _db.execute('ROLLBACK');
-      rethrow;
-    }
+    });
   }
 
-  /// Paths waiting to be sent to [deviceId] as a targeted media update.
-  List<String> pendingSyncMediaForPeer(String deviceId) {
-    if (_disposed || deviceId.isEmpty) return const [];
-    return [
+  /// Snapshot the queue row IDs. Re-enqueueing a path replaces the row, so
+  /// an older, still in-flight acknowledgement cannot erase a newer edit.
+  Map<String, int> pendingSyncMediaForPeer(String deviceId) {
+    if (_disposed || deviceId.isEmpty) return const {};
+    return {
       for (final row in _db.select(
-        'SELECT path FROM sync_pending_media WHERE peer_device_id = ? '
+        'SELECT path, rowid FROM sync_pending_media WHERE peer_device_id = ? '
         'ORDER BY path',
         [deviceId],
       ))
-        row['path'] as String,
-    ];
+        row['path'] as String: row['rowid'] as int,
+    };
   }
 
   /// Clears acknowledged pending paths for [deviceId].
-  void clearPendingSyncMediaForPeer(String deviceId, Iterable<String> paths) {
-    if (_disposed || deviceId.isEmpty) return;
-    final unique = {
-      for (final path in paths)
-        if (path.isNotEmpty) path,
-    };
-    if (unique.isEmpty) return;
+  void clearPendingSyncMediaForPeer(String deviceId, Map<String, int> pending) {
+    if (_disposed || deviceId.isEmpty || pending.isEmpty) return;
     _db.execute('BEGIN');
     try {
       final delete = _db.prepare(
         'DELETE FROM sync_pending_media '
-        'WHERE peer_device_id = ? AND path = ?',
+        'WHERE peer_device_id = ? AND path = ? AND rowid = ?',
       );
       try {
-        for (final path in unique) {
-          delete.execute([deviceId, path]);
+        for (final entry in pending.entries) {
+          delete.execute([deviceId, entry.key, entry.value]);
         }
       } finally {
         delete.dispose();
@@ -2055,6 +2153,17 @@ final class LocalLibraryController extends ChangeNotifier
             }
           }
         case SyncOpKind.trackMeta:
+          if (op.entityId.startsWith('art:sig:')) {
+            final sig = op.entityId.substring('art:sig:'.length);
+            if (sig.isNotEmpty && _coverHash(sig) == '') {
+              _db.execute(
+                "UPDATE local_track_override SET artwork_path = '', updated_at = ? "
+                "WHERE path IN (SELECT path FROM local_track WHERE audio_sig = ?)",
+                [now, sig],
+              );
+            }
+            continue;
+          }
           final title = op.payload['title'];
           final artist = op.payload['artist'];
           if (title is String && artist is String) {
@@ -2155,7 +2264,21 @@ final class LocalLibraryController extends ChangeNotifier
   void _onRemoteSyncOpsCommitted(List<SyncOp> ops) {
     if (_disposed || ops.isEmpty) return;
     final previousRemoved = Set<String>.of(_removedPaths);
+    final removedCovers = <String>{};
+    for (final op in ops) {
+      if (op.kind != SyncOpKind.trackMeta || op.payload['artworkHash'] != '') {
+        continue;
+      }
+      for (final path in _resolveSyncTrackTargets(op)) {
+        final art = _trackOverrides[path]?.artworkPath;
+        if (art != null && art.isNotEmpty) removedCovers.add(art);
+      }
+    }
     _reloadPreferences();
+    if (removedCovers.isNotEmpty) {
+      _artworkRevision++;
+      _deleteUnusedCovers(removedCovers);
+    }
     final restoredAny = previousRemoved.any(
       (path) => !_removedPaths.contains(path),
     );
@@ -3048,6 +3171,7 @@ final class LocalLibraryController extends ChangeNotifier
         : (fallbackDuration ?? Duration.zero);
 
     var tombstoned = const <String>{};
+    final oldArt = <String>{};
     _db.execute('BEGIN');
     try {
       _db.execute(
@@ -3104,7 +3228,7 @@ final class LocalLibraryController extends ChangeNotifier
           _metadataRevision,
         ],
       );
-      tombstoned = _reconcileSyncLwwForPaths([file.path]);
+      tombstoned = _reconcileSyncLwwForPaths([file.path], oldArt);
       _db.execute('COMMIT');
       if (tombstoned.contains(file.path)) {
         _removedPaths.add(file.path);
@@ -3117,6 +3241,7 @@ final class LocalLibraryController extends ChangeNotifier
     }
 
     _generation++;
+    _refreshClearedCovers(oldArt);
     _reloadFromDb();
     if (!isTransferredMedia && !tombstoned.contains(file.path)) {
       _enqueuePendingSyncMedia([file.path]);
@@ -3960,6 +4085,7 @@ final class LocalLibraryController extends ChangeNotifier
                 item.path,
           ];
     var tombstoned = const <String>{};
+    final oldArt = <String>{};
     _db.execute('BEGIN');
     try {
       if (toUpsert.isNotEmpty) {
@@ -4078,7 +4204,7 @@ final class LocalLibraryController extends ChangeNotifier
         tombstoned = _reconcileSyncLwwForPaths([
           for (final item in toUpsert) item.path,
           for (final item in toBackfillSig) item.path,
-        ]);
+        ], oldArt);
       }
       _db.execute('COMMIT');
       if (tombstoned.isNotEmpty) {
@@ -4096,6 +4222,7 @@ final class LocalLibraryController extends ChangeNotifier
       rethrow;
     }
 
+    _refreshClearedCovers(oldArt);
     if (!isManaged && changedMediaPaths.isNotEmpty) {
       _enqueuePendingSyncMedia([
         for (final path in changedMediaPaths)

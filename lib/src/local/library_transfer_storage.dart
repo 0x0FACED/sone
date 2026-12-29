@@ -1528,16 +1528,7 @@ final class _LibraryTransferStore {
       skippedFiles: skippedFiles,
       transferredBytes: transferredBytes,
     );
-    for (final path in oldArt) {
-      if (_db.select(
-            'SELECT 1 FROM local_track_override WHERE artwork_path = ? LIMIT 1',
-            [path],
-          ).isEmpty &&
-          File(path).parent.absolute.path ==
-              _library._customArtworkDir.absolute.path) {
-        LocalLibraryController._deleteFileQuietly(path);
-      }
-    }
+    _library._deleteUnusedCovers(oldArt);
     _library._refreshAfterTransfer(
       artworkChanged: result.touchedTracks.isNotEmpty,
     );
@@ -1851,6 +1842,15 @@ final class _LibraryTransferStore {
         var folder = managedPath;
         var trackChanged = false;
         var nextOverride = track.override;
+        // Check the winner at commit, not when selecting blobs: a local edit
+        // or a newer remote operation may have arrived during the transfer.
+        final expectedArt = preserveSyncState
+            ? _library._coverHash(signatures[track.media] ?? track.audioSig)
+            : null;
+        final incomingArt = track.override?.art;
+        final rejectedArt = expectedArt != null && incomingArt != expectedArt;
+        final artPath = rejectedArt ? '' : target.artworkPath;
+        var replaceCover = false;
         String? syncDisplayTitle;
         String? syncDisplayArtist;
         var effectiveTitle = track.title;
@@ -1916,7 +1916,13 @@ final class _LibraryTransferStore {
             effectiveAlbumArtist = prev['album_artist'] as String;
             effectiveArtistsJson = prev['artists_json'] as String;
             effectiveDurationUs = prevDurationUs;
-            trackChanged = prevArt.isEmpty && target.artworkPath.isNotEmpty;
+            // Unversioned snapshots can only fill a gap. A versioned
+            // replacement must match the winning content hash.
+            replaceCover =
+                artPath.isNotEmpty &&
+                (prevArt.isEmpty || expectedArt != null) &&
+                prevArt != artPath;
+            trackChanged = replaceCover;
             if (prev['is_managed'] == 1 &&
                 prevOverrideTitle == null &&
                 _needsTransferMetadata(path, prevTitle, prevArtist)) {
@@ -2040,12 +2046,15 @@ final class _LibraryTransferStore {
           ],
         );
         final previousArt = _library._trackOverrides[path]?.artworkPath;
+        if (preserveSyncState &&
+            (rejectedArt || (existing != null && !replaceCover))) {
+          if (target.stagedArt != null) oldArt.add(target.artworkPath);
+        } else if (previousArt != null &&
+            previousArt.isNotEmpty &&
+            previousArt != artPath) {
+          oldArt.add(previousArt);
+        }
         if (!preserveSyncState || existing == null) {
-          if (previousArt != null &&
-              previousArt.isNotEmpty &&
-              previousArt != target.artworkPath) {
-            oldArt.add(previousArt);
-          }
           final override = nextOverride;
           if (override == null) {
             _db.execute('DELETE FROM local_track_override WHERE path = ?', [
@@ -2059,7 +2068,7 @@ final class _LibraryTransferStore {
                 artist = excluded.artist, artwork_path = excluded.artwork_path,
                 updated_at = excluded.updated_at
             ''',
-              [path, override.title, override.artist, target.artworkPath, now],
+              [path, override.title, override.artist, artPath, now],
             );
           }
           final decision = track.decision;
@@ -2086,8 +2095,7 @@ final class _LibraryTransferStore {
           } else {
             _db.execute('DELETE FROM local_favorite WHERE path = ?', [path]);
           }
-        } else if ((previousArt == null || previousArt.isEmpty) &&
-            target.artworkPath.isNotEmpty) {
+        } else if (replaceCover) {
           _db.execute(
             '''
             INSERT INTO local_track_override (path, title, artist, artwork_path, updated_at)
@@ -2095,7 +2103,7 @@ final class _LibraryTransferStore {
               artwork_path = excluded.artwork_path,
               updated_at = excluded.updated_at
             ''',
-            [path, effectiveTitle, effectiveArtist, target.artworkPath, now],
+            [path, effectiveTitle, effectiveArtist, artPath, now],
           );
         }
       }
@@ -2114,7 +2122,7 @@ final class _LibraryTransferStore {
         changes,
       );
       if (preserveSyncState && touched.isNotEmpty) {
-        _library._reconcileSyncLwwForPaths(touched);
+        _library._reconcileSyncLwwForPaths(touched, oldArt);
       }
       _db.execute('COMMIT');
       return (

@@ -1,6 +1,10 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
+import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sone/src/local/audio_metadata.dart';
 import 'package:sone/src/local/local_library.dart';
@@ -56,23 +60,6 @@ void main() {
         return lib;
       }
 
-      Future<LanSyncController> start(LocalLibraryController lib) async {
-        final controller = LanSyncController(
-          localLibrary: lib,
-          discoveryPort: 0,
-          loopbackOnly: true,
-        );
-        controller.addListener(() {
-          if (controller.pendingPairing != null) {
-            controller.confirmPairing(true);
-          }
-        });
-        addTearDown(controller.dispose);
-        addTearDown(controller.stop);
-        await controller.start();
-        return controller;
-      }
-
       final damaged = library('received');
       final healthy = library('source');
       final receiverDir = await damaged.ensureTransferredMusicDirectory();
@@ -91,8 +78,8 @@ void main() {
       final before = damaged.syncEngine.vectorDigest;
       expect(before, healthy.syncEngine.vectorDigest);
 
-      final source = await start(healthy);
-      final receiver = await start(damaged);
+      final source = await _startLoopbackSync(healthy);
+      final receiver = await _startLoopbackSync(damaged);
       final repaired = Completer<void>();
       damaged.addListener(() {
         if (!repaired.isCompleted &&
@@ -847,49 +834,7 @@ void main() {
           fallbackArtist: 'Existing Artist',
         );
 
-        final ctrlA = LanSyncController(
-          localLibrary: libA,
-          discoveryPort: 0,
-          loopbackOnly: true,
-        );
-        final ctrlB = LanSyncController(
-          localLibrary: libB,
-          discoveryPort: 0,
-          loopbackOnly: true,
-        );
-        addTearDown(ctrlA.dispose);
-        addTearDown(ctrlB.dispose);
-        void autoConfirmPairing(LanSyncController controller) {
-          controller.addListener(() {
-            if (controller.pendingPairing != null) {
-              controller.confirmPairing(true);
-            }
-          });
-        }
-
-        autoConfirmPairing(ctrlA);
-        autoConfirmPairing(ctrlB);
-        await ctrlA.start();
-        await ctrlB.start();
-
-        final discovered = await ctrlB.probeEndpoint(
-          '127.0.0.1:${ctrlA.tcpPort}',
-        );
-        await ctrlB.pairWith(discovered);
-
-        Future<void> waitFor(bool Function() condition) async {
-          final deadline = DateTime.now().add(const Duration(seconds: 8));
-          while (!condition()) {
-            if (DateTime.now().isAfter(deadline)) {
-              fail('Timed out waiting for live LAN sync.');
-            }
-            await Future<void>.delayed(const Duration(milliseconds: 25));
-          }
-        }
-
-        await waitFor(
-          () => ctrlA.pairedPeers.isNotEmpty && ctrlB.pairedPeers.isNotEmpty,
-        );
+        final ctrlA = await _pairLoopbackLibraries(libA, libB);
 
         // Mimic yt-dlp saving into a user-visible folder on device A.
         final downloadsDir = Directory('${dir.path}/a_music/Sone Downloads')
@@ -908,15 +853,20 @@ void main() {
         );
         expect(imported, isNotNull);
 
-        await waitFor(() => libB.tracks.isNotEmpty);
+        await _waitForSync(
+          'the downloaded track',
+          () => libB.tracks.isNotEmpty,
+        );
         expect(libB.tracks, hasLength(1));
         expect(libB.tracks.single.title, 'Downloaded Song');
         expect(libB.tracks.single.artist, 'Downloaded Artist');
         expect(libB.tracks.single.localPath, isNot(downloaded.path));
-        await waitFor(
+        final peerId = libB.syncDeviceId;
+        await _waitForSync(
+          'the downloaded track acknowledgement',
           () =>
-              libA.pendingSyncMediaForPeer(ctrlB.deviceId).isEmpty &&
-              !ctrlA.isMediaSyncingPeer(ctrlB.deviceId),
+              libA.pendingSyncMediaForPeer(peerId).isEmpty &&
+              !ctrlA.isMediaSyncingPeer(peerId),
         );
         expect(
           libB.tracks.map((t) => t.title),
@@ -924,8 +874,9 @@ void main() {
         );
 
         // Manual full media sync still repairs the older pre-existing file.
-        await ctrlA.pushMediaDelta(ctrlB.deviceId);
-        await waitFor(
+        await ctrlA.pushMediaDelta(peerId);
+        await _waitForSync(
+          'the pre-existing track',
           () =>
               libB.tracks.length == 2 &&
               libA.libraryMediaDigest == libB.libraryMediaDigest,
@@ -933,4 +884,284 @@ void main() {
       },
     );
   });
+
+  group('Live LAN artwork sync', () {
+    late Directory root;
+    late LocalLibraryController sender;
+    late LocalLibraryController receiver;
+    late Uint8List firstCover;
+    late Uint8List replacementCover;
+
+    setUp(() async {
+      root = Directory.systemTemp.createTempSync('sone_live_artwork_');
+      addTearDown(() => root.deleteSync(recursive: true));
+
+      LocalLibraryController open(String side) {
+        final library = LocalLibraryController.openSync(
+          databasePath: '${root.path}/$side/local.sqlite',
+          defaultFolders: const [],
+          readMetadata: (_) async => const AudioMetadata(
+            title: '',
+            artist: '',
+            album: '',
+            duration: Duration.zero,
+          ),
+          remoteArtworkNetwork: false,
+        );
+        addTearDown(library.close);
+        return library;
+      }
+
+      sender = open('sender');
+      receiver = open('receiver');
+      firstCover = await _coverPng(1);
+      replacementCover = await _coverPng(2);
+    });
+
+    File audio(String path, int seed) => File('${root.path}/$path')
+      ..createSync(recursive: true)
+      ..writeAsBytesSync(List.generate(2048, (i) => (i * seed + 3) % 251));
+
+    Future<void> importTrack(
+      LocalLibraryController library,
+      File file, {
+      required String title,
+      required String artist,
+    }) async {
+      final track = await library.importExternalTrack(
+        file.path,
+        folderPath: file.parent.path,
+        fallbackTitle: title,
+        fallbackArtist: artist,
+      );
+      expect(track, isNotNull);
+    }
+
+    Future<void> expectArtwork(
+      String path,
+      Uint8List? expected, {
+      required String title,
+      required String artist,
+      required String description,
+      Duration timeout = const Duration(seconds: 8),
+    }) => _waitForSync(description, () async {
+      final track = receiver.trackForPath(path);
+      return track?.title == title &&
+          track?.artist == artist &&
+          listEquals(await receiver.readCustomArtwork(path), expected);
+    }, timeout: timeout);
+
+    test('assigns, replaces and clears a cover on an existing track', () async {
+      final source = audio('sender/music/Source.mp3', 7);
+      final match = source.copySync('${root.path}/receiver/Local copy.mp3');
+      final unrelated = audio('receiver/Unrelated.mp3', 11);
+      await importTrack(sender, source, title: 'Song', artist: 'Artist');
+      await importTrack(receiver, match, title: 'Song', artist: 'Artist');
+      await importTrack(
+        receiver,
+        unrelated,
+        title: 'Unrelated',
+        artist: 'Local artist',
+      );
+      receiver.setFavorite(unrelated.path, true);
+      final playlist = receiver.createPlaylist(
+        'Phone playlist',
+        initialTrackKey: unrelated.path,
+      )!;
+      await _pairLoopbackLibraries(sender, receiver);
+
+      expect(await receiver.readCustomArtwork(match.path), isNull);
+      await sender.updateTrackMetadata(
+        path: source.path,
+        title: 'Song',
+        artist: 'Artist',
+        artworkBytes: firstCover,
+      );
+      await expectArtwork(
+        match.path,
+        firstCover,
+        title: 'Song',
+        artist: 'Artist',
+        description: 'the first cover on the existing track',
+      );
+
+      await receiver.updateTrackMetadata(
+        path: match.path,
+        title: 'Phone title',
+        artist: 'Phone artist',
+      );
+      await _waitForSync('the phone text edit on the sender', () {
+        final track = sender.trackForPath(source.path);
+        return track?.title == 'Phone title' && track?.artist == 'Phone artist';
+      });
+      expect(await receiver.readCustomArtwork(match.path), firstCover);
+
+      await sender.updateTrackMetadata(
+        path: source.path,
+        title: 'Phone title',
+        artist: 'Phone artist',
+        artworkBytes: replacementCover,
+      );
+      await expectArtwork(
+        match.path,
+        replacementCover,
+        title: 'Phone title',
+        artist: 'Phone artist',
+        description: 'the replacement cover on the existing track',
+      );
+
+      await sender.updateTrackMetadata(
+        path: source.path,
+        title: 'Phone title',
+        artist: 'Phone artist',
+        clearArtwork: true,
+      );
+      await expectArtwork(
+        match.path,
+        null,
+        title: 'Phone title',
+        artist: 'Phone artist',
+        description: 'the cleared cover on the existing track',
+      );
+      expect(
+        receiver.tracks.map((track) => track.localPath),
+        unorderedEquals([match.path, unrelated.path]),
+      );
+      expect(match.readAsBytesSync(), source.readAsBytesSync());
+      expect(receiver.trackForPath(unrelated.path)?.title, 'Unrelated');
+      expect(receiver.trackForPath(unrelated.path)?.artist, 'Local artist');
+      expect(receiver.favoritePaths, [unrelated.path]);
+      expect(receiver.userPlaylists.single.id, playlist.id);
+      expect(receiver.userPlaylists.single.trackKeys, [unrelated.path]);
+    });
+
+    test(
+      'delivers rapid cover updates within five seconds of a new import',
+      () async {
+        await _pairLoopbackLibraries(sender, receiver);
+        final source = audio('sender/downloads/New Song.mp3', 13);
+        const rapidWindow = Duration(seconds: 5);
+        final sinceImport = Stopwatch()..start();
+        await importTrack(sender, source, title: 'New Song', artist: 'Artist');
+        await _waitForSync(
+          'the newly imported track',
+          () => receiver.tracks.isNotEmpty,
+          timeout: rapidWindow - sinceImport.elapsed,
+        );
+        final match = receiver.tracks.single.localPath!;
+        expect(match, isNot(source.path));
+        expect(await receiver.readCustomArtwork(match), isNull);
+
+        await sender.updateTrackMetadata(
+          path: source.path,
+          title: 'New Song',
+          artist: 'Artist',
+          artworkBytes: firstCover,
+        );
+        await sender.updateTrackMetadata(
+          path: source.path,
+          title: 'Edited title',
+          artist: 'Edited artist',
+          artworkBytes: replacementCover,
+        );
+        await expectArtwork(
+          match,
+          replacementCover,
+          title: 'Edited title',
+          artist: 'Edited artist',
+          description: 'the latest cover and text after import',
+          timeout: rapidWindow - sinceImport.elapsed,
+        );
+
+        await sender.updateTrackMetadata(
+          path: source.path,
+          title: 'Edited title',
+          artist: 'Edited artist',
+          clearArtwork: true,
+        );
+        await expectArtwork(
+          match,
+          null,
+          title: 'Edited title',
+          artist: 'Edited artist',
+          description: 'the cleared cover after import',
+          timeout: rapidWindow - sinceImport.elapsed,
+        );
+        expect(receiver.tracks.single.localPath, match);
+        expect(sinceImport.elapsed, lessThan(rapidWindow));
+      },
+    );
+  });
+}
+
+Future<LanSyncController> _startLoopbackSync(
+  LocalLibraryController library,
+) async {
+  final controller = LanSyncController(
+    localLibrary: library,
+    discoveryPort: 0,
+    loopbackOnly: true,
+  );
+  controller.addListener(() {
+    if (controller.pendingPairing != null) controller.confirmPairing(true);
+  });
+  addTearDown(controller.dispose);
+  addTearDown(controller.stop);
+  await controller.start();
+  return controller;
+}
+
+Future<LanSyncController> _pairLoopbackLibraries(
+  LocalLibraryController sender,
+  LocalLibraryController receiver,
+) async {
+  final source = await _startLoopbackSync(sender);
+  final target = await _startLoopbackSync(receiver);
+  await target.pairWith(
+    await target.probeEndpoint('127.0.0.1:${source.tcpPort}'),
+  );
+  await _waitForSync(
+    'both peers to finish pairing',
+    () => source.pairedPeers.isNotEmpty && target.pairedPeers.isNotEmpty,
+  );
+  return source;
+}
+
+Future<void> _waitForSync(
+  String description,
+  FutureOr<bool> Function() condition, {
+  Duration timeout = const Duration(seconds: 8),
+}) async {
+  final elapsed = Stopwatch()..start();
+  while (!await condition()) {
+    if (elapsed.elapsed >= timeout) fail('Timed out waiting for $description.');
+    await Future<void>.delayed(const Duration(milliseconds: 25));
+  }
+}
+
+Future<Uint8List> _coverPng(int seed) async {
+  const size = 16;
+  final random = Random(seed);
+  final pixels = Uint8List(size * size * 4);
+  for (var i = 0; i < pixels.length; i += 4) {
+    pixels[i] = random.nextInt(256);
+    pixels[i + 1] = random.nextInt(256);
+    pixels[i + 2] = random.nextInt(256);
+    pixels[i + 3] = 255;
+  }
+  final decoded = Completer<ui.Image>();
+  ui.decodeImageFromPixels(
+    pixels,
+    size,
+    size,
+    ui.PixelFormat.rgba8888,
+    decoded.complete,
+  );
+  final image = await decoded.future;
+  try {
+    final png = (await image.toByteData(format: ui.ImageByteFormat.png))!;
+    return Uint8List.sublistView(png);
+  } finally {
+    image.dispose();
+  }
 }

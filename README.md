@@ -198,6 +198,10 @@ without changing that preference.
    to paired online peers as targeted updates, including downloads imported from
    `yt-dlp`.
 
+Update both devices to sync manual cover replacements and removals.
+The latest cover edit wins independently of title and artist changes.
+Images fetched from online catalogs stay in each device's own cache.
+
 Sone syncs track metadata edits, favorites, playlists and their members, track
 deletions/restores, audio files and custom covers. Tracks are matched by content
 signature, so a renamed copy on another device is still recognized. Concurrent

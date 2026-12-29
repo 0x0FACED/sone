@@ -376,6 +376,15 @@ implemented in `lib/src/transfer/lan_sync.dart` and
   their covers), including `yt-dlp` imports. Pending paths survive restarts and
   are cleared per peer after acknowledgement; the manual audio-sync action
   still performs the full-library delta exchange for catch-up or a new peer.
+- **Manual cover edits:** A `track_meta` operation on `art:sig:<audio_sig>`
+  carries the winning SHA-256 digest or an empty string for an explicit clear.
+  Its Lamport order is independent of the title/artist entity. Operations are
+  acknowledged before sending custom images; commit checks the winning hash
+  again so a delayed snapshot cannot undo a replacement or clear. Unversioned
+  live snapshots can only fill empty artwork. Each new enqueue replaces the
+  queue row; acknowledgements remove only the row IDs sent. Upgrading a paired
+  library queues previously unversioned manual covers whose last text edit
+  originated locally. Embedded artwork and online lookup caches are not edits.
 - **Legacy title recovery (2.1.2):** If a visible, registered track has its exact
   old `sone-transfer-<nonce>-<index>` basename as title, an empty artist and no
   override, discovery can trigger an exchange even with equal version vectors.

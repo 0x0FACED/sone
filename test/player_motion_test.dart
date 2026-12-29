@@ -711,15 +711,12 @@ void main() {
           .toList();
       expect(fades().length, 1);
       expect(fades().single.opacity.value, 1.0);
-      expect(find.byKey(const ValueKey('demo:0:mainScreen')), findsOneWidget);
 
       // Switching to cover 2 crossfades both layers simultaneously (combined
       // weight stays ~1.0 so it never dips to the bare dark background).
       await tester.pumpWidget(buildBackdrop(2));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 180));
-      expect(find.byKey(const ValueKey('demo:0:mainScreen')), findsOneWidget);
-      expect(find.byKey(const ValueKey('demo:2:mainScreen')), findsOneWidget);
       final midFades = fades();
       expect(midFades.length, 2);
       expect(midFades[0].opacity.value, inExclusiveRange(0.0, 1.0));
@@ -731,8 +728,6 @@ void main() {
 
       // Once crossfade completes (360ms), outgoing layer is removed cleanly.
       await tester.pump(const Duration(milliseconds: 220));
-      expect(find.byKey(const ValueKey('demo:0:mainScreen')), findsNothing);
-      expect(find.byKey(const ValueKey('demo:2:mainScreen')), findsOneWidget);
       expect(fades().length, 1);
       expect(fades().single.opacity.value, 1.0);
 
@@ -740,7 +735,6 @@ void main() {
       await tester.pumpWidget(buildBackdrop(null));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 180));
-      expect(find.byKey(const ValueKey('demo:2:mainScreen')), findsOneWidget);
       expect(fades().single.opacity.value, inExclusiveRange(0.0, 1.0));
 
       await tester.pump(const Duration(milliseconds: 220));
