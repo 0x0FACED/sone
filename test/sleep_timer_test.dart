@@ -4,11 +4,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sone/l10n/generated/app_localizations.dart';
 import 'package:sone/src/library.dart';
+import 'package:sone/src/platform/android_sleep_timer.dart';
 import 'package:sone/src/playback.dart';
 import 'package:sone/src/shell/components.dart';
 import 'package:sone/src/shell/design.dart';
 import 'package:sone/src/shell/model.dart';
+import 'package:sone/src/shell/player_view.dart';
 import 'package:sone/src/shell/sleep_timer_sheet.dart';
+import 'package:sone/src/shell/workspace.dart';
 
 void main() {
   test('formatSleepRemaining formats mm:ss and h:mm:ss cleanly', () {
@@ -352,6 +355,172 @@ void main() {
       model.cancelSleepTimer();
     },
   );
+
+  group('SleepTimerNotifier integration', () {
+    test(
+      'syncs countdown, end-of-track, cancel, and notification cancel action',
+      () async {
+        final engine = _ControllableAudioEngine();
+        final playback = PlaybackController(engine, advanceOnEnd: true);
+        final notifier = _FakeSleepTimerNotifier();
+        final model = ShellController(
+          playback: playback,
+          sleepTimerNotifier: notifier,
+        );
+        var modelDisposed = false;
+        addTearDown(() async {
+          if (!modelDisposed) model.dispose();
+          await playback.dispose();
+        });
+
+        await playback.setQueue([
+          PlayableTrack(
+            const Track(
+              chatId: 1,
+              messageId: 1,
+              title: 'First',
+              artist: 'A',
+              duration: Duration(seconds: 90),
+              localPath: '/tmp/a.mp3',
+            ),
+            () async => '/tmp/a.mp3',
+          ),
+          PlayableTrack(
+            const Track(
+              chatId: 1,
+              messageId: 2,
+              title: 'Second',
+              artist: 'A',
+              duration: Duration(seconds: 90),
+              localPath: '/tmp/b.mp3',
+            ),
+            () async => '/tmp/b.mp3',
+          ),
+        ]);
+
+        model.setSleepTimer(const Duration(minutes: 10));
+        expect(
+          notifier.events.last,
+          'countdown:Sleep timer:Stops at {time}:Cancel',
+        );
+
+        model.setSleepTimerNotificationStrings(
+          const SleepTimerNotificationStrings(
+            title: 'Таймер сна',
+            countdownBody: 'Остановится в {time}',
+            endOfTrackBody: 'Остановится после текущего трека',
+            cancelLabel: 'Отменить',
+          ),
+        );
+        expect(
+          notifier.events.last,
+          'countdown:Таймер сна:Остановится в {time}:Отменить',
+        );
+
+        notifier.triggerCancel();
+        expect(model.hasSleepTimer, isFalse);
+        expect(notifier.events.last, 'cancel');
+
+        model.setSleepTimerEndOfTrack();
+        expect(
+          notifier.events.last,
+          'endOfTrack:Таймер сна:Остановится после текущего трека:Отменить',
+        );
+
+        await playback.next();
+        expect(model.hasSleepTimer, isFalse);
+        expect(notifier.events.last, 'cancel');
+
+        model.setSleepTimer(const Duration(minutes: 5));
+        modelDisposed = true;
+        model.dispose();
+        expect(notifier.events.last, 'cancel');
+        expect(notifier.hasHandlers, isFalse);
+      },
+    );
+
+    testWidgets(
+      'notification tap opens phone player once without duplicating sheets',
+      (tester) async {
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final engine = _ControllableAudioEngine();
+        final playback = PlaybackController(engine);
+        final notifier = _FakeSleepTimerNotifier();
+
+        await tester.pumpWidget(
+          SoneApp(playback: playback, demo: true, sleepTimerNotifier: notifier),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byType(NowPlayingPage), findsNothing);
+        notifier.triggerOpenPlayer();
+        await tester.pumpAndSettle();
+        expect(find.byType(NowPlayingPage), findsOneWidget);
+
+        notifier.triggerOpenPlayer();
+        await tester.pumpAndSettle();
+        expect(find.byType(NowPlayingPage), findsOneWidget);
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pumpAndSettle();
+        expect(notifier.disposed, isTrue);
+      },
+    );
+  });
+}
+
+final class _FakeSleepTimerNotifier implements SleepTimerNotifier {
+  final events = <String>[];
+  VoidCallback? _onCancel;
+  VoidCallback? _onOpenPlayer;
+  bool disposed = false;
+
+  bool get hasHandlers => _onCancel != null || _onOpenPlayer != null;
+
+  void triggerCancel() => _onCancel?.call();
+  void triggerOpenPlayer() => _onOpenPlayer?.call();
+
+  @override
+  void setHandlers({
+    VoidCallback? onCancelRequested,
+    VoidCallback? onOpenPlayerRequested,
+  }) {
+    _onCancel = onCancelRequested;
+    _onOpenPlayer = onOpenPlayerRequested;
+  }
+
+  @override
+  Future<void> showCountdown({
+    required DateTime deadline,
+    required String title,
+    required String body,
+    required String cancelLabel,
+  }) async {
+    events.add('countdown:$title:$body:$cancelLabel');
+  }
+
+  @override
+  Future<void> showEndOfTrack({
+    required String title,
+    required String body,
+    required String cancelLabel,
+  }) async {
+    events.add('endOfTrack:$title:$body:$cancelLabel');
+  }
+
+  @override
+  Future<void> cancel() async {
+    events.add('cancel');
+  }
+
+  @override
+  void dispose() {
+    disposed = true;
+  }
 }
 
 final class _ControllableAudioEngine implements CrossfadeAudioEngine {

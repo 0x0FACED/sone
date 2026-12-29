@@ -14,6 +14,7 @@ import '../discovery/external_search_controller.dart';
 import '../discovery/yt_dlp_discovery.dart';
 import '../local/local_library.dart';
 import '../network_proxy.dart';
+import '../platform/android_sleep_timer.dart';
 import '../platform/linux_window.dart';
 import '../playback.dart';
 import '../session/session.dart';
@@ -51,6 +52,7 @@ final class SoneApp extends StatefulWidget {
     this.onShareFile,
     this.publishMediaControls,
     this.closeAudioRouteMonitor,
+    this.sleepTimerNotifier,
     this.demo = false,
     this.ambientMode,
     super.key,
@@ -77,6 +79,7 @@ final class SoneApp extends StatefulWidget {
   onShareFile;
   final Future<Future<void> Function()> Function()? publishMediaControls;
   final Future<void> Function()? closeAudioRouteMonitor;
+  final SleepTimerNotifier? sleepTimerNotifier;
   final bool demo;
   final AmbientBackdropMode? ambientMode;
 
@@ -122,6 +125,7 @@ final class _SoneAppState extends State<SoneApp> {
             ambientArtworkOverride: overrideMode?.toPrefs(),
             onNetworkProxyChanged: widget.onNetworkProxyChanged,
             onShareFile: widget.onShareFile,
+            sleepTimerNotifier: widget.sleepTimerNotifier,
           );
     final discovery = widget.discoveryClient;
     final model = _model;
@@ -181,6 +185,7 @@ final class _SoneAppState extends State<SoneApp> {
     _release(() => widget.session?.close()),
     _release(() async => widget.updates?.dispose()),
     _release(() => widget.closeAudioRouteMonitor?.call()),
+    _release(() async => widget.sleepTimerNotifier?.dispose()),
     _release(() => widget.playback?.dispose()),
   ]);
 
@@ -560,7 +565,40 @@ final class _WorkspaceState extends State<_Workspace> {
   final _searchFocus = FocusNode(debugLabel: 'Sone search');
   bool _showPanel = true;
   bool _drawerOpen = false;
+  bool _nowPlayingOpen = false;
   NowPlayingPanelTab _panelTab = NowPlayingPanelTab.queue;
+
+  @override
+  void initState() {
+    super.initState();
+    _model.onOpenPlayerRequested = _openNowPlayingFromNotification;
+  }
+
+  @override
+  void didUpdateWidget(covariant _Workspace oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.model != widget.model) {
+      if (oldWidget.model.onOpenPlayerRequested ==
+          _openNowPlayingFromNotification) {
+        oldWidget.model.onOpenPlayerRequested = null;
+      }
+      _model.onOpenPlayerRequested = _openNowPlayingFromNotification;
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final l10n = AppLocalizations.of(context);
+    _model.setSleepTimerNotificationStrings(
+      SleepTimerNotificationStrings(
+        title: l10n.sleepTimerTitle,
+        countdownBody: l10n.sleepTimerNotificationEndsAt('{time}'),
+        endOfTrackBody: l10n.sleepTimerActiveEndOfTrack,
+        cancelLabel: l10n.sleepTimerNotificationCancel,
+      ),
+    );
+  }
 
   void _selectPanelTab(
     NowPlayingPanelTab tab, {
@@ -587,6 +625,9 @@ final class _WorkspaceState extends State<_Workspace> {
 
   @override
   void dispose() {
+    if (_model.onOpenPlayerRequested == _openNowPlayingFromNotification) {
+      _model.onOpenPlayerRequested = null;
+    }
     _searchFocus.dispose();
     super.dispose();
   }
@@ -609,7 +650,29 @@ final class _WorkspaceState extends State<_Workspace> {
     WidgetsBinding.instance.ensureVisualUpdate();
   }
 
-  void _openNowPlaying() => openNowPlayingSheet(context, _model);
+  Future<void> _openNowPlaying() async {
+    if (_nowPlayingOpen) return;
+    _nowPlayingOpen = true;
+    try {
+      await openNowPlayingSheet(context, _model);
+    } finally {
+      _nowPlayingOpen = false;
+    }
+  }
+
+  void _openNowPlayingFromNotification() {
+    if (!mounted || _model.current == null) return;
+    final width = MediaQuery.sizeOf(context).width;
+    if (width < _desktopMin) {
+      unawaited(_openNowPlaying());
+      return;
+    }
+    if (width >= _panelMin) {
+      if (!_showPanel) setState(() => _showPanel = true);
+    } else if (!_drawerOpen) {
+      _scaffold.currentState?.openEndDrawer();
+    }
+  }
 
   @override
   Widget build(BuildContext context) {

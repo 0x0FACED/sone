@@ -11,6 +11,7 @@ import 'discovery/yt_dlp_discovery.dart';
 import 'local/local_library.dart';
 import 'network_proxy.dart';
 import 'platform/android_audio_focus.dart';
+import 'platform/android_sleep_timer.dart';
 import 'platform/android_storage.dart';
 import 'platform/audio_service_media.dart';
 import 'platform/desktop_audio_focus.dart';
@@ -94,6 +95,7 @@ Future<bool> launchNativeApp() async {
                   forceCleanCopy: forceCleanCopy,
                 ),
       closeAudioRouteMonitor: audioRoute?.close,
+      sleepTimerNotifier: android ? AndroidSleepTimerNotifier() : null,
       publishMediaControls: window != null
           ? () async {
               final mpris = await MprisService.start(

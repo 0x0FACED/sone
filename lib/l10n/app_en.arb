@@ -560,5 +560,8 @@
   "sleepTimerZeroError": "Time must be greater than 0 H 0 M",
   "sleepTimerDecreaseFive": "Minus 5 minutes",
   "sleepTimerIncreaseFive": "Plus 5 minutes",
-  "sleepTimerStart": "Start"
+  "sleepTimerStart": "Start",
+  "sleepTimerNotificationEndsAt": "Stops at {time}",
+  "@sleepTimerNotificationEndsAt": {"placeholders": {"time": {"type": "String"}}},
+  "sleepTimerNotificationCancel": "Cancel"
 }

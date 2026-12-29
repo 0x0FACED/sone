@@ -11,6 +11,7 @@ import '../local/local_library.dart';
 import '../local/remote_lyrics.dart';
 import '../lyrics.dart';
 import '../network_proxy.dart';
+import '../platform/android_sleep_timer.dart';
 import '../platform/linux_window.dart';
 import '../playback.dart';
 import '../playback_rate.dart';
@@ -95,6 +96,34 @@ final class ShellTrack {
       _track.localPath ?? '${_track.chatId}:${_track.messageId}';
 }
 
+/// Localized copy displayed in Android's sleep timer notification.
+@immutable
+final class SleepTimerNotificationStrings {
+  const SleepTimerNotificationStrings({
+    this.title = 'Sleep timer',
+    this.countdownBody = 'Stops at {time}',
+    this.endOfTrackBody = 'Stops after current track',
+    this.cancelLabel = 'Cancel',
+  });
+
+  final String title;
+  final String countdownBody;
+  final String endOfTrackBody;
+  final String cancelLabel;
+
+  @override
+  bool operator ==(Object other) =>
+      other is SleepTimerNotificationStrings &&
+      other.title == title &&
+      other.countdownBody == countdownBody &&
+      other.endOfTrackBody == endOfTrackBody &&
+      other.cancelLabel == cancelLabel;
+
+  @override
+  int get hashCode =>
+      Object.hash(title, countdownBody, endOfTrackBody, cancelLabel);
+}
+
 /// Projects one playback controller and connected local/Telegram catalogs into the UI.
 final class ShellController extends ChangeNotifier {
   ShellController({
@@ -118,6 +147,7 @@ final class ShellController extends ChangeNotifier {
       bool forceCleanCopy,
     })?
     onShareFile,
+    SleepTimerNotifier? sleepTimerNotifier,
   }) : _playback = playback,
        _localLibrary = localLibrary,
        _lanSync = lanSync,
@@ -130,6 +160,7 @@ final class ShellController extends ChangeNotifier {
        _networkProxyOverride = networkProxyOverride,
        _onNetworkProxyChanged = onNetworkProxyChanged,
        _onShareFile = onShareFile,
+       _sleepTimerNotifier = sleepTimerNotifier,
        _tracks = demo ? _demoTracks() : const [],
        _state = playback.state {
     ambientArtwork.value =
@@ -181,6 +212,10 @@ final class ShellController extends ChangeNotifier {
     _rebuildLibrary(notify: false);
     _readPlayback(playback.state, initial: true);
     _playbackChanges = playback.changes.listen(_readPlayback);
+    _sleepTimerNotifier?.setHandlers(
+      onCancelRequested: cancelSleepTimer,
+      onOpenPlayerRequested: () => onOpenPlayerRequested?.call(),
+    );
     _localLibrary?.addListener(_onLibraryChanged);
     _localLibrary?.addFilesDeletedListener(_onLocalFilesDeleted);
     _lyricsResolver?.addListener(_onLyricsConfigChanged);
@@ -206,7 +241,11 @@ final class ShellController extends ChangeNotifier {
     bool forceCleanCopy,
   })?
   _onShareFile;
+  final SleepTimerNotifier? _sleepTimerNotifier;
   final bool demo;
+  VoidCallback? onOpenPlayerRequested;
+  SleepTimerNotificationStrings _sleepTimerStrings =
+      const SleepTimerNotificationStrings();
   LanSyncController? get lanSync => _lanSync;
   late final StreamSubscription<PlaybackSnapshot> _playbackChanges;
   PlaybackSnapshot _state;
@@ -1048,6 +1087,7 @@ final class ShellController extends ChangeNotifier {
     sleepTimerEndOfTrack.value = false;
     _sleepDeadline = DateTime.now().add(duration);
     sleepTimerRemaining.value = duration;
+    _syncSleepTimerNotification();
     _sleepTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       final deadline = _sleepDeadline;
       if (_disposed || deadline == null) {
@@ -1072,6 +1112,7 @@ final class ShellController extends ChangeNotifier {
     sleepTimerRemaining.value = null;
     _playback.setStopAfterCurrentTrack(true);
     sleepTimerEndOfTrack.value = _playback.stopAfterCurrentTrack;
+    _syncSleepTimerNotification();
     notifyListeners();
   }
 
@@ -1082,7 +1123,41 @@ final class ShellController extends ChangeNotifier {
     sleepTimerRemaining.value = null;
     _playback.setStopAfterCurrentTrack(false);
     sleepTimerEndOfTrack.value = false;
+    _syncSleepTimerNotification();
     if (!_disposed) notifyListeners();
+  }
+
+  void setSleepTimerNotificationStrings(SleepTimerNotificationStrings strings) {
+    if (_disposed || _sleepTimerStrings == strings) return;
+    _sleepTimerStrings = strings;
+    if (hasSleepTimer) _syncSleepTimerNotification();
+  }
+
+  void _syncSleepTimerNotification() {
+    final notifier = _sleepTimerNotifier;
+    if (_disposed || notifier == null) return;
+    final deadline = _sleepDeadline;
+    final strings = _sleepTimerStrings;
+    if (deadline != null) {
+      unawaited(
+        notifier.showCountdown(
+          deadline: deadline,
+          title: strings.title,
+          body: strings.countdownBody,
+          cancelLabel: strings.cancelLabel,
+        ),
+      );
+    } else if (sleepTimerEndOfTrack.value) {
+      unawaited(
+        notifier.showEndOfTrack(
+          title: strings.title,
+          body: strings.endOfTrackBody,
+          cancelLabel: strings.cancelLabel,
+        ),
+      );
+    } else {
+      unawaited(notifier.cancel());
+    }
   }
 
   void _triggerSleepPause() {
@@ -1533,7 +1608,11 @@ final class ShellController extends ChangeNotifier {
       _selectedId = _current?.id;
       _resolveCurrentLyrics();
     }
+    final wasEndOfTrack = sleepTimerEndOfTrack.value;
     sleepTimerEndOfTrack.value = state.stopAfterCurrentTrack;
+    if (!initial && wasEndOfTrack != sleepTimerEndOfTrack.value) {
+      _syncSleepTimerNotification();
+    }
     if (track != null &&
         track.localPath != null &&
         track.duration <= Duration.zero &&
@@ -1620,6 +1699,8 @@ final class ShellController extends ChangeNotifier {
     _lyricsResolver?.removeListener(_onLyricsConfigChanged);
     _session?.removeListener(_onLibraryChanged);
     _playbackChanges.cancel().ignore();
+    _sleepTimerNotifier?.setHandlers();
+    unawaited(_sleepTimerNotifier?.cancel());
     _sleepTimer?.cancel();
     sleepTimerRemaining.dispose();
     sleepTimerEndOfTrack.dispose();

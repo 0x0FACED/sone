@@ -534,5 +534,8 @@
   "sleepTimerZeroError": "Нельзя поставить меньше 0 Ч 0 М",
   "sleepTimerDecreaseFive": "Минус 5 минут",
   "sleepTimerIncreaseFive": "Плюс 5 минут",
-  "sleepTimerStart": "Запустить"
+  "sleepTimerStart": "Запустить",
+  "sleepTimerNotificationEndsAt": "Остановится в {time}",
+  "@sleepTimerNotificationEndsAt": {"placeholders": {"time": {"type": "String"}}},
+  "sleepTimerNotificationCancel": "Отменить"
 }

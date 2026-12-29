@@ -26,6 +26,7 @@ class MainActivity : AudioServiceActivity() {
     private var pendingImageResult: MethodChannel.Result? = null
     private var refreshRate: FlutterRefreshRate? = null
     private var audioDeletion: AndroidAudioDeletion? = null
+    private var sleepTimer: AndroidSleepTimer? = null
     private var updateChannel: MethodChannel? = null
 
     override fun onFlutterSurfaceViewCreated(flutterSurfaceView: FlutterSurfaceView) {
@@ -47,6 +48,8 @@ class MainActivity : AudioServiceActivity() {
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         updateChannel?.setMethodCallHandler(null)
         updateChannel = null
+        sleepTimer?.close()
+        sleepTimer = null
         refreshRate?.dispose()
         refreshRate = null
         audioDeletion?.close()
@@ -55,6 +58,8 @@ class MainActivity : AudioServiceActivity() {
     }
 
     override fun onDestroy() {
+        sleepTimer?.close()
+        sleepTimer = null
         refreshRate?.dispose()
         refreshRate = null
         audioDeletion?.close()
@@ -62,9 +67,17 @@ class MainActivity : AudioServiceActivity() {
         super.onDestroy()
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        sleepTimer?.handleNewIntent(intent)
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         updateChannel = AndroidUpdateInstaller.register(this, flutterEngine.dartExecutor.binaryMessenger)
+        sleepTimer?.close()
+        sleepTimer = AndroidSleepTimer(this, flutterEngine.dartExecutor.binaryMessenger)
         audioDeletion?.close()
         audioDeletion = AndroidAudioDeletion(this)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
@@ -144,6 +157,7 @@ class MainActivity : AudioServiceActivity() {
         permissions: Array<out String>,
         grantResults: IntArray,
     ) {
+        if (sleepTimer?.onRequestPermissionsResult(requestCode) == true) return
         if (requestCode == REQUEST_CODE_AUDIO) {
             val granted = ContextCompat.checkSelfPermission(
                 this,
