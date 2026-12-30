@@ -8,6 +8,7 @@
 #include <winrt/Windows.Media.h>
 
 #include <memory>
+#include <string>
 
 // Uses the OS session for this HWND, not a second audio player.
 class MediaControls {
@@ -29,6 +30,11 @@ class MediaControls {
   winrt::event_token button_token_{};
   bool subscribed_ = false;
   bool apartment_initialized_ = false;
+  bool has_published_metadata_ = false;
+  bool last_has_track_ = false;
+  std::string last_title_;
+  std::string last_artist_;
+  std::string last_album_;
 };
 
 #endif  // RUNNER_MEDIA_CONTROLS_H_

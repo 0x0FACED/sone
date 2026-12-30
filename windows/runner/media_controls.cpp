@@ -93,17 +93,38 @@ void MediaControls::Update(const EncodableMap& state) {
       : status == "playing" ? MediaPlaybackStatus::Playing
       : status == "paused" ? MediaPlaybackStatus::Paused
                            : MediaPlaybackStatus::Stopped);
-  auto updater = controls_.DisplayUpdater();
-  if (has_track) {
-    updater.Type(MediaPlaybackType::Music);
-    const auto properties = updater.MusicProperties();
-    properties.Title(winrt::to_hstring(Field<std::string>(state, "title")));
-    properties.Artist(winrt::to_hstring(Field<std::string>(state, "artist")));
-    properties.AlbumTitle(winrt::to_hstring(Field<std::string>(state, "album")));
-  } else {
-    updater.ClearAll();
+  const auto& title = Field<std::string>(state, "title");
+  const auto& artist = Field<std::string>(state, "artist");
+  const auto& album = Field<std::string>(state, "album");
+  if (!has_published_metadata_ ||
+      last_has_track_ != has_track ||
+      (has_track &&
+       (last_title_ != title ||
+        last_artist_ != artist ||
+        last_album_ != album))) {
+    auto updater = controls_.DisplayUpdater();
+    if (has_track) {
+      updater.Type(MediaPlaybackType::Music);
+      const auto properties = updater.MusicProperties();
+      properties.Title(winrt::to_hstring(title));
+      properties.Artist(winrt::to_hstring(artist));
+      properties.AlbumTitle(winrt::to_hstring(album));
+    } else {
+      updater.ClearAll();
+    }
+    updater.Update();
+    has_published_metadata_ = true;
+    last_has_track_ = has_track;
+    if (has_track) {
+      last_title_ = title;
+      last_artist_ = artist;
+      last_album_ = album;
+    } else {
+      last_title_.clear();
+      last_artist_.clear();
+      last_album_.clear();
+    }
   }
-  updater.Update();
   controls_.IsEnabled(has_track);
 }
 
@@ -149,6 +170,11 @@ void MediaControls::Dispose() {
     subscribed_ = false;
     controls_ = nullptr;
   }
+  has_published_metadata_ = false;
+  last_has_track_ = false;
+  last_title_.clear();
+  last_artist_.clear();
+  last_album_.clear();
   if (apartment_initialized_) {
     RoUninitialize();
     apartment_initialized_ = false;

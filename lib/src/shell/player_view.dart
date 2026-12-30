@@ -70,7 +70,6 @@ final class DesktopPlayerBar extends StatelessWidget {
                           album: track?.album ?? '',
                           size: 48,
                           priority: true,
-                          precacheHiRes: true,
                           crossfade: true,
                         ),
                         Expanded(
@@ -597,7 +596,6 @@ final class _MiniPlayerState extends State<MiniPlayer>
                       album: track?.album ?? '',
                       size: 42,
                       priority: true,
-                      precacheHiRes: true,
                       crossfade: true,
                     ),
                     Expanded(

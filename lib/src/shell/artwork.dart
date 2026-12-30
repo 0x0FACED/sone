@@ -968,7 +968,7 @@ final class _AmbientImageCache {
     }
   }
 
-  static ui.Image bake({
+  static ({int width, int height, ui.Picture picture}) _recordPicture({
     required AmbientBackdropPlacement placement,
     ui.Image? sourceImage,
     int? demoArtwork,
@@ -1100,11 +1100,40 @@ final class _AmbientImageCache {
         );
     }
 
-    final picture = recorder.endRecording();
+    return (width: w, height: h, picture: recorder.endRecording());
+  }
+
+  static ui.Image bake({
+    required AmbientBackdropPlacement placement,
+    ui.Image? sourceImage,
+    int? demoArtwork,
+  }) {
+    final recorded = _recordPicture(
+      placement: placement,
+      sourceImage: sourceImage,
+      demoArtwork: demoArtwork,
+    );
     try {
-      return picture.toImageSync(w, h);
+      return recorded.picture.toImageSync(recorded.width, recorded.height);
     } finally {
-      picture.dispose();
+      recorded.picture.dispose();
+    }
+  }
+
+  static Future<ui.Image> bakeAsync({
+    required AmbientBackdropPlacement placement,
+    ui.Image? sourceImage,
+    int? demoArtwork,
+  }) async {
+    final recorded = _recordPicture(
+      placement: placement,
+      sourceImage: sourceImage,
+      demoArtwork: demoArtwork,
+    );
+    try {
+      return await recorded.picture.toImage(recorded.width, recorded.height);
+    } finally {
+      recorded.picture.dispose();
     }
   }
 }
@@ -1278,10 +1307,14 @@ final class _SoneAmbientBackdropState extends State<SoneAmbientBackdrop>
       final frame = await codec.getNextFrame();
       source = frame.image;
       if (epoch != _bakeEpoch || !_isCurrent(artworkEpoch)) return;
-      final baked = _AmbientImageCache.bake(
+      final baked = await _AmbientImageCache.bakeAsync(
         placement: placement,
         sourceImage: source,
       );
+      if (epoch != _bakeEpoch || !_isCurrent(artworkEpoch)) {
+        baked.dispose();
+        return;
+      }
       _AmbientImageCache.store(key, baked);
       _baking = false;
       final clone = baked.clone();

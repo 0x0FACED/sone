@@ -13,6 +13,8 @@ final class WindowsMediaService {
   final MethodChannel _channel;
   StreamSubscription<PlaybackSnapshot>? _changes;
   PlaybackSnapshot? _published;
+  PlaybackSnapshot? _queuedState;
+  bool _publishing = false;
   Future<void> _pending = Future<void>.value();
   Future<void>? _closing;
   bool _closed = false;
@@ -25,7 +27,7 @@ final class WindowsMediaService {
     channel.setMethodCallHandler(service._handleCommand);
     try {
       await channel.invokeMethod<void>('initialize');
-      service._pending = service._publish(playback.state);
+      service._pending = service._publishLatest(playback.state);
       service._changes = playback.changes.listen(service._onChanged);
       await service._pending;
       return service;
@@ -55,10 +57,21 @@ final class WindowsMediaService {
 
   void _onChanged(PlaybackSnapshot state) {
     if (_closed) return;
-    _pending = _pending.then((_) => _publish(state)).catchError((
-      Object error,
-      StackTrace stack,
-    ) {
+    _queuedState = state;
+    if (_publishing) return;
+    _publishing = true;
+    _pending = _drainUpdates();
+  }
+
+  Future<void> _drainUpdates() async {
+    try {
+      while (!_closed) {
+        final next = _queuedState;
+        _queuedState = null;
+        if (next == null) break;
+        await _publish(next);
+      }
+    } catch (error, stack) {
       FlutterError.reportError(
         FlutterErrorDetails(
           exception: error,
@@ -66,8 +79,16 @@ final class WindowsMediaService {
           library: 'Sone Windows media controls',
         ),
       );
-    });
+    } finally {
+      _publishing = false;
+      if (!_closed && _queuedState != null) {
+        _publishing = true;
+        _pending = _drainUpdates();
+      }
+    }
   }
+
+  Future<void> _publishLatest(PlaybackSnapshot state) => _publish(state);
 
   Future<void> _publish(PlaybackSnapshot state) async {
     final before = _published;
