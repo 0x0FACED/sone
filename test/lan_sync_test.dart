@@ -12,6 +12,7 @@ import 'package:sone/src/local/remote_lyrics.dart';
 import 'package:sone/src/lyrics.dart';
 import 'package:sone/src/transfer/lan_sync.dart';
 import 'package:sone/src/transfer/lan_sync_controller.dart';
+import 'package:sone/src/transfer/lan_sync_oplog.dart';
 
 void main() {
   test('only explicit LAN sync choices survive service restarts', () async {
@@ -1180,6 +1181,134 @@ void main() {
         );
         expect(fallbackResolved.lyrics?.source, LyricsSource.sidecar);
         expect(fallbackResolved.lyrics?.syncedLines.first.text, 'Updated line');
+      },
+    );
+
+    test(
+      'sync repairs transferred tracks with empty artist from peer base tags',
+      () async {
+        final dir = Directory.systemTemp.createTempSync('sone_norm_base_');
+        addTearDown(() => dir.deleteSync(recursive: true));
+        LocalLibraryController library(String name) {
+          final lib = LocalLibraryController.openSync(
+            databasePath: '${dir.path}/$name/local.sqlite',
+            defaultFolders: const [],
+          );
+          addTearDown(lib.close);
+          return lib;
+        }
+
+        final windows = library('windows');
+        final phone = library('phone');
+        final receiverDir = await windows.ensureTransferredMusicDirectory();
+        final file = File('${receiverDir.path}/Lorn - Midnight.mp3')
+          ..writeAsBytesSync(List.generate(2048, (i) => (i * 13) % 251));
+        await windows.importExternalTrack(
+          file.path,
+          folderPath: receiverDir.path,
+          isTransferredMedia: true,
+          fallbackTitle: 'Lorn - Midnight',
+          fallbackArtist: '',
+        );
+
+        final original = file.copySync('${dir.path}/phone/Midnight.mp3');
+        await phone.importExternalTrack(
+          original.path,
+          folderPath: original.parent.path,
+          fallbackTitle: 'Midnight',
+          fallbackArtist: 'Lorn',
+        );
+
+        expect(windows.tracks.single.title, 'Lorn - Midnight');
+        expect(windows.tracks.single.artist, isEmpty);
+
+        final source = await _startLoopbackSync(phone);
+        final receiver = await _startLoopbackSync(windows);
+        final repaired = Completer<void>();
+        windows.addListener(() {
+          if (!repaired.isCompleted &&
+              windows.tracks.single.title == 'Midnight' &&
+              windows.tracks.single.artist == 'Lorn') {
+            repaired.complete();
+          }
+        });
+        await receiver.pairWith(
+          await receiver.probeEndpoint('127.0.0.1:${source.tcpPort}'),
+        );
+        await repaired.future.timeout(const Duration(seconds: 8));
+        expect(windows.tracks.single.title, 'Midnight');
+        expect(windows.tracks.single.artist, 'Lorn');
+        expect(windows.missingTransferMetadata, isEmpty);
+      },
+    );
+
+    test(
+      'pairing backfills legacy local_track_override text edits into op_log for peers',
+      () async {
+        final dir = Directory.systemTemp.createTempSync('sone_legacy_edit_');
+        addTearDown(() => dir.deleteSync(recursive: true));
+        LocalLibraryController library(String name) {
+          final lib = LocalLibraryController.openSync(
+            databasePath: '${dir.path}/$name/local.sqlite',
+            defaultFolders: const [],
+          );
+          addTearDown(lib.close);
+          return lib;
+        }
+
+        final phone = library('phone');
+        final windows = library('windows');
+
+        // Phone received an unversioned one-shot transfer with a manual
+        // override (no op_log entry existed yet).
+        final mac = library('mac');
+        final macDir = Directory('${dir.path}/mac_src')..createSync();
+        final macFile = File('${macDir.path}/raw_name.mp3')
+          ..writeAsBytesSync(List.generate(2048, (i) => (i * 7) % 251));
+        await mac.importExternalTrack(
+          macFile.path,
+          folderPath: macDir.path,
+          fallbackTitle: 'Lorn — Midnight',
+          fallbackArtist: '',
+        );
+        await mac.updateTrackMetadata(
+          path: macFile.path,
+          title: 'Midnight',
+          artist: 'Lorn',
+        );
+        final bytes = await mac.exportLibrary().expand((c) => c).toList();
+        await phone.importLibrary(Stream.value(bytes));
+        expect(phone.tracks.single.title, 'Midnight');
+        expect(phone.tracks.single.artist, 'Lorn');
+        expect(phone.syncEngine.allState(SyncOpKind.trackMeta), isEmpty);
+
+        // Windows has the same audio in transferred_music with merged title.
+        final winDir = await windows.ensureTransferredMusicDirectory();
+        final winFile = macFile.copySync('${winDir.path}/Lorn — Midnight.mp3');
+        await windows.importExternalTrack(
+          winFile.path,
+          folderPath: winDir.path,
+          isTransferredMedia: true,
+          fallbackTitle: 'Lorn — Midnight',
+          fallbackArtist: '',
+        );
+
+        final source = await _startLoopbackSync(phone);
+        final receiver = await _startLoopbackSync(windows);
+        final updated = Completer<void>();
+        windows.addListener(() {
+          if (!updated.isCompleted &&
+              windows.tracks.single.title == 'Midnight' &&
+              windows.tracks.single.artist == 'Lorn') {
+            updated.complete();
+          }
+        });
+        await receiver.pairWith(
+          await receiver.probeEndpoint('127.0.0.1:${source.tcpPort}'),
+        );
+        await updated.future.timeout(const Duration(seconds: 8));
+        expect(windows.tracks.single.title, 'Midnight');
+        expect(windows.tracks.single.artist, 'Lorn');
       },
     );
   });

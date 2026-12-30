@@ -1923,17 +1923,28 @@ final class _LibraryTransferStore {
                 (prevArt.isEmpty || expectedArt != null) &&
                 prevArt != artPath;
             trackChanged = replaceCover;
-            if (prev['is_managed'] == 1 &&
-                prevOverrideTitle == null &&
-                _needsTransferMetadata(path, prevTitle, prevArtist)) {
-              if (nextOverride != null &&
-                  _usableTransferTitle(nextOverride.title)) {
-                effectiveTitle = nextOverride.title;
-                effectiveArtist = nextOverride.artist;
-                trackChanged = true;
-              } else if (_usableTransferTitle(track.title)) {
-                effectiveTitle = track.title;
-                effectiveArtist = track.artist;
+            if (prev['is_managed'] == 1 && prevOverrideTitle == null) {
+              final incomingTitle =
+                  nextOverride != null &&
+                      _usableTransferTitle(nextOverride.title)
+                  ? nextOverride.title
+                  : track.title;
+              final incomingArtist =
+                  nextOverride != null &&
+                      _usableTransferTitle(nextOverride.title)
+                  ? nextOverride.artist
+                  : track.artist;
+              final needsLegacy = _needsTransferMetadata(
+                path,
+                prevTitle,
+                prevArtist,
+              );
+              final needsArtistRepair =
+                  prevArtist.trim().isEmpty && incomingArtist.trim().isNotEmpty;
+              if ((needsLegacy || needsArtistRepair) &&
+                  _usableTransferTitle(incomingTitle)) {
+                effectiveTitle = incomingTitle;
+                effectiveArtist = incomingArtist;
                 trackChanged = true;
               }
             }

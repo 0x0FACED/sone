@@ -652,6 +652,7 @@ final class LocalLibraryController extends ChangeNotifier
     _reloadPreferences();
     _reloadFromDb();
     _queueLegacyCoverEdits();
+    _queueLegacyTextEdits();
   }
 
   static LocalLibraryController openSync({
@@ -1102,6 +1103,7 @@ final class LocalLibraryController extends ChangeNotifier
     if (artworkChanged) _artworkRevision++;
     _reloadPreferences();
     _reloadFromDb();
+    _queueLegacyTextEdits();
     notifyListeners();
   }
 
@@ -1346,6 +1348,44 @@ final class LocalLibraryController extends ChangeNotifier
     });
   }
 
+  // Pre-op-log manual edits and overrides imported via one-shot transfers sit
+  // in local_track_override without a sync_lww_state entry. Record them once
+  // when sync is active so paired peers receive normalized titles and artists.
+  void _queueLegacyTextEdits() {
+    if (_disposed || !_syncPeers.any((peer) => peer.syncEnabled)) return;
+    final candidates = _db.select('''
+      SELECT o.path, o.title, o.artist, t.audio_sig
+      FROM local_track_override o
+      JOIN local_track t ON t.path = o.path
+      WHERE t.audio_sig <> ''
+        AND (o.title <> t.title OR o.artist <> t.artist)
+        AND NOT EXISTS (
+          SELECT 1 FROM sync_lww_state m
+          WHERE m.kind = 'track_meta' AND m.entity_id = 'sig:' || t.audio_sig
+        )
+    ''');
+    if (candidates.isEmpty) return;
+    final visible = {for (final track in _tracks) track.localPath};
+    final seenSigs = <String>{};
+    syncEngine.store.runInTransaction(() {
+      for (final row in candidates) {
+        final path = row['path'] as String;
+        final sig = row['audio_sig'] as String;
+        if (!visible.contains(path) || !seenSigs.add(sig)) continue;
+        syncEngine.recordLocal(
+          kind: SyncOpKind.trackMeta,
+          entityId: 'sig:$sig',
+          payload: {
+            'title': (row['title'] as String).trim(),
+            'artist': (row['artist'] as String).trim(),
+            'path': path,
+            'audioSig': sig,
+          },
+        );
+      }
+    });
+  }
+
   /// Updates persisted user overrides for a local track's metadata and cover art.
   Future<void> updateTrackMetadata({
     required String path,
@@ -1480,9 +1520,17 @@ final class LocalLibraryController extends ChangeNotifier
           final path = track.localPath!;
           final sig = _audioSigByPath[path];
           final tags = replies[sig];
-          if (tags == null ||
-              !_missingTransferMetadata.contains(sig) ||
-              !_needsTransferMetadata(path, track.title, track.artist) ||
+          if (tags == null || !_missingTransferMetadata.contains(sig)) {
+            continue;
+          }
+          final needsLegacy = _needsTransferMetadata(
+            path,
+            track.title,
+            track.artist,
+          );
+          final needsArtistRepair =
+              track.artist.trim().isEmpty && tags.artist.trim().isNotEmpty;
+          if ((!needsLegacy && !needsArtistRepair) ||
               !_usableTransferTitle(tags.title)) {
             continue;
           }
@@ -2116,6 +2164,10 @@ final class LocalLibraryController extends ChangeNotifier
       ],
     );
     _reloadSyncPeers();
+    if (peer.syncEnabled) {
+      _queueLegacyCoverEdits();
+      _queueLegacyTextEdits();
+    }
     notifyListeners();
   }
 
@@ -2156,6 +2208,10 @@ final class LocalLibraryController extends ChangeNotifier
       deviceId,
     ]);
     _reloadSyncPeers();
+    if (enabled) {
+      _queueLegacyCoverEdits();
+      _queueLegacyTextEdits();
+    }
     notifyListeners();
   }
 
@@ -2906,12 +2962,11 @@ final class LocalLibraryController extends ChangeNotifier
       final track = item.track;
       visible.add(track);
       if (item.audioSig.isNotEmpty &&
-          _needsTransferMetadata(item.path, track.title, track.artist) &&
-          !_trackOverrides.containsKey(item.path)) {
+          !_trackOverrides.containsKey(item.path) &&
+          (_needsTransferMetadata(item.path, track.title, track.artist) ||
+              track.artist.trim().isEmpty)) {
         legacyPaths ??= _db
-            .select(
-              "SELECT path FROM local_transfer_media WHERE path GLOB '*sone-transfer-*'",
-            )
+            .select('SELECT path FROM local_transfer_media')
             .map((row) => row['path'] as String)
             .toSet();
         if (legacyPaths.contains(item.path)) missing.add(item.audioSig);
