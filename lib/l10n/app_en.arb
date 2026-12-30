@@ -563,5 +563,19 @@
   "sleepTimerStart": "Start",
   "sleepTimerNotificationEndsAt": "Stops at {time}",
   "@sleepTimerNotificationEndsAt": {"placeholders": {"time": {"type": "String"}}},
-  "sleepTimerNotificationCancel": "Cancel"
+  "sleepTimerNotificationCancel": "Cancel",
+  "syncStatusSyncing": "Syncing · {name}",
+  "@syncStatusSyncing": {"placeholders": {"name": {"type": "String"}}},
+  "syncStatusSending": "Sending · {name}",
+  "@syncStatusSending": {"placeholders": {"name": {"type": "String"}}},
+  "syncStatusSendingProgress": "Sending · {done}/{total}",
+  "@syncStatusSendingProgress": {"placeholders": {"done": {"type": "int"}, "total": {"type": "int"}}},
+  "syncStatusReceiving": "Receiving · {name}",
+  "@syncStatusReceiving": {"placeholders": {"name": {"type": "String"}}},
+  "syncStatusReceivingProgress": "Receiving · {done}/{total}",
+  "@syncStatusReceivingProgress": {"placeholders": {"done": {"type": "int"}, "total": {"type": "int"}}},
+  "syncStatusDone": "Synced · {name}",
+  "@syncStatusDone": {"placeholders": {"name": {"type": "String"}}},
+  "syncStatusError": "Sync failed",
+  "syncStatusDismiss": "Dismiss sync status"
 }

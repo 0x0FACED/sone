@@ -860,6 +860,7 @@ final class _WorkspaceState extends State<_Workspace> {
                   );
             return _withSyncOverlay(
               surface,
+              phone: phone,
               phoneLibrary: phone ? widget.localLibrary : null,
               pinned: pinned,
             );
@@ -871,6 +872,7 @@ final class _WorkspaceState extends State<_Workspace> {
 
   Widget _withSyncOverlay(
     Widget child, {
+    required bool phone,
     required bool pinned,
     required LocalLibraryController? phoneLibrary,
   }) {
@@ -881,11 +883,16 @@ final class _WorkspaceState extends State<_Workspace> {
           : null,
       rescanning: phoneLibrary?.scanning ?? false,
       rightInset: pinned ? 308 + SoneSpace.md * 2 : 0,
+      showSyncStatus:
+          (phone && _model.section != LibrarySection.source) ||
+          (!phone &&
+              _model.section != LibrarySection.search &&
+              _model.section != LibrarySection.settings),
       child: child,
     );
-    if (phoneLibrary == null) return buildOverlay();
+    final listenables = <Listenable>[_model, ?phoneLibrary];
     return ListenableBuilder(
-      listenable: phoneLibrary,
+      listenable: Listenable.merge(listenables),
       builder: (context, _) => buildOverlay(),
     );
   }
@@ -984,6 +991,7 @@ final class _WorkspaceState extends State<_Workspace> {
             _model,
             ?widget.localLibrary,
             ?widget.session,
+            ?widget.lanSync,
           ]),
           builder: (context, _) {
             final l10n = AppLocalizations.of(context);
@@ -1019,7 +1027,11 @@ final class _WorkspaceState extends State<_Workspace> {
                       size: actionSize,
                       iconSize: 20,
                     ),
-                  if (_model.demo) ...[
+                  if (_model.demo &&
+                      _model.section != LibrarySection.source &&
+                      !(widget.lanSync?.bannerStatus.isVisible ?? false) &&
+                      !(widget.lanSync?.pendingTrackOffers.isNotEmpty ??
+                          false)) ...[
                     const SizedBox(width: SoneSpace.xs),
                     const _DemoLabel(),
                   ],

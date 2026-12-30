@@ -537,5 +537,19 @@
   "sleepTimerStart": "Запустить",
   "sleepTimerNotificationEndsAt": "Остановится в {time}",
   "@sleepTimerNotificationEndsAt": {"placeholders": {"time": {"type": "String"}}},
-  "sleepTimerNotificationCancel": "Отменить"
+  "sleepTimerNotificationCancel": "Отменить",
+  "syncStatusSyncing": "Синк · {name}",
+  "@syncStatusSyncing": {"placeholders": {"name": {"type": "String"}}},
+  "syncStatusSending": "Отправка · {name}",
+  "@syncStatusSending": {"placeholders": {"name": {"type": "String"}}},
+  "syncStatusSendingProgress": "Отправка · {done}/{total}",
+  "@syncStatusSendingProgress": {"placeholders": {"done": {"type": "int"}, "total": {"type": "int"}}},
+  "syncStatusReceiving": "Получение · {name}",
+  "@syncStatusReceiving": {"placeholders": {"name": {"type": "String"}}},
+  "syncStatusReceivingProgress": "Получение · {done}/{total}",
+  "@syncStatusReceivingProgress": {"placeholders": {"done": {"type": "int"}, "total": {"type": "int"}}},
+  "syncStatusDone": "Готово · {name}",
+  "@syncStatusDone": {"placeholders": {"name": {"type": "String"}}},
+  "syncStatusError": "Ошибка синка",
+  "syncStatusDismiss": "Скрыть статус синка"
 }

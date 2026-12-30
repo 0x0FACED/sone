@@ -5,6 +5,77 @@ import 'package:flutter/foundation.dart';
 import '../local/local_library.dart';
 import 'lan_sync.dart';
 
+enum LanSyncActivityKind {
+  idle,
+  syncingOps,
+  sendingMedia,
+  receivingMedia,
+  completed,
+  error,
+}
+
+@immutable
+final class LanSyncBannerStatus {
+  const LanSyncBannerStatus({
+    required this.kind,
+    this.peerName = '',
+    this.completedItems = 0,
+    this.totalItems = 0,
+    this.transferredBytes = 0,
+    this.totalBytes = 0,
+    this.errorMessage,
+  });
+
+  static const idle = LanSyncBannerStatus(kind: LanSyncActivityKind.idle);
+
+  final LanSyncActivityKind kind;
+  final String peerName;
+  final int completedItems;
+  final int totalItems;
+  final int transferredBytes;
+  final int totalBytes;
+  final String? errorMessage;
+
+  bool get isVisible => kind != LanSyncActivityKind.idle;
+
+  bool get isActive =>
+      kind == LanSyncActivityKind.syncingOps ||
+      kind == LanSyncActivityKind.sendingMedia ||
+      kind == LanSyncActivityKind.receivingMedia;
+
+  double? get progressFraction {
+    if (totalBytes > 0) {
+      return (transferredBytes / totalBytes).clamp(0.0, 1.0);
+    }
+    if (totalItems > 0) {
+      return (completedItems / totalItems).clamp(0.0, 1.0);
+    }
+    return null;
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is LanSyncBannerStatus &&
+      other.kind == kind &&
+      other.peerName == peerName &&
+      other.completedItems == completedItems &&
+      other.totalItems == totalItems &&
+      other.transferredBytes == transferredBytes &&
+      other.totalBytes == totalBytes &&
+      other.errorMessage == errorMessage;
+
+  @override
+  int get hashCode => Object.hash(
+    kind,
+    peerName,
+    completedItems,
+    totalItems,
+    transferredBytes,
+    totalBytes,
+    errorMessage,
+  );
+}
+
 /// Application-layer controller for continuous LAN discovery and pairing.
 ///
 /// Wraps [LanSyncService] and [LocalLibraryController] so widgets only consume
@@ -43,7 +114,10 @@ final class LanSyncController extends ChangeNotifier {
       }
     };
     _service.mediaExporter = (trackPaths) {
-      final delta = localLibrary.exportLibraryDelta(trackPaths: trackPaths);
+      final delta = localLibrary.exportLibraryDelta(
+        trackPaths: trackPaths,
+        onProgress: _onOutgoingMediaProgress,
+      );
       return (head: delta.head, tail: delta.tail);
     };
     _service.mediaImporter = (head, requestBlobs, isCancelled) async {
@@ -52,8 +126,11 @@ final class LanSyncController extends ChangeNotifier {
         requestBlobs,
         isCancelled: isCancelled,
         preserveSyncState: true,
+        onProgress: _onIncomingMediaProgress,
       );
     };
+    _service.onIncomingSyncState = _handleIncomingSyncState;
+    _service.onIncomingMediaState = _handleIncomingMediaState;
     _service.receiveDirectoryProvider =
         localLibrary.ensureTransferredMusicDirectory;
     _service.onIncomingTrackOffer = _handleIncomingTrackOffer;
@@ -86,6 +163,15 @@ final class LanSyncController extends ChangeNotifier {
   String? _lastStatus;
   final _inFlightSyncs = <String, Future<({int received, int sent})>>{};
   final Set<String> _inFlightMediaSyncs = {};
+  final Map<String, String> _activeOutgoingOpsPeers = {};
+  final Map<String, String> _activeIncomingOpsPeers = {};
+  final Map<String, String> _activeOutgoingMediaPeers = {};
+  final Map<String, String> _activeIncomingMediaPeers = {};
+  LibraryTransferProgress? _outgoingMediaProgress;
+  LibraryTransferProgress? _incomingMediaProgress;
+  LanSyncBannerStatus? _bannerResult;
+  LanSyncBannerStatus? _bannerOverride;
+  Timer? _bannerClearTimer;
   final Map<String, DateTime> _lastSyncAttempt = {};
   final Map<String, DateTime> _mediaFailures = {};
   // Don't keep contacting an old peer (or one without the matching songs)
@@ -110,6 +196,157 @@ final class LanSyncController extends ChangeNotifier {
   bool isSyncingPeer(String deviceId) => _inFlightSyncs.containsKey(deviceId);
   bool isMediaSyncingPeer(String deviceId) =>
       _inFlightMediaSyncs.contains(deviceId);
+  LanSyncBannerStatus get bannerStatus {
+    final override = _bannerOverride;
+    if (override != null) return override;
+    if (_activeOutgoingMediaPeers.isNotEmpty) {
+      final progress = _outgoingMediaProgress;
+      return LanSyncBannerStatus(
+        kind: LanSyncActivityKind.sendingMedia,
+        peerName: _activeOutgoingMediaPeers.values.first,
+        completedItems: progress?.completedItems ?? 0,
+        totalItems: progress?.totalItems ?? 0,
+        transferredBytes: progress?.transferredBytes ?? 0,
+        totalBytes: progress?.totalBytes ?? 0,
+      );
+    }
+    if (_activeIncomingMediaPeers.isNotEmpty) {
+      final progress = _incomingMediaProgress;
+      return LanSyncBannerStatus(
+        kind: LanSyncActivityKind.receivingMedia,
+        peerName: _activeIncomingMediaPeers.values.first,
+        completedItems: progress?.completedItems ?? 0,
+        totalItems: progress?.totalItems ?? 0,
+        transferredBytes: progress?.transferredBytes ?? 0,
+        totalBytes: progress?.totalBytes ?? 0,
+      );
+    }
+    if (_activeOutgoingOpsPeers.isNotEmpty ||
+        _activeIncomingOpsPeers.isNotEmpty) {
+      final peerName = _activeOutgoingOpsPeers.isNotEmpty
+          ? _activeOutgoingOpsPeers.values.first
+          : _activeIncomingOpsPeers.values.first;
+      return LanSyncBannerStatus(
+        kind: LanSyncActivityKind.syncingOps,
+        peerName: peerName,
+      );
+    }
+    return _bannerResult ?? LanSyncBannerStatus.idle;
+  }
+
+  void dismissBannerStatus() {
+    _bannerClearTimer?.cancel();
+    _bannerClearTimer = null;
+    if (_bannerResult == null && _bannerOverride == null) return;
+    _bannerResult = null;
+    _bannerOverride = null;
+    _notifySafely();
+  }
+
+  @visibleForTesting
+  void debugSetBannerStatus(LanSyncBannerStatus? status) {
+    _bannerClearTimer?.cancel();
+    _bannerClearTimer = null;
+    _bannerOverride = status;
+    _notifySafely();
+  }
+
+  void _onOutgoingMediaProgress(LibraryTransferProgress progress) {
+    if (_disposed || _activeOutgoingMediaPeers.isEmpty) return;
+    _outgoingMediaProgress = progress;
+    _notifySafely();
+  }
+
+  void _onIncomingMediaProgress(LibraryTransferProgress progress) {
+    if (_disposed || _activeIncomingMediaPeers.isEmpty) return;
+    _incomingMediaProgress = progress;
+    _notifySafely();
+  }
+
+  void _handleIncomingSyncState(
+    String peerId,
+    String peerName,
+    bool active, {
+    int received = 0,
+    int sent = 0,
+    bool failed = false,
+  }) {
+    if (_disposed) return;
+    if (active) {
+      _bannerClearTimer?.cancel();
+      _bannerResult = null;
+      _activeIncomingOpsPeers[peerId] = peerName;
+    } else {
+      _activeIncomingOpsPeers.remove(peerId);
+      if (!failed && (received > 0 || sent > 0)) {
+        _setBannerResult(
+          LanSyncBannerStatus(
+            kind: LanSyncActivityKind.completed,
+            peerName: peerName,
+          ),
+          const Duration(milliseconds: 3500),
+        );
+      } else if (failed) {
+        _setBannerResult(
+          LanSyncBannerStatus(
+            kind: LanSyncActivityKind.error,
+            peerName: peerName,
+            errorMessage: 'Sync failed with $peerName.',
+          ),
+          const Duration(seconds: 6),
+        );
+      }
+    }
+    _notifySafely();
+  }
+
+  void _handleIncomingMediaState(
+    String peerId,
+    String peerName,
+    bool active, {
+    bool failed = false,
+  }) {
+    if (_disposed) return;
+    if (active) {
+      _bannerClearTimer?.cancel();
+      _bannerResult = null;
+      _incomingMediaProgress = null;
+      _activeIncomingMediaPeers[peerId] = peerName;
+    } else {
+      _activeIncomingMediaPeers.remove(peerId);
+      _incomingMediaProgress = null;
+      if (failed) {
+        _setBannerResult(
+          LanSyncBannerStatus(
+            kind: LanSyncActivityKind.error,
+            peerName: peerName,
+            errorMessage: 'Audio sync failed with $peerName.',
+          ),
+          const Duration(seconds: 6),
+        );
+      } else {
+        _setBannerResult(
+          LanSyncBannerStatus(
+            kind: LanSyncActivityKind.completed,
+            peerName: peerName,
+          ),
+          const Duration(milliseconds: 3500),
+        );
+      }
+    }
+    _notifySafely();
+  }
+
+  void _setBannerResult(LanSyncBannerStatus status, Duration duration) {
+    _bannerClearTimer?.cancel();
+    _bannerResult = status;
+    _bannerClearTimer = Timer(duration, () {
+      if (_disposed || !identical(_bannerResult, status)) return;
+      _bannerResult = null;
+      _notifySafely();
+    });
+  }
+
   SyncPairingRequest? get pendingPairing => _pendingPairing?.request;
   List<IncomingTrackOffer> get pendingTrackOffers =>
       List.unmodifiable([for (final entry in _pendingTrackOffers) entry.offer]);
@@ -214,6 +451,15 @@ final class LanSyncController extends ChangeNotifier {
   }
 
   Future<void> stop() async {
+    _bannerClearTimer?.cancel();
+    _bannerClearTimer = null;
+    _bannerResult = null;
+    _activeOutgoingOpsPeers.clear();
+    _activeIncomingOpsPeers.clear();
+    _activeOutgoingMediaPeers.clear();
+    _activeIncomingMediaPeers.clear();
+    _outgoingMediaProgress = null;
+    _incomingMediaProgress = null;
     _cancelPendingPairing();
     _cancelPendingTrackOffer();
     await _service.stop();
@@ -395,6 +641,10 @@ final class LanSyncController extends ChangeNotifier {
   // winning hash. Share the exchange with discovery and concurrent edits.
   Future<({int received, int sent})> _syncOps(SyncPeer peer) =>
       _inFlightSyncs.putIfAbsent(peer.deviceId, () async {
+        _bannerClearTimer?.cancel();
+        _bannerResult = null;
+        _activeOutgoingOpsPeers[peer.deviceId] = peer.displayName;
+        _notifySafely();
         var sent = 0;
         var received = 0;
         try {
@@ -405,8 +655,18 @@ final class LanSyncController extends ChangeNotifier {
             received += result.received;
             if (before == _lastLocalSeq) break;
           } while (_canSend(peer.deviceId));
+          if (received > 0 || sent > 0) {
+            _setBannerResult(
+              LanSyncBannerStatus(
+                kind: LanSyncActivityKind.completed,
+                peerName: peer.displayName,
+              ),
+              const Duration(milliseconds: 3500),
+            );
+          }
           return (sent: sent, received: received);
         } finally {
+          _activeOutgoingOpsPeers.remove(peer.deviceId);
           _inFlightSyncs.remove(peer.deviceId);
           _notifySafely();
         }
@@ -436,14 +696,37 @@ final class LanSyncController extends ChangeNotifier {
       _lastStatus =
           'Synced metadata with ${peer.displayName}: '
           '↓${result.received} ↑${result.sent}';
+      _setBannerResult(
+        LanSyncBannerStatus(
+          kind: LanSyncActivityKind.completed,
+          peerName: peer.displayName,
+        ),
+        const Duration(milliseconds: 3500),
+      );
       return result;
     } on LanSyncException catch (e) {
       _error = e.message;
       _lastStatus = null;
+      _setBannerResult(
+        LanSyncBannerStatus(
+          kind: LanSyncActivityKind.error,
+          peerName: peer.displayName,
+          errorMessage: e.message,
+        ),
+        const Duration(seconds: 6),
+      );
       rethrow;
     } catch (_) {
       _error = 'Could not sync with ${peer.displayName}.';
       _lastStatus = null;
+      _setBannerResult(
+        LanSyncBannerStatus(
+          kind: LanSyncActivityKind.error,
+          peerName: peer.displayName,
+          errorMessage: _error,
+        ),
+        const Duration(seconds: 6),
+      );
       rethrow;
     } finally {
       _notifySafely();
@@ -464,6 +747,10 @@ final class LanSyncController extends ChangeNotifier {
     _error = null;
     _lastStatus = 'Sending missing audio files to ${peer.displayName}…';
     _inFlightMediaSyncs.add(deviceId);
+    _bannerClearTimer?.cancel();
+    _bannerResult = null;
+    _outgoingMediaProgress = null;
+    _activeOutgoingMediaPeers[deviceId] = peer.displayName;
     _notifySafely();
     try {
       final pending = localLibrary.pendingSyncMediaForPeer(deviceId);
@@ -472,15 +759,40 @@ final class LanSyncController extends ChangeNotifier {
       await _service.pushMediaDeltaToPeer(peer);
       localLibrary.clearPendingSyncMediaForPeer(deviceId, pending);
       _lastStatus = 'Audio sync complete with ${peer.displayName}';
+      _setBannerResult(
+        LanSyncBannerStatus(
+          kind: LanSyncActivityKind.completed,
+          peerName: peer.displayName,
+        ),
+        const Duration(milliseconds: 3500),
+      );
     } on LanSyncException catch (e) {
       _error = e.message;
       _lastStatus = null;
+      _setBannerResult(
+        LanSyncBannerStatus(
+          kind: LanSyncActivityKind.error,
+          peerName: peer.displayName,
+          errorMessage: e.message,
+        ),
+        const Duration(seconds: 6),
+      );
       rethrow;
     } catch (_) {
       _error = 'Audio sync failed with ${peer.displayName}.';
       _lastStatus = null;
+      _setBannerResult(
+        LanSyncBannerStatus(
+          kind: LanSyncActivityKind.error,
+          peerName: peer.displayName,
+          errorMessage: _error,
+        ),
+        const Duration(seconds: 6),
+      );
       rethrow;
     } finally {
+      _activeOutgoingMediaPeers.remove(deviceId);
+      _outgoingMediaProgress = null;
       _inFlightMediaSyncs.remove(deviceId);
       if (_error == null && _canSend(deviceId)) {
         unawaited(_pushPendingMedia(peer));
@@ -631,6 +943,11 @@ final class LanSyncController extends ChangeNotifier {
     var pending = localLibrary.pendingSyncMediaForPeer(id);
     if (pending.isEmpty) return;
     _inFlightMediaSyncs.add(id);
+    _bannerClearTimer?.cancel();
+    _bannerResult = null;
+    _outgoingMediaProgress = null;
+    _activeOutgoingMediaPeers[id] = target.displayName;
+    _notifySafely();
     try {
       while (pending.isNotEmpty && _canSend(id)) {
         try {
@@ -645,6 +962,13 @@ final class LanSyncController extends ChangeNotifier {
           if (!_canSend(id)) return;
           localLibrary.clearPendingSyncMediaForPeer(id, pending);
           _mediaFailures.remove(id);
+          _setBannerResult(
+            LanSyncBannerStatus(
+              kind: LanSyncActivityKind.completed,
+              peerName: target.displayName,
+            ),
+            const Duration(milliseconds: 3500),
+          );
         } catch (error) {
           if (!_canSend(id)) return;
           // A replaced cover can invalidate the file being streamed. Send
@@ -654,12 +978,22 @@ final class LanSyncController extends ChangeNotifier {
             _error = error is LanSyncException
                 ? error.message
                 : 'Audio sync failed with ${target.displayName}.';
+            _setBannerResult(
+              LanSyncBannerStatus(
+                kind: LanSyncActivityKind.error,
+                peerName: target.displayName,
+                errorMessage: _error,
+              ),
+              const Duration(seconds: 6),
+            );
             return;
           }
         }
         pending = localLibrary.pendingSyncMediaForPeer(id);
       }
     } finally {
+      _activeOutgoingMediaPeers.remove(id);
+      _outgoingMediaProgress = null;
       _inFlightMediaSyncs.remove(id);
       _notifySafely();
     }
@@ -698,6 +1032,8 @@ final class LanSyncController extends ChangeNotifier {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    _bannerClearTimer?.cancel();
+    _bannerClearTimer = null;
     localLibrary.removeListener(_onLibraryChanged);
     _cancelPendingPairing();
     _cancelPendingTrackOffer();

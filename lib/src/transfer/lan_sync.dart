@@ -523,6 +523,17 @@ final class LanSyncService {
 
   SyncMediaExport? mediaExporter;
   LanExchangeReceive? mediaImporter;
+  void Function(
+    String peerId,
+    String peerName,
+    bool active, {
+    int received,
+    int sent,
+    bool failed,
+  })?
+  onIncomingSyncState;
+  void Function(String peerId, String peerName, bool active, {bool failed})?
+  onIncomingMediaState;
   SyncTrackOfferConfirm? onIncomingTrackOffer;
   SyncTrackReceived? onTrackReceived;
   SyncReceiveDirectoryProvider? receiveDirectoryProvider;
@@ -1273,6 +1284,9 @@ final class LanSyncService {
     SecretKeyData? secret;
     _SessionKeys? keys;
     LanReceiver? receiver;
+    String? activePeerId;
+    var activePeerName = '';
+    var succeeded = false;
     try {
       final req = await channel.readJsonBody(bodyLength);
       final peerId = req['id'];
@@ -1311,6 +1325,10 @@ final class LanSyncService {
       );
       if (expectedClient != Mac(base64Url.decode(clientProofB64))) return;
 
+      activePeerId = peer.deviceId;
+      activePeerName = peer.displayName;
+      onIncomingMediaState?.call(activePeerId, activePeerName, true);
+
       receiver = await LanReceiver.openExchange(
         receive: importer,
         loopbackOnly: loopbackOnly,
@@ -1318,6 +1336,7 @@ final class LanSyncService {
       final outgoing = _EncryptedFrames(channel, keys.toClient);
       await outgoing.writeJson({'code': receiver.code});
       await receiver.done;
+      succeeded = true;
 
       onPeerSeen?.call(
         peer.deviceId,
@@ -1330,6 +1349,14 @@ final class LanSyncService {
     } catch (_) {
       // Ensure temporary receiver is closed on any failure.
     } finally {
+      if (activePeerId != null) {
+        onIncomingMediaState?.call(
+          activePeerId,
+          activePeerName,
+          false,
+          failed: !succeeded,
+        );
+      }
       await receiver?.close();
       keys?.destroy();
       secret?.destroy();
@@ -1782,6 +1809,11 @@ final class LanSyncService {
     if (engine == null) return;
     SecretKeyData? secret;
     _SessionKeys? keys;
+    String? activePeerId;
+    var activePeerName = '';
+    var received = 0;
+    var sent = 0;
+    var succeeded = false;
     try {
       final req = await channel.readJsonBody(bodyLength);
       final peerId = req['id'];
@@ -1820,6 +1852,10 @@ final class LanSyncService {
       );
       if (expectedClient != Mac(base64Url.decode(clientProofB64))) return;
 
+      activePeerId = peer.deviceId;
+      activePeerName = peer.displayName;
+      onIncomingSyncState?.call(activePeerId, activePeerName, true);
+
       final incoming = _EncryptedFrames(channel, keys.toServer);
       final outgoing = _EncryptedFrames(channel, keys.toClient);
 
@@ -1843,6 +1879,9 @@ final class LanSyncService {
 
       // 4. Acknowledge.
       await outgoing.writeJson({'ok': true});
+      received = initOps.length;
+      sent = toSend.length;
+      succeeded = true;
 
       onPeerSeen?.call(
         peer.deviceId,
@@ -1853,6 +1892,16 @@ final class LanSyncService {
         DateTime.now().millisecondsSinceEpoch,
       );
     } finally {
+      if (activePeerId != null) {
+        onIncomingSyncState?.call(
+          activePeerId,
+          activePeerName,
+          false,
+          received: received,
+          sent: sent,
+          failed: !succeeded,
+        );
+      }
       keys?.destroy();
       secret?.destroy();
     }

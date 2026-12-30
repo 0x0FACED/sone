@@ -36,6 +36,7 @@ final class IncomingDropBadgeOverlay extends StatelessWidget {
     this.onRescan,
     this.rescanning = false,
     this.rightInset = 0,
+    this.showSyncStatus = true,
     super.key,
   });
 
@@ -48,18 +49,25 @@ final class IncomingDropBadgeOverlay extends StatelessWidget {
   /// pinned Now Playing panel occupies the right side of the desktop layout.
   final double rightInset;
 
+  /// Whether the compact LAN sync status pill can be shown in the top-right
+  /// cluster (suppressed on views that place their own controls there).
+  final bool showSyncStatus;
+
   @override
   Widget build(BuildContext context) {
     final sync = controller;
     if (sync == null && onRescan == null) return child;
     final listenable = sync;
     final l10n = AppLocalizations.of(context);
-    final pad = MediaQuery.sizeOf(context).width < 640
-        ? SoneSpace.lg
-        : SoneSpace.xl;
+    final compact = MediaQuery.sizeOf(context).width < 640;
+    final pad = compact ? SoneSpace.lg : SoneSpace.xl;
 
-    Widget buildCluster(int count) {
-      if (count == 0 && onRescan == null) return const SizedBox.shrink();
+    Widget buildCluster(int count, LanSyncBannerStatus status) {
+      final showStatus = showSyncStatus && status.isVisible && sync != null;
+      if (!showStatus && count == 0 && onRescan == null) {
+        return const SizedBox.shrink();
+      }
+      final statusMaxWidth = compact ? (count > 0 ? 148.0 : 188.0) : 260.0;
       return SafeArea(
         child: Align(
           alignment: Alignment.topRight,
@@ -68,6 +76,35 @@ final class IncomingDropBadgeOverlay extends StatelessWidget {
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
+                AnimatedSwitcher(
+                  duration: MediaQuery.disableAnimationsOf(context)
+                      ? Duration.zero
+                      : const Duration(milliseconds: 180),
+                  switchInCurve: Curves.easeOutCubic,
+                  switchOutCurve: Curves.easeInCubic,
+                  child: showStatus
+                      ? Padding(
+                          key: ValueKey((
+                            status.kind,
+                            status.peerName,
+                            status.completedItems,
+                            status.totalItems,
+                          )),
+                          padding: EdgeInsets.only(
+                            right: (count > 0 || onRescan != null)
+                                ? SoneSpace.sm
+                                : 0,
+                          ),
+                          child: _SyncStatusPill(
+                            status: status,
+                            maxWidth: statusMaxWidth,
+                            onDismiss: status.isActive
+                                ? null
+                                : sync.dismissBannerStatus,
+                          ),
+                        )
+                      : const SizedBox.shrink(),
+                ),
                 if (count > 0 && sync != null) ...[
                   Material(
                     color: SonePalette.surface,
@@ -146,13 +183,157 @@ final class IncomingDropBadgeOverlay extends StatelessWidget {
     }
 
     if (listenable == null) {
-      return Stack(fit: StackFit.expand, children: [child, buildCluster(0)]);
+      return Stack(
+        fit: StackFit.expand,
+        children: [child, buildCluster(0, LanSyncBannerStatus.idle)],
+      );
     }
     return ListenableBuilder(
       listenable: listenable,
       builder: (context, _) => Stack(
         fit: StackFit.expand,
-        children: [child, buildCluster(listenable.pendingTrackOffers.length)],
+        children: [
+          child,
+          buildCluster(
+            listenable.pendingTrackOffers.length,
+            listenable.bannerStatus,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+final class _SyncStatusPill extends StatelessWidget {
+  const _SyncStatusPill({
+    required this.status,
+    required this.maxWidth,
+    this.onDismiss,
+  });
+
+  final LanSyncBannerStatus status;
+  final double maxWidth;
+  final VoidCallback? onDismiss;
+
+  String _label(AppLocalizations l10n) {
+    final peer = status.peerName.trim();
+    return switch (status.kind) {
+      LanSyncActivityKind.idle => '',
+      LanSyncActivityKind.syncingOps => l10n.syncStatusSyncing(peer),
+      LanSyncActivityKind.sendingMedia =>
+        status.totalItems > 0
+            ? l10n.syncStatusSendingProgress(
+                status.completedItems,
+                status.totalItems,
+              )
+            : l10n.syncStatusSending(peer),
+      LanSyncActivityKind.receivingMedia =>
+        status.totalItems > 0
+            ? l10n.syncStatusReceivingProgress(
+                status.completedItems,
+                status.totalItems,
+              )
+            : l10n.syncStatusReceiving(peer),
+      LanSyncActivityKind.completed => l10n.syncStatusDone(peer),
+      LanSyncActivityKind.error => l10n.syncStatusError,
+    };
+  }
+
+  String _tooltip(AppLocalizations l10n, String label) {
+    if (status.kind == LanSyncActivityKind.error &&
+        status.errorMessage != null &&
+        status.errorMessage!.isNotEmpty) {
+      return status.errorMessage!;
+    }
+    if ((status.kind == LanSyncActivityKind.sendingMedia ||
+            status.kind == LanSyncActivityKind.receivingMedia) &&
+        status.peerName.isNotEmpty) {
+      final bytes = status.totalBytes > 0
+          ? ' (${_formatBytes(status.transferredBytes)} / ${_formatBytes(status.totalBytes)})'
+          : '';
+      return '${status.peerName} · $label$bytes';
+    }
+    return onDismiss == null ? label : '$label · ${l10n.syncStatusDismiss}';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final theme = Theme.of(context);
+    final palette = SonePalette.of(context);
+    final isError = status.kind == LanSyncActivityKind.error;
+    final label = _label(l10n);
+    final borderRadius = BorderRadius.circular(SoneRadius.panel);
+
+    final Widget leading;
+    if (status.isActive) {
+      leading = SizedBox.square(
+        dimension: 14,
+        child: CircularProgressIndicator(
+          strokeWidth: 2,
+          value: status.progressFraction,
+          color: palette.accent,
+          backgroundColor: status.progressFraction != null
+              ? SonePalette.border
+              : null,
+        ),
+      );
+    } else if (isError) {
+      leading = Icon(
+        Icons.error_outline_rounded,
+        size: 15,
+        color: theme.colorScheme.error,
+      );
+    } else {
+      leading = Icon(
+        Icons.check_circle_outline_rounded,
+        size: 15,
+        color: palette.accent,
+      );
+    }
+
+    return Semantics(
+      liveRegion: true,
+      label: label,
+      child: Tooltip(
+        message: _tooltip(l10n, label),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxWidth: maxWidth),
+          child: Material(
+            type: MaterialType.transparency,
+            child: InkWell(
+              key: const ValueKey('lan-sync-status-pill'),
+              borderRadius: borderRadius,
+              onTap: onDismiss,
+              child: SizedBox(
+                height: 36,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: SoneSpace.sm),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      leading,
+                      const SizedBox(width: SoneSpace.xs + 2),
+                      Flexible(
+                        child: Text(
+                          label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: SoneType.caption.copyWith(
+                            color: isError
+                                ? theme.colorScheme.error
+                                : SonePalette.muted,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }

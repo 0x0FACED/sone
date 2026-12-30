@@ -1311,6 +1311,63 @@ void main() {
         expect(windows.tracks.single.artist, 'Lorn');
       },
     );
+
+    test(
+      'bidirectional bannerStatus tracks sending and receiving media sync',
+      () async {
+        final dir = Directory.systemTemp.createTempSync('sone_banner_status_');
+        addTearDown(() => dir.deleteSync(recursive: true));
+        final senderLib = LocalLibraryController.openSync(
+          databasePath: '${dir.path}/sender/local.sqlite',
+          defaultFolders: const [],
+        );
+        final receiverLib = LocalLibraryController.openSync(
+          databasePath: '${dir.path}/receiver/local.sqlite',
+          defaultFolders: const [],
+        );
+        addTearDown(senderLib.close);
+        addTearDown(receiverLib.close);
+
+        final srcDir = Directory('${dir.path}/music')..createSync();
+        final track = File('${srcDir.path}/song.mp3')
+          ..writeAsBytesSync(List.generate(4096, (i) => (i * 19) % 251));
+        await senderLib.importExternalTrack(
+          track.path,
+          folderPath: srcDir.path,
+          fallbackTitle: 'Song',
+          fallbackArtist: 'Artist',
+        );
+
+        final sender = await _startLoopbackSync(senderLib);
+        final receiver = await _startLoopbackSync(receiverLib);
+        await receiver.pairWith(
+          await receiver.probeEndpoint('127.0.0.1:${sender.tcpPort}'),
+        );
+        await _waitForSync(
+          'peers paired',
+          () =>
+              sender.pairedPeers.isNotEmpty && receiver.pairedPeers.isNotEmpty,
+        );
+
+        final senderKinds = <LanSyncActivityKind>[];
+        final receiverKinds = <LanSyncActivityKind>[];
+        sender.addListener(() => senderKinds.add(sender.bannerStatus.kind));
+        receiver.addListener(
+          () => receiverKinds.add(receiver.bannerStatus.kind),
+        );
+
+        await sender.pushMediaDelta(receiver.deviceId);
+        await _waitForSync(
+          'receiver imported track',
+          () => receiverLib.tracks.length == 1,
+        );
+
+        expect(senderKinds, contains(LanSyncActivityKind.sendingMedia));
+        expect(sender.bannerStatus.kind, LanSyncActivityKind.completed);
+        expect(receiverKinds, contains(LanSyncActivityKind.receivingMedia));
+        expect(receiver.bannerStatus.kind, LanSyncActivityKind.completed);
+      },
+    );
   });
 }
 
